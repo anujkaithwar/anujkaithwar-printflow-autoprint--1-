@@ -1704,6 +1704,72 @@ async function startServer() {
     res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
   });
 
+  app.get('/api/print-status/:jobId', (req, res) => {
+    const q = String(req.params.jobId || '').trim().toUpperCase();
+    const job = store.jobs.find(
+      (j) => j.id.toUpperCase() === q || j.code.toUpperCase() === q || j.pin === q
+    );
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    const shop = resolveShop(job.shopId);
+    const pcAgentOnline = isShopPcAgentOnline(shop);
+    const publicJob = sanitizeJobForPublic(job);
+
+    let statusLabel: 'Pending' | 'Printing' | 'Completed' | 'Error' | 'Cancelled' = 'Pending';
+    let progressPercent = 35;
+
+    if (job.printStatus === 'completed') {
+      statusLabel = 'Completed';
+      progressPercent = 100;
+    } else if (job.printStatus === 'printing') {
+      statusLabel = 'Printing';
+      progressPercent = 75;
+    } else if (job.printStatus === 'error') {
+      statusLabel = 'Error';
+      progressPercent = 100;
+    } else if (job.printStatus === 'cancelled') {
+      statusLabel = 'Cancelled';
+      progressPercent = 100;
+    } else if (job.paymentStatus !== 'paid') {
+      statusLabel = 'Pending';
+      progressPercent = 15;
+    } else if (job.dispatchStage === 'sent_to_pc' || job.dispatchStage === 'printing_on_network') {
+      statusLabel = 'Printing';
+      progressPercent = 65;
+    } else if (job.dispatchStage === 'not_sent_pc_offline' || job.dispatchStage === 'dispatch_failed') {
+      statusLabel = 'Pending';
+      progressPercent = 30;
+    } else {
+      statusLabel = 'Pending';
+      progressPercent = 40;
+    }
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({
+      jobId: job.id,
+      code: job.code,
+      shopId: job.shopId,
+      shopName: job.shopName,
+      paymentStatus: job.paymentStatus,
+      printStatus: job.printStatus,
+      statusLabel,
+      progressPercent,
+      dispatchStage: job.dispatchStage,
+      dispatchMessage: job.dispatchMessage,
+      lastPrinterError: job.lastPrinterError,
+      assignedPrinter: job.assignedPrinter,
+      networkEndpoint: job.networkEndpoint,
+      pcAgentOnline,
+      agentDeviceName: shop.agentDeviceName || null,
+      printedAt: job.printedAt || null,
+      dispatchedToPcAt: job.dispatchedToPcAt || null,
+      updatedAt: new Date().toISOString(),
+      job: publicJob,
+    });
+  });
+
   app.get('/api/jobs/:id/file', (req, res) => {
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
@@ -4140,6 +4206,62 @@ async function startServer() {
       return;
     }
 
+    if (mode === 'pc-software' || mode === 'pc-software-ps1') {
+      const guiTemplatePath = path.resolve(
+        ROOT_DIR,
+        'windows-client',
+        'PrintFlow-Admin-PC-Software.ps1'
+      );
+      if (!fs.existsSync(guiTemplatePath)) {
+        res.status(404).json({ error: 'Admin PC Software template not found.' });
+        return;
+      }
+      const guiScript = fs
+        .readFileSync(guiTemplatePath, 'utf8')
+        .replace('__SERVER_URL__', () => sanitizePowerShellLiteral(baseUrl))
+        .replace('__SHOP_ID__', () => sanitizePowerShellLiteral(shop.id))
+        .replace('__SHOP_NAME__', () => sanitizePowerShellLiteral(shop.settings.shopName))
+        .replace('__AGENT_KEY__', () => sanitizePowerShellLiteral(shop.agentKey))
+        .replace('__BW_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName))
+        .replace('__COLOR_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
+
+      if (mode === 'pc-software-ps1') {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="PrintFlow-${shop.slug}-Admin-PC-Software.ps1"`
+        );
+        res.send(guiScript);
+        return;
+      }
+
+      const safeTitleName = sanitizePowerShellLiteral(shop.settings.shopName).replace(/[%&<>|^"]/g, '');
+      const marker = '#__PRINTFLOW_PS1_START__';
+      const cmdWrapper = [
+        '@echo off',
+        `title PrintFlow Admin PC Software - ${safeTitleName}`,
+        'set "PF_SELF=%~f0"',
+        'set "PF_DIR=%LOCALAPPDATA%\\PrintFlowAdminPC"',
+        'if not exist "%PF_DIR%" mkdir "%PF_DIR%"',
+        `echo Installing PrintFlow Admin PC Software for ${safeTitleName}...`,
+        `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$raw = [IO.File]::ReadAllText($env:PF_SELF, [Text.Encoding]::UTF8); $m = '${marker}'; $idx = $raw.IndexOf($m); if ($idx -lt 0) { throw 'Installer payload missing' }; $ps1 = $raw.Substring($idx + $m.Length).TrimStart([char]13, [char]10); $out = Join-Path $env:PF_DIR 'PrintFlow-Admin-Setup.ps1'; [IO.File]::WriteAllText($out, $ps1, [Text.Encoding]::UTF8); & $out"`,
+        'if errorlevel 1 pause',
+        'exit /b',
+        marker,
+        guiScript,
+      ].join('\r\n');
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="PrintFlow-${shop.slug}-Admin-PC-Software.cmd"`
+      );
+      res.send(cmdWrapper);
+      return;
+    }
+
     const templatePath = path.resolve(ROOT_DIR, 'windows-client', 'PrintFlow-Windows-Setup.ps1');
     if (!fs.existsSync(templatePath)) {
       res.status(404).json({ error: 'Windows client template not found.' });
@@ -4148,12 +4270,12 @@ async function startServer() {
 
     const script = fs
       .readFileSync(templatePath, 'utf8')
-      .replace('__SERVER_URL__', sanitizePowerShellLiteral(baseUrl))
-      .replace('__SHOP_ID__', sanitizePowerShellLiteral(shop.id))
-      .replace('__SHOP_NAME__', sanitizePowerShellLiteral(shop.settings.shopName))
-      .replace('__AGENT_KEY__', sanitizePowerShellLiteral(shop.agentKey))
-      .replace('__BW_PRINTER__', sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName))
-      .replace('__COLOR_PRINTER__', sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
+      .replace('__SERVER_URL__', () => sanitizePowerShellLiteral(baseUrl))
+      .replace('__SHOP_ID__', () => sanitizePowerShellLiteral(shop.id))
+      .replace('__SHOP_NAME__', () => sanitizePowerShellLiteral(shop.settings.shopName))
+      .replace('__AGENT_KEY__', () => sanitizePowerShellLiteral(shop.agentKey))
+      .replace('__BW_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName))
+      .replace('__COLOR_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');

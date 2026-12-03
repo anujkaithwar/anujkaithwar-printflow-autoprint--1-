@@ -121,6 +121,30 @@ export interface PrintJob {
   loyaltyCustomerBalance?: number;
 }
 
+export type PrintStatusLabel = 'Pending' | 'Printing' | 'Completed' | 'Error' | 'Cancelled';
+
+export interface PrintStatusSnapshot {
+  jobId: string;
+  code: string;
+  shopId: string;
+  shopName: string;
+  paymentStatus: PaymentStatus;
+  printStatus: PrintStatus;
+  statusLabel: PrintStatusLabel;
+  progressPercent: number;
+  dispatchStage?: PrintDispatchStage;
+  dispatchMessage?: string;
+  lastPrinterError?: string;
+  assignedPrinter: string;
+  networkEndpoint?: string;
+  pcAgentOnline: boolean;
+  agentDeviceName: string | null;
+  printedAt: string | null;
+  dispatchedToPcAt: string | null;
+  updatedAt: string;
+  job: PrintJob;
+}
+
 export interface WhatsAppMessageLog {
   id: string;
   shopId: string;

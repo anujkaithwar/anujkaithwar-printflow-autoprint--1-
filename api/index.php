@@ -1971,6 +1971,78 @@ if (preg_match('#^/api/jobs/([^/]+)$#', $route, $m) && $method === 'GET') {
     sendJson(['error' => 'Job not found.'], 404);
 }
 
+// 14b. Live Print Status Polling Endpoint
+if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET') {
+    $q = strtoupper(trim(urldecode($m[1])));
+    $job = null;
+    foreach ($state['jobs'] as $j) {
+        if (strtoupper((string) ($j['id'] ?? '')) === $q || strtoupper((string) ($j['code'] ?? '')) === $q || (string) ($j['pin'] ?? '') === $q) {
+            $job = $j;
+            break;
+        }
+    }
+    if (!$job) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    $shop = resolveShop($state, (string) ($job['shopId'] ?? ''));
+    $pcAgentOnline = isShopPcAgentOnlinePhp($shop);
+    $publicJob = sanitizeJobForPublic($job);
+    $printStatus = (string) ($job['printStatus'] ?? 'queued');
+    $paymentStatus = (string) ($job['paymentStatus'] ?? 'pending');
+    $dispatchStage = (string) ($job['dispatchStage'] ?? '');
+
+    $statusLabel = 'Pending';
+    $progressPercent = 35;
+    if ($printStatus === 'completed') {
+        $statusLabel = 'Completed';
+        $progressPercent = 100;
+    } elseif ($printStatus === 'printing') {
+        $statusLabel = 'Printing';
+        $progressPercent = 75;
+    } elseif ($printStatus === 'error') {
+        $statusLabel = 'Error';
+        $progressPercent = 100;
+    } elseif ($printStatus === 'cancelled') {
+        $statusLabel = 'Cancelled';
+        $progressPercent = 100;
+    } elseif ($paymentStatus !== 'paid') {
+        $statusLabel = 'Pending';
+        $progressPercent = 15;
+    } elseif ($dispatchStage === 'sent_to_pc' || $dispatchStage === 'printing_on_network') {
+        $statusLabel = 'Printing';
+        $progressPercent = 65;
+    } elseif ($dispatchStage === 'not_sent_pc_offline' || $dispatchStage === 'dispatch_failed') {
+        $statusLabel = 'Pending';
+        $progressPercent = 30;
+    } else {
+        $statusLabel = 'Pending';
+        $progressPercent = 40;
+    }
+
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    sendJson([
+        'jobId' => $job['id'],
+        'code' => $job['code'],
+        'shopId' => $job['shopId'],
+        'shopName' => $job['shopName'],
+        'paymentStatus' => $paymentStatus,
+        'printStatus' => $printStatus,
+        'statusLabel' => $statusLabel,
+        'progressPercent' => $progressPercent,
+        'dispatchStage' => $job['dispatchStage'] ?? null,
+        'dispatchMessage' => $job['dispatchMessage'] ?? null,
+        'lastPrinterError' => $job['lastPrinterError'] ?? null,
+        'assignedPrinter' => $job['assignedPrinter'] ?? '',
+        'networkEndpoint' => $job['networkEndpoint'] ?? null,
+        'pcAgentOnline' => $pcAgentOnline,
+        'agentDeviceName' => $shop['agentDeviceName'] ?? null,
+        'printedAt' => $job['printedAt'] ?? null,
+        'dispatchedToPcAt' => $job['dispatchedToPcAt'] ?? null,
+        'updatedAt' => gmdate('c'),
+        'job' => $publicJob,
+    ]);
+}
+
 // 15. Payment Webhook
 if ($route === '/api/webhook/payment' && $method === 'POST') {
     $secret = trim((string) (getenv('PAYMENT_WEBHOOK_SECRET') ?: ''));
@@ -3294,6 +3366,52 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
         header('Content-Type: text/plain; charset=utf-8');
         header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Pickup-Printers.cmd"');
         echo $cmdBody;
+        exit;
+    }
+
+    if ($mode === 'pc-software' || $mode === 'pc-software-ps1') {
+        $guiTplPath = BASE_DIR . '/windows-client/PrintFlow-Admin-PC-Software.ps1';
+        if (!file_exists($guiTplPath)) {
+            sendJson(['error' => 'Admin PC Software template not found.'], 404);
+        }
+        $guiScript = str_replace(
+            ['__SERVER_URL__', '__SHOP_ID__', '__SHOP_NAME__', '__AGENT_KEY__', '__BW_PRINTER__', '__COLOR_PRINTER__'],
+            [
+                sanitizePsLiteral($baseUrl),
+                sanitizePsLiteral((string) $shop['id']),
+                sanitizePsLiteral((string) $shop['settings']['shopName']),
+                sanitizePsLiteral((string) $shop['agentKey']),
+                sanitizePsLiteral((string) $shop['settings']['printers']['bwPrinterName']),
+                sanitizePsLiteral((string) $shop['settings']['printers']['colorPrinterName']),
+            ],
+            (string) file_get_contents($guiTplPath)
+        );
+        if ($mode === 'pc-software-ps1') {
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Type: text/plain; charset=utf-8');
+            header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Admin-PC-Software.ps1"');
+            echo $guiScript;
+            exit;
+        }
+        $safeTitleName = preg_replace('/[%&<>|^"]/', '', sanitizePsLiteral((string) $shop['settings']['shopName']));
+        $marker = '#__PRINTFLOW_PS1_START__';
+        $cmdWrapper = implode("\r\n", [
+            '@echo off',
+            "title PrintFlow Admin PC Software - {$safeTitleName}",
+            'set "PF_SELF=%~f0"',
+            'set "PF_DIR=%LOCALAPPDATA%\\PrintFlowAdminPC"',
+            'if not exist "%PF_DIR%" mkdir "%PF_DIR%"',
+            "echo Installing PrintFlow Admin PC Software for {$safeTitleName}...",
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"\$raw = [IO.File]::ReadAllText(\$env:PF_SELF, [Text.Encoding]::UTF8); \$m = '{$marker}'; \$idx = \$raw.IndexOf(\$m); if (\$idx -lt 0) { throw 'Installer payload missing' }; \$ps1 = \$raw.Substring(\$idx + \$m.Length).TrimStart([char]13, [char]10); \$out = Join-Path \$env:PF_DIR 'PrintFlow-Admin-Setup.ps1'; [IO.File]::WriteAllText(\$out, \$ps1, [Text.Encoding]::UTF8); & \$out\"",
+            'if errorlevel 1 pause',
+            'exit /b',
+            $marker,
+            $guiScript,
+        ]);
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Type', 'text/plain; charset=utf-8');
+        header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Admin-PC-Software.cmd"');
+        echo $cmdWrapper;
         exit;
     }
 

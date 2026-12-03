@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Award,
   Bluetooth,
@@ -41,6 +42,7 @@ import {
 } from '../utils/jobFilters';
 import { apiUrl, getAppBasePath } from '../utils/api';
 import { generateQrDataUrl } from '../utils/qrHelper';
+import { PrintStatus } from './PrintStatus';
 
 const AdminStatsView = lazy(() =>
   import('./AdminStats').then((mod) => ({ default: mod.AdminStats }))
@@ -116,6 +118,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [editingShopId, setEditingShopId] = useState<string>('');
 
   const [jobs, setJobs] = useState<PrintJob[]>([]);
+  const [monitoredJobId, setMonitoredJobId] = useState<string | null>(null);
+  const [dismissedAutoMonitorId, setDismissedAutoMonitorId] = useState<string | null>(null);
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [settings, setSettings] = useState<BusinessSettings | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
@@ -1120,6 +1124,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   )}
                 </div>
               ))}
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('clients')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+              >
+                <Laptop className="w-3.5 h-3.5" />
+                <span>{lang === 'hi' ? 'Admin PC सॉफ्टवेयर' : 'Admin PC Software'}</span>
+              </button>
             </div>
 
             <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
@@ -1142,6 +1154,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </span>
             </label>
           </div>
+
+          {/* Live Print Status Monitor (2s /api/print-status/{jobId} poll) */}
+          {(() => {
+            const activeMonitorJob =
+              (monitoredJobId ? jobs.find((j) => j.id === monitoredJobId) : null) ||
+              jobs.find(
+                (j) =>
+                  j.paymentStatus === 'paid' &&
+                  j.printStatus !== 'completed' &&
+                  j.printStatus !== 'cancelled' &&
+                  j.id !== dismissedAutoMonitorId
+              ) ||
+              null;
+            if (!activeMonitorJob) return null;
+            const monitorShop = shops.find((s) => s.id === activeMonitorJob.shopId);
+            return (
+              <PrintStatus
+                jobId={activeMonitorJob.id}
+                lang={lang}
+                initialJob={activeMonitorJob}
+                pcAgentOnlineFallback={Boolean(monitorShop?.pcAgentOnline)}
+                agentDeviceNameFallback={monitorShop?.agentDeviceName || null}
+                ippEndpointConfigured={Boolean(monitorShop?.settings.printers.ippEndpoint)}
+                ippEndpointPreview={monitorShop?.settings.printers.ippEndpoint || ''}
+                onStatusUpdate={(updatedJob) => {
+                  setJobs((prev) => prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)));
+                }}
+                onClose={() => {
+                  setMonitoredJobId(null);
+                  setDismissedAutoMonitorId(activeMonitorJob.id);
+                }}
+              />
+            );
+          })()}
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -1375,6 +1421,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
                             >
                               Auto-Print
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDismissedAutoMonitorId(null);
+                                setMonitoredJobId((prev) => (prev === job.id ? null : job.id));
+                              }}
+                              className={`rounded border p-1.5 cursor-pointer ${
+                                monitoredJobId === job.id
+                                  ? 'border-blue-400 bg-blue-100 text-blue-800'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                              }`}
+                              title={lang === 'hi' ? 'लाइव स्टेटस मॉनिटर (2s)' : 'Live Print Status (2s)'}
+                            >
+                              <Activity className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"
@@ -3363,28 +3424,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Windows 10/11 Print Agent Installer */}
+            {/* Admin PC Software (Windows 10/11 Desktop GUI + Tray + Auto-Print Spooler) */}
             <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
-                  <Monitor className="w-5 h-5" />
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                    <Monitor className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">
+                      {lang === 'hi'
+                        ? 'Admin PC सॉफ्टवेयर (Windows 10/11 डेस्कटॉप ऐप)'
+                        : 'Admin PC Software (Windows 10/11 Desktop App)'}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      {editingShop.settings.shopName} · GUI Window + System Tray + Silent USB/Network Spooler
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    {lang === 'hi'
-                      ? 'Windows 10/11 ऑटो-प्रिंट क्लाइंट व इंस्टॉलर'
-                      : 'Windows 10/11 Auto-Print Client & Installer'}
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    {editingShop.settings.shopName} · Silent USB &amp; Network Printer Spooler
-                  </p>
-                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-semibold shrink-0 ${
+                    editingShop.pcAgentOnline
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      editingShop.pcAgentOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                    }`}
+                  />
+                  <span>
+                    {editingShop.pcAgentOnline
+                      ? `LIVE (${editingShop.agentDeviceName || 'PC'})`
+                      : 'OFFLINE'}
+                  </span>
+                </span>
               </div>
 
               <p className="text-xs text-slate-600 leading-relaxed">
                 {lang === 'hi'
-                  ? 'यह इंस्टॉलर स्क्रिप्ट इस शॉप के लिए पहले से कॉन्फ़िगर है। इसे अपने Windows काउंटर PC पर चलाएं—पेमेंट होते ही PDF और फोटो अपने आप संबंधित B&W या Color प्रिंटर से प्रिंट हो जाएंगे।'
-                  : 'Pre-configured PowerShell setup & silent print agent for this branch. Run it on your shop Windows counter PC to auto-print paid jobs to your local B&W or Color printers.'}
+                  ? 'यह विंडोज़ डेस्कटॉप सॉफ्टवेयर इस शॉप के लिए पहले से सेट है। डाउनलोड करके बस Double-Click करें — लाइव प्रिंट कतार विंडो, सिस्टम ट्रे आइकन, ऑटो-प्रिंट इंजन और डेस्कटॉप शॉर्टकट अपने आप इंस्टॉल हो जाएंगे।'
+                  : 'Complete Windows Desktop Software pre-configured for this shop. Double-click the 1-click .cmd installer to launch a live GUI window, system tray icon, auto-startup, and silent USB/Wi-Fi/LAN auto-printing.'}
               </p>
 
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
@@ -3442,18 +3524,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <ol className="text-xs text-slate-600 space-y-1.5 list-decimal list-inside">
                 <li>
                   {lang === 'hi'
-                    ? 'नीचे से Windows Setup (.ps1) फ़ाइल डाउनलोड करें।'
-                    : 'Download the pre-configured Windows Setup (.ps1) file below.'}
+                    ? 'नीचे से "Admin PC Software (.cmd)" डाउनलोड करें।'
+                    : 'Download the 1-Click "Admin PC Software (.cmd)" installer below.'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'फाइल पर Right-Click करके "Run with PowerShell" चुनें।'
-                    : 'Right-click the file on your Windows PC and click "Run with PowerShell".'}
+                    ? 'अपने काउंटर Windows PC पर फ़ाइल पर Double-Click करें (यदि Windows SmartScreen पूछे तो More Info → Run Anyway दबाएं)।'
+                    : 'Double-click the .cmd file on your Windows Counter PC (if SmartScreen prompts, click More Info → Run Anyway).'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'Shop Settings में Bridge Mode को "Windows / Android Print Agent" पर सेट करें।'
-                    : 'In Shop Settings, set Bridge Mode to "Windows / Android Print Agent".'}
+                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा।'
+                    : 'The desktop window & system tray icon will open, sync your printers, and start live auto-printing.'}
                 </li>
               </ol>
 
@@ -3462,19 +3544,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="button"
                   onClick={() =>
                     void downloadProtectedFile(
-                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}`,
-                      `PrintFlow-${editingShop.slug}-Windows-Setup.ps1`
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software`,
+                      `PrintFlow-${editingShop.slug}-Admin-PC-Software.cmd`
                     )
                   }
-                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                  className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                   <span>
                     {lang === 'hi'
-                      ? `Windows Setup (.ps1) डाउनलोड करें — ${editingShop.slug}`
-                      : `Download Windows Installer (.ps1) — ${editingShop.slug}`}
+                      ? `1-Click Admin PC Software (.cmd) डाउनलोड करें — ${editingShop.slug}`
+                      : `Download Admin PC Software (1-Click .cmd) — ${editingShop.slug}`}
                   </span>
                 </button>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software-ps1`,
+                        `PrintFlow-${editingShop.slug}-Admin-PC-Software.ps1`
+                      )
+                    }
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{lang === 'hi' ? 'GUI Setup (.ps1)' : 'GUI Installer (.ps1)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}`,
+                        `PrintFlow-${editingShop.slug}-Windows-Setup.ps1`
+                      )
+                    }
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{lang === 'hi' ? 'CLI Agent (.ps1)' : 'Headless Agent (.ps1)'}</span>
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() =>
@@ -3483,7 +3595,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       `PrintFlow-${editingShop.slug}-Pickup-Printers.cmd`
                     )
                   }
-                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                  className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
                 >
                   <Laptop className="w-4 h-4" />
                   <span>
