@@ -206,17 +206,18 @@ export default function App() {
       void loadConfigAndQueue(selectedShop);
     });
 
+    const pollMs = activeTab === 'kiosk' ? 3000 : 10000;
     const pollTimer = setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadConfigAndQueue(selectedShop);
       }
-    }, 10000);
+    }, pollMs);
 
     return () => {
       es.close();
       clearInterval(pollTimer);
     };
-  }, [loadConfigAndQueue, selectedShop]);
+  }, [loadConfigAndQueue, selectedShop, activeTab]);
 
   function handleShopSwitch(slug: string) {
     setSelectedShop(slug);

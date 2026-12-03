@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Clock, Loader2, Printer, QrCode, Smartphone } from 'lucide-react';
-import { copy, getStatusLabel } from '../i18n';
+import { AlertTriangle, CheckCircle2, Clock, Loader2, Monitor, Printer, QrCode, Smartphone, Wifi } from 'lucide-react';
+import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
 import type { Language, PrintJob, PublicConfig } from '../types';
 import {
   filterAndSortJobs,
@@ -31,11 +31,17 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
   const t = copy[lang];
   const [counterQr, setCounterQr] = useState('');
   const [waQr, setWaQr] = useState('');
-  const [autoOpenPrintSheet, setAutoOpenPrintSheet] = useState(false);
+  const [autoOpenPrintSheet, setAutoOpenPrintSheet] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const saved = window.localStorage.getItem('printflow_kiosk_autoprint');
+    if (saved !== null) return saved === '1';
+    return new URLSearchParams(window.location.search).get('counter') === '1';
+  });
   const [statusFilter, setStatusFilter] = useState<JobStatusFilter>('all');
   const [fileTypeFilter, setFileTypeFilter] = useState<FileTypeFilter>('all');
   const [sortBy, setSortBy] = useState<JobSortBy>('newest');
   const dispatchFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const autoPrintedSetRef = useRef<Set<string>>(new Set());
 
   const statusCounts = useMemo(() => {
     let pending = 0;
@@ -82,20 +88,44 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
     })();
   }, [counterUrl, waUrl]);
 
-  useEffect(() => {
-    if (!autoOpenPrintSheet || !autoDispatchJobId) return;
+  const triggerKioskPrint = (jobId: string) => {
     const frame = dispatchFrameRef.current;
-    if (!frame) return;
-    frame.src = apiUrl(`/api/jobs/${autoDispatchJobId}/file`);
+    if (!frame || autoPrintedSetRef.current.has(jobId)) return;
+    autoPrintedSetRef.current.add(jobId);
+    frame.src = apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/file`);
     frame.onload = () => {
       try {
         frame.contentWindow?.focus();
         frame.contentWindow?.print();
+        void fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/browser-printed`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'completed',
+            message: 'Printed via Counter Kiosk Auto-Print',
+          }),
+        });
       } catch {
         // Browser blocked silent print if unsupported for this MIME
       }
     };
+  };
+
+  useEffect(() => {
+    if (!autoOpenPrintSheet || !autoDispatchJobId) return;
+    triggerKioskPrint(autoDispatchJobId);
   }, [autoDispatchJobId, autoOpenPrintSheet]);
+
+  // Also watch queue updates (for PHP shared hosting / polling fallback)
+  useEffect(() => {
+    if (!autoOpenPrintSheet) return;
+    for (const j of queue) {
+      if (j.paymentStatus === 'paid' && j.printStatus === 'queued' && !autoPrintedSetRef.current.has(j.id)) {
+        triggerKioskPrint(j.id);
+        break;
+      }
+    }
+  }, [queue, autoOpenPrintSheet]);
 
   return (
     <div className="space-y-6">
@@ -191,15 +221,49 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
             </p>
           </div>
 
-          <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer select-none min-h-[40px]">
-            <input
-              type="checkbox"
-              checked={autoOpenPrintSheet}
-              onChange={(e) => setAutoOpenPrintSheet(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-            />
-            <span>{t.kioskAutoDispatch}</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold ${
+                config.printers.pcAgentOnline
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>
+                {config.printers.pcAgentOnline
+                  ? lang === 'hi'
+                    ? `PC लाइव: ${config.printers.agentDeviceName || 'Counter PC'}`
+                    : `PC Online: ${config.printers.agentDeviceName || 'Counter PC'}`
+                  : lang === 'hi'
+                  ? 'PC एजेंट ऑफलाइन'
+                  : 'PC Agent Offline'}
+              </span>
+            </span>
+
+            {config.printers.ippEndpointConfigured && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-mono font-medium text-blue-800">
+                <Wifi className="w-3.5 h-3.5" />
+                <span>{config.printers.ippEndpointPreview}</span>
+              </span>
+            )}
+
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none min-h-[40px]">
+              <input
+                type="checkbox"
+                checked={autoOpenPrintSheet}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoOpenPrintSheet(checked);
+                  if (typeof window !== 'undefined') {
+                    window.localStorage.setItem('printflow_kiosk_autoprint', checked ? '1' : '0');
+                  }
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              <span>{t.kioskAutoDispatch}</span>
+            </label>
+          </div>
         </div>
 
         {/* Filter & Sort Controls: Status & File Type */}
@@ -338,27 +402,44 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
                       <td className="py-3 pr-4 text-right font-mono font-semibold tabular-nums text-slate-900">
                         ₹{job.pricingBreakdown.totalAmount.toFixed(2)}
                       </td>
-                      <td className="py-3 text-right whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                            job.printStatus === 'completed'
-                              ? 'text-emerald-700'
-                              : job.printStatus === 'printing'
-                              ? 'text-blue-700'
-                              : job.printStatus === 'cancelled'
-                              ? 'text-red-700'
-                              : 'text-amber-700'
-                          }`}
-                        >
-                          {job.printStatus === 'completed' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          ) : job.printStatus === 'printing' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Clock className="w-3.5 h-3.5" />
+                      <td className="py-3 text-right">
+                        <div className="inline-flex flex-col items-end gap-0.5">
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                              job.printStatus === 'completed'
+                                ? 'text-emerald-700'
+                                : job.printStatus === 'printing'
+                                ? 'text-blue-700'
+                                : job.printStatus === 'error' ||
+                                  job.printStatus === 'cancelled' ||
+                                  job.dispatchStage === 'not_sent_pc_offline'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {job.printStatus === 'completed' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : job.printStatus === 'printing' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : job.printStatus === 'error' || job.dispatchStage === 'not_sent_pc_offline' ? (
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5" />
+                            )}
+                            <span>{getStatusLabel(job.printStatus, lang)}</span>
+                          </span>
+                          {(job.dispatchStage || job.dispatchMessage) && (
+                            <span
+                              className={`text-[11px] max-w-[230px] truncate ${
+                                job.dispatchStage === 'not_sent_pc_offline' || job.dispatchStage === 'dispatch_failed'
+                                  ? 'text-red-600 font-medium'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {getDispatchStageLabel(job.dispatchStage, lang) || job.dispatchMessage}
+                            </span>
                           )}
-                          <span>{getStatusLabel(job.printStatus, lang)}</span>
-                        </span>
+                        </div>
                       </td>
                     </tr>
                   );

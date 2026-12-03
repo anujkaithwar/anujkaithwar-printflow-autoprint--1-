@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   CheckCircle2,
   CreditCard,
@@ -8,14 +9,16 @@ import {
   Image as ImageIcon,
   Loader2,
   Minus,
+  Monitor,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
   Search,
   Upload,
+  Wifi,
 } from 'lucide-react';
-import { copy, getStatusLabel } from '../i18n';
+import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
 import type {
   ColorMode,
   Language,
@@ -155,6 +158,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   } | null>(null);
   const [verifyingGateway, setVerifyingGateway] = useState(false);
   const [launchingCheckout, setLaunchingCheckout] = useState(false);
+  const [refreshingLiveStatus, setRefreshingLiveStatus] = useState(false);
+  const autoBrowserPrintedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (initialJobCode) {
@@ -194,6 +199,61 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       setActiveJob(liveJobUpdate);
     }
   }, [liveJobUpdate, activeJob]);
+
+  // Live 2.5s polling while paid job is still queued/printing (works cleanly on both Node & Shared PHP)
+  useEffect(() => {
+    if (
+      !activeJob ||
+      activeJob.paymentStatus !== 'paid' ||
+      activeJob.printStatus === 'completed' ||
+      activeJob.printStatus === 'cancelled' ||
+      activeJob.printStatus === 'error'
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void (async () => {
+        try {
+          const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(activeJob.id)}`));
+          if (res.ok) {
+            const data = await res.json();
+            if (data.job) setActiveJob(data.job);
+          }
+        } catch {
+          // Ignore transient poll error
+        }
+      })();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [activeJob?.id, activeJob?.paymentStatus, activeJob?.printStatus]);
+
+  // Auto-open browser print sheet once when bridgeMode is browser_auto and Counter PC Agent is offline
+  useEffect(() => {
+    if (!activeJob || activeJob.paymentStatus !== 'paid' || activeJob.printStatus !== 'queued') return;
+    if (!config.payment.autoPrintOnPayment) return;
+    if (config.printers.bridgeMode !== 'browser_auto' || config.printers.pcAgentOnline) return;
+    if (autoBrowserPrintedRef.current.has(activeJob.id)) return;
+    const isImageOrPdf =
+      activeJob.mimeType.startsWith('image/') || activeJob.fileExtension === '.pdf';
+    if (!isImageOrPdf) return;
+    autoBrowserPrintedRef.current.add(activeJob.id);
+
+    const frame = printFrameRef.current;
+    if (!frame) return;
+    const triggerDialog = () => {
+      try {
+        frame.contentWindow?.focus();
+        frame.contentWindow?.print();
+        void confirmBrowserPrinted(activeJob.id, 'printing', 'Opened browser print dialog automatically');
+      } catch {
+        // Ignore if popup/print blocked by mobile browser
+      }
+    };
+    const timer = setTimeout(triggerDialog, 500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeJob?.id, activeJob?.paymentStatus, activeJob?.printStatus, config.printers.bridgeMode, config.printers.pcAgentOnline]);
 
   async function handleLookup(codeOrPin: string) {
     const trimmed = codeOrPin.trim();
@@ -555,6 +615,42 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
+  async function confirmBrowserPrinted(
+    jobId: string,
+    status: 'printing' | 'completed',
+    message?: string
+  ) {
+    try {
+      const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/browser-printed`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, message }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.job) setActiveJob(data.job);
+      }
+    } catch {
+      // Ignore confirmation error
+    }
+  }
+
+  async function refreshActiveJobStatus() {
+    if (!activeJob) return;
+    setRefreshingLiveStatus(true);
+    try {
+      const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(activeJob.id)}`));
+      if (res.ok) {
+        const data = await res.json();
+        if (data.job) setActiveJob(data.job);
+      }
+    } catch {
+      // Ignore refresh error
+    } finally {
+      setRefreshingLiveStatus(false);
+    }
+  }
+
   function handlePrintDocument() {
     if (!activeJob) return;
     const isImageOrPdf =
@@ -563,12 +659,18 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       try {
         printFrameRef.current.contentWindow.focus();
         printFrameRef.current.contentWindow.print();
+        if (activeJob.paymentStatus === 'paid') {
+          void confirmBrowserPrinted(activeJob.id, 'completed', 'Printed from device browser');
+        }
         return;
       } catch {
         // Fallback to standard page print
       }
     }
     window.print();
+    if (activeJob.paymentStatus === 'paid') {
+      void confirmBrowserPrinted(activeJob.id, 'completed', 'Printed from device browser');
+    }
   }
 
   async function handleDownloadReceiptPdf() {
@@ -798,9 +900,33 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
             </div>
 
             <div>
-              <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide mb-3">
-                {lang === 'hi' ? 'कनेक्टेड प्रिंटर स्पूलर' : 'Active Printer Routing'}
-              </h3>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">
+                  {lang === 'hi' ? 'प्रिंटर व PC लाइव स्थिति' : 'Printer & PC Live Status'}
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${
+                    config.printers.pcAgentOnline ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      config.printers.pcAgentOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                    }`}
+                  />
+                  {config.printers.pcAgentOnline
+                    ? lang === 'hi'
+                      ? `PC लाइव (${config.printers.agentDeviceName || 'Counter'})`
+                      : `PC Online (${config.printers.agentDeviceName || 'Counter'})`
+                    : config.printers.bridgeMode === 'ipp_network' && config.printers.ippEndpointConfigured
+                    ? lang === 'hi'
+                      ? 'नेटवर्क प्रिंटर मोड'
+                      : 'Network IPP Mode'
+                    : lang === 'hi'
+                    ? 'PC एजेंट ऑफलाइन'
+                    : 'PC Agent Offline'}
+                </span>
+              </div>
               <div className="space-y-2.5 text-xs text-slate-600">
                 <div className="flex items-center justify-between py-1">
                   <span>{t.bwLabel}</span>
@@ -814,6 +940,17 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     {config.printers.colorPrinterName}
                   </span>
                 </div>
+                {config.printers.ippEndpointConfigured && (
+                  <div className="flex items-center justify-between py-1">
+                    <span className="inline-flex items-center gap-1">
+                      <Wifi className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Network IP</span>
+                    </span>
+                    <span className="font-mono text-blue-700 truncate max-w-[200px]">
+                      {config.printers.ippEndpointPreview}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between py-1">
                   <span>{lang === 'hi' ? 'पेपर ट्रे शेष' : 'Paper Tray'}</span>
                   <span className="font-mono tabular-nums text-slate-900">
@@ -1427,23 +1564,146 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               </div>
             ) : (
               <div className="pt-4 border-t border-slate-100 space-y-4">
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-                  <div className="flex items-start gap-3">
-                    {activeJob.printStatus === 'printing' ? (
-                      <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0 mt-0.5" />
-                    ) : (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-                    )}
-                    <div>
-                      <p className="text-sm font-semibold text-slate-900">
-                        {activeJob.printStatus === 'completed' ? t.printCompleted : t.paymentSuccess}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-600 font-mono">
-                        UTR: {activeJob.utrNumber} · {activeJob.assignedPrinter}
-                      </p>
+                {(() => {
+                  const stage = activeJob.dispatchStage;
+                  const notSent = stage === 'not_sent_pc_offline' || stage === 'dispatch_failed' || activeJob.printStatus === 'error';
+                  const isDone = activeJob.printStatus === 'completed';
+                  const isPrinting = activeJob.printStatus === 'printing';
+                  const stageText = getDispatchStageLabel(stage, lang);
+                  return (
+                    <div
+                      className={`rounded-xl border p-4 space-y-3 ${
+                        notSent
+                          ? 'border-red-200 bg-red-50'
+                          : isDone
+                          ? 'border-emerald-200 bg-emerald-50'
+                          : isPrinting
+                          ? 'border-blue-200 bg-blue-50'
+                          : 'border-amber-200 bg-amber-50'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5">
+                          {notSent ? (
+                            <AlertTriangle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+                          ) : isPrinting ? (
+                            <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0 mt-0.5" />
+                          ) : (
+                            <CheckCircle2
+                              className={`w-5 h-5 shrink-0 mt-0.5 ${
+                                isDone ? 'text-emerald-700' : 'text-amber-700'
+                              }`}
+                            />
+                          )}
+                          <div>
+                            <p className="text-sm font-semibold text-slate-900">
+                              {isDone
+                                ? t.printCompleted
+                                : stageText || getStatusLabel(activeJob.printStatus, lang)}
+                            </p>
+                            <p className="mt-1 text-xs text-slate-700">
+                              {activeJob.dispatchMessage ||
+                                (isDone
+                                  ? lang === 'hi'
+                                    ? 'काउंटर से अपना प्रिंट प्राप्त करें।'
+                                    : 'Collect your printed pages at the counter.'
+                                  : lang === 'hi'
+                                  ? 'पेमेंट वेरिफाई हो गया है — प्रिंटर सिग्नल भेजा जा रहा है...'
+                                  : 'Payment verified — syncing with shop printer...')}
+                            </p>
+                            {activeJob.lastPrinterError && (
+                              <p className="mt-1 text-[11px] font-mono text-red-700">
+                                {activeJob.lastPrinterError}
+                              </p>
+                            )}
+                            <p className="mt-1.5 text-[11px] text-slate-600 font-mono">
+                              UTR: {activeJob.utrNumber} · {activeJob.assignedPrinter}
+                              {activeJob.networkEndpoint ? ` (${activeJob.networkEndpoint})` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={refreshingLiveStatus}
+                          onClick={() => void refreshActiveJobStatus()}
+                          title={lang === 'hi' ? 'लाइव स्थिति जांचें' : 'Refresh Live Status'}
+                          className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer shrink-0"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${refreshingLiveStatus ? 'animate-spin' : ''}`} />
+                        </button>
+                      </div>
+
+                      {/* 3-Step Live PC / Network Printer Progress */}
+                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-black/10 text-[11px] font-medium">
+                        <div className="text-emerald-800">
+                          ✓ {lang === 'hi' ? '1. पेमेंट पूर्ण' : '1. Paid'}
+                        </div>
+                        <div
+                          className={
+                            notSent
+                              ? 'text-red-800 font-semibold'
+                              : isDone || isPrinting || stage === 'waiting_for_pc'
+                              ? 'text-blue-800 font-semibold'
+                              : 'text-slate-600'
+                          }
+                        >
+                          {notSent
+                            ? lang === 'hi'
+                              ? '✕ 2. PC ऑफलाइन/फेल'
+                              : '✕ 2. Not Sent'
+                            : isDone || isPrinting
+                            ? lang === 'hi'
+                              ? '✓ 2. PC/प्रिंटर को मिला'
+                              : '✓ 2. Sent to PC'
+                            : lang === 'hi'
+                            ? '● 2. PC प्रतीक्षारत'
+                            : '● 2. Sending to PC'}
+                        </div>
+                        <div
+                          className={
+                            isDone
+                              ? 'text-emerald-800 font-semibold'
+                              : isPrinting
+                              ? 'text-blue-800'
+                              : 'text-slate-500'
+                          }
+                        >
+                          {isDone
+                            ? lang === 'hi'
+                              ? '✓ 3. प्रिंट पूर्ण'
+                              : '✓ 3. Printed'
+                            : isPrinting
+                            ? lang === 'hi'
+                              ? '● 3. प्रिंटिंग...'
+                              : '● 3. Printing...'
+                            : lang === 'hi'
+                            ? '○ 3. प्रतीक्षा'
+                            : '○ 3. Pending'}
+                        </div>
+                      </div>
+
+                      {/* Live Counter PC Connection Strip */}
+                      <div className="flex items-center justify-between text-[11px] pt-1 text-slate-600">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Monitor className="w-3.5 h-3.5" />
+                          <span>
+                            {config.printers.pcAgentOnline
+                              ? lang === 'hi'
+                                ? `काउंटर PC (${config.printers.agentDeviceName || 'PC'}) ऑनलाइन है`
+                                : `Counter PC (${config.printers.agentDeviceName || 'PC'}) is ONLINE`
+                              : lang === 'hi'
+                              ? 'काउंटर Windows PC एजेंट ऑफलाइन है'
+                              : 'Counter Windows PC Agent is OFFLINE'}
+                          </span>
+                        </span>
+                        {config.printers.ippEndpointConfigured && (
+                          <span className="font-mono text-blue-700">IPP: {config.printers.ippEndpointPreview}</span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-2 gap-3 text-center">
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">

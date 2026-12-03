@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   Bluetooth,
   Cable,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Send,
   ShieldCheck,
   Smartphone,
   Store,
@@ -29,7 +31,7 @@ import {
   Wifi,
   XCircle,
 } from 'lucide-react';
-import { copy, getStatusLabel } from '../i18n';
+import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
 import {
   filterAndSortJobs,
   getJobFileCategory,
@@ -167,6 +169,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     color: boolean;
     photo: boolean;
   }>({ bw: false, color: false, photo: false });
+  const [testingNetworkPrinter, setTestingNetworkPrinter] = useState(false);
+  const [networkPrintResult, setNetworkPrintResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [browserAutoPrintEnabled, setBrowserAutoPrintEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem('printflow_admin_browser_autoprint') === '1';
+  });
+  const autoPrintedJobsRef = useRef<Set<string>>(new Set());
 
   const fetchAuthStatus = useCallback(async (currentToken: string) => {
     try {
@@ -275,6 +284,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       void fetchAdminData(token, selectedShopId);
     }
   }, [token, authStatus?.authenticated, liveEventCounter, selectedShopId, fetchAdminData]);
+
+  // Live 3s poll while admin is signed in (keeps PC Agent status & queue fresh on both Node & Shared PHP)
+  useEffect(() => {
+    if (!token || !authStatus?.authenticated) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchAdminData(token, selectedShopId);
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [token, authStatus?.authenticated, selectedShopId, fetchAdminData]);
+
+  // Auto-print queued paid jobs in this Counter Browser when Admin toggles Auto-Print ON
+  useEffect(() => {
+    if (!browserAutoPrintEnabled || !token || !authStatus?.authenticated) return;
+    for (const job of jobs) {
+      if (
+        job.paymentStatus === 'paid' &&
+        job.printStatus === 'queued' &&
+        !autoPrintedJobsRef.current.has(job.id)
+      ) {
+        autoPrintedJobsRef.current.add(job.id);
+        triggerBrowserPrint(job.id);
+        void handleJobAction(job.id, 'mark_completed', {
+          stage: 'printed_by_browser',
+          message: 'Printed via Admin Counter Browser Auto-Print',
+        });
+        break;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs, browserAutoPrintEnabled, token, authStatus?.authenticated]);
 
   useEffect(() => {
     if (token && authStatus?.authenticated && activeSubTab === 'settings' && editingShopId) {
@@ -416,7 +457,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   async function handleJobAction(
     jobId: string,
-    action: 'mark_paid' | 'print_now' | 'mark_completed' | 'cancel' | 'reprint'
+    action: 'mark_paid' | 'print_now' | 'mark_completed' | 'cancel' | 'reprint',
+    extra?: { stage?: string; message?: string }
   ) {
     if (!token) return;
     await fetch(apiUrl(`/api/admin/jobs/${jobId}/action`), {
@@ -425,7 +467,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, ...(extra || {}) }),
     });
     await fetchAdminData(token, selectedShopId);
   }
@@ -781,6 +823,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }
 
+  async function handleTestNetworkPrinter() {
+    if (!token || !settings || !editingShopId) return;
+    setTestingNetworkPrinter(true);
+    setNetworkPrintResult(null);
+    try {
+      const res = await fetch(apiUrl('/api/admin/printers/test-print'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          shopId: editingShopId,
+          endpoint: settings.printers.ippEndpoint,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (data.ok) {
+        setNetworkPrintResult({ ok: true, text: data.message || 'Network test page sent!' });
+      } else {
+        setNetworkPrintResult({
+          ok: false,
+          text: data.error || data.message || 'Network printer unreachable.',
+        });
+      }
+    } catch {
+      setNetworkPrintResult({ ok: false, text: 'Failed to reach server for network printer test.' });
+    } finally {
+      setTestingNetworkPrinter(false);
+    }
+  }
+
   async function handleRemoveRegisteredPrinter(name: string) {
     if (!token || !editingShopId) return;
     try {
@@ -1009,6 +1087,62 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
+          {/* Live Counter PC Agent & Network Printer Status Strip */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {shops.map((s) => (
+                <div
+                  key={s.id}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                    s.pcAgentOnline
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      s.pcAgentOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                    }`}
+                  />
+                  <Monitor className="w-3.5 h-3.5 shrink-0" />
+                  <span className="font-semibold">{s.settings.shopName}:</span>
+                  <span>
+                    {s.pcAgentOnline
+                      ? `LIVE (${s.agentDeviceName || 'Counter PC'})`
+                      : lang === 'hi'
+                      ? 'PC ऑफलाइन'
+                      : 'PC Offline'}
+                  </span>
+                  {s.settings.printers.ippEndpoint && (
+                    <span className="font-mono text-[11px] text-blue-700 border-l border-current/20 pl-2">
+                      {s.settings.printers.ippEndpoint}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={browserAutoPrintEnabled}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setBrowserAutoPrintEnabled(checked);
+                  if (typeof window !== 'undefined') {
+                    window.localStorage.setItem('printflow_admin_browser_autoprint', checked ? '1' : '0');
+                  }
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              <span>
+                {lang === 'hi'
+                  ? 'इस काउंटर ब्राउज़र में ऑटो-प्रिंट चालू करें'
+                  : 'Auto-Print Paid Jobs in This Browser'}
+              </span>
+            </label>
+          </div>
+
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -1178,20 +1312,51 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             {job.paymentStatus === 'paid' ? `Paid (${job.utrNumber || 'UPI'})` : 'Unpaid'}
                           </div>
                         </td>
-                        <td className="py-3 pr-3 whitespace-nowrap">
-                          <span
-                            className={`font-semibold ${
-                              job.printStatus === 'completed'
-                                ? 'text-emerald-700'
-                                : job.printStatus === 'printing'
-                                ? 'text-blue-700'
-                                : job.printStatus === 'cancelled'
-                                ? 'text-red-700'
-                                : 'text-amber-700'
-                            }`}
-                          >
-                            {getStatusLabel(job.printStatus, lang)}
-                          </span>
+                        <td className="py-3 pr-3 max-w-[230px]">
+                          <div className="inline-flex items-center gap-1.5">
+                            {(job.printStatus === 'error' ||
+                              job.dispatchStage === 'not_sent_pc_offline' ||
+                              job.dispatchStage === 'dispatch_failed') && (
+                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                            )}
+                            <span
+                              className={`font-semibold ${
+                                job.printStatus === 'completed'
+                                  ? 'text-emerald-700'
+                                  : job.printStatus === 'printing'
+                                  ? 'text-blue-700'
+                                  : job.printStatus === 'error' ||
+                                    job.printStatus === 'cancelled' ||
+                                    job.dispatchStage === 'not_sent_pc_offline' ||
+                                    job.dispatchStage === 'dispatch_failed'
+                                  ? 'text-red-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {getStatusLabel(job.printStatus, lang)}
+                            </span>
+                          </div>
+                          {(job.dispatchStage || job.dispatchMessage || job.lastPrinterError) && (
+                            <div
+                              className={`mt-0.5 text-[11px] truncate ${
+                                job.dispatchStage === 'not_sent_pc_offline' ||
+                                job.dispatchStage === 'dispatch_failed' ||
+                                job.printStatus === 'error'
+                                  ? 'text-red-700 font-medium'
+                                  : job.dispatchStage === 'sent_to_pc' || job.dispatchStage === 'printing_on_network'
+                                  ? 'text-blue-700 font-medium'
+                                  : 'text-slate-500'
+                              }`}
+                              title={job.dispatchMessage || job.lastPrinterError || ''}
+                            >
+                              {getDispatchStageLabel(job.dispatchStage, lang) || job.dispatchMessage}
+                            </div>
+                          )}
+                          {job.lastPrinterError && (
+                            <div className="text-[10px] font-mono text-red-600 truncate" title={job.lastPrinterError}>
+                              {job.lastPrinterError}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
@@ -2788,25 +2953,78 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   >
                     <option value="browser_auto">Browser / Kiosk Auto-Print</option>
                     <option value="local_agent">Windows / Android Print Agent (Queued)</option>
-                    <option value="ipp_network">IPP / CUPS Network Printer</option>
+                    <option value="ipp_network">Network Printer (Direct IPP / RAW TCP 9100)</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">IPP Endpoint</label>
-                  <input
-                    type="text"
-                    value={settings.printers.ippEndpoint}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        printers: { ...settings.printers, ippEndpoint: e.target.value },
-                      })
-                    }
-                    placeholder="http://192.168.1.50:631/ipp/print"
-                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
-                  />
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Network Printer Endpoint (IPP / Wi-Fi / LAN TCP 9100)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={settings.printers.ippEndpoint}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          printers: { ...settings.printers, ippEndpoint: e.target.value },
+                        })
+                      }
+                      placeholder="192.168.1.50 or http://192.168.1.50:631/ipp/print or socket://192.168.1.50:9100"
+                      className="flex-1 min-h-[42px] rounded-lg border border-slate-300 px-3 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={testingNetworkPrinter}
+                      onClick={() => void handleTestNetworkPrinter()}
+                      className="min-h-[42px] inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {testingNetworkPrinter ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>{lang === 'hi' ? 'टेस्ट नेटवर्क प्रिंट' : 'Test Network Print'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {networkPrintResult && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                    networkPrintResult.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  {networkPrintResult.text}
+                </div>
+              )}
+
+              {editingShop && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    editingShop.pcAgentOnline
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <Monitor className="w-4 h-4" />
+                    <span>
+                      {editingShop.pcAgentOnline
+                        ? `Shop PC Agent ONLINE: ${editingShop.agentDeviceName || 'Counter PC'}`
+                        : 'Shop PC Agent is currently OFFLINE (Install/Start Windows Agent to auto-print on USB & private LAN printers)'}
+                    </span>
+                  </span>
+                  {editingShop.agentLastSeenAt && (
+                    <span className="font-mono text-[11px]">
+                      Last heartbeat: {new Date(editingShop.agentLastSeenAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* WhatsApp Bot Config */}

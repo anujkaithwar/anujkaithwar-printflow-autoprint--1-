@@ -69,6 +69,17 @@ export interface PricingBreakdown {
   currency: string;
 }
 
+export type PrintDispatchStage =
+  | 'awaiting_payment'
+  | 'waiting_for_pc'
+  | 'sent_to_pc'
+  | 'printing_on_network'
+  | 'printed_by_pc'
+  | 'printed_by_network'
+  | 'printed_by_browser'
+  | 'not_sent_pc_offline'
+  | 'dispatch_failed';
+
 export interface PrintJob {
   id: string;
   shopId: string;
@@ -96,6 +107,11 @@ export interface PrintJob {
   upiUri: string;
   printStatus: PrintStatus;
   assignedPrinter: string;
+  networkEndpoint?: string;
+  dispatchStage?: PrintDispatchStage;
+  dispatchMessage?: string;
+  dispatchedToPcAt?: string;
+  lastPrinterError?: string;
   createdAt: string;
   paidAt?: string;
   printedAt?: string;
@@ -211,6 +227,9 @@ export interface ShopConfig {
   reportedPrinters?: SystemPrinterInfo[];
   registeredPrinters?: SystemPrinterInfo[];
   printersSyncedAt?: string;
+  agentLastSeenAt?: string;
+  agentDeviceName?: string;
+  pcAgentOnline?: boolean;
 }
 
 export interface PublicShopSummary {
@@ -249,6 +268,11 @@ export interface PublicConfig {
     colorPrinterName: string;
     photoPrinterName: string;
     bridgeMode: BusinessSettings['printers']['bridgeMode'];
+    ippEndpointConfigured?: boolean;
+    ippEndpointPreview?: string;
+    pcAgentOnline?: boolean;
+    agentDeviceName?: string;
+    agentLastSeenAt?: string;
     paperTrayRemaining: number;
   };
   whatsapp: {

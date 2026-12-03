@@ -192,11 +192,27 @@ export const copy = {
 export function getStatusLabel(status: string, lang: Language): string {
   const map: Record<string, { hi: string; en: string }> = {
     awaiting_payment: { hi: 'पेमेंट बाकी', en: 'Awaiting Payment' },
-    queued: { hi: 'कतार में', en: 'Queued' },
+    queued: { hi: 'कतार में (PC/प्रिंटर प्रतीक्षारत)', en: 'Queued for PC/Printer' },
     printing: { hi: 'प्रिंट हो रहा है', en: 'Printing Now' },
-    completed: { hi: 'प्रिंट पूर्ण', en: 'Completed' },
+    completed: { hi: 'प्रिंट पूर्ण', en: 'Printed' },
     cancelled: { hi: 'रद्द', en: 'Cancelled' },
-    error: { hi: 'त्रुटि', en: 'Error' },
+    error: { hi: 'त्रुटि (प्रिंट नहीं हुआ)', en: 'Print Error' },
   };
   return map[status]?.[lang] || status;
 }
+
+export function getDispatchStageLabel(stage: string | undefined, lang: Language): string {
+  const map: Record<string, { hi: string; en: string }> = {
+    awaiting_payment: { hi: 'पेमेंट प्रतीक्षारत', en: 'Awaiting Payment' },
+    waiting_for_pc: { hi: 'PC / प्रिंटर को भेजा जा रहा है...', en: 'Sending to PC / Printer...' },
+    sent_to_pc: { hi: 'PC पर पहुँच गया · प्रिंट हो रहा है', en: 'Sent to PC · Printing Now' },
+    printing_on_network: { hi: 'नेटवर्क प्रिंटर को भेजा गया', en: 'Sent to Network Printer' },
+    printed_by_pc: { hi: 'PC प्रिंटर द्वारा प्रिंट पूर्ण', en: 'Printed by Shop PC' },
+    printed_by_network: { hi: 'नेटवर्क प्रिंटर से प्रिंट पूर्ण', en: 'Printed via Network Printer' },
+    printed_by_browser: { hi: 'काउंटर ब्राउज़र से प्रिंट पूर्ण', en: 'Printed via Counter Browser' },
+    not_sent_pc_offline: { hi: 'PC पर नहीं गया (PC एजेंट ऑफलाइन है)', en: 'Not Sent to PC (PC Agent Offline)' },
+    dispatch_failed: { hi: 'प्रिंट फेल हुआ — पुनः प्रयास करें', en: 'Print Dispatch Failed' },
+  };
+  return (stage && map[stage]?.[lang]) || '';
+}
+

@@ -531,9 +531,23 @@ function maskSettingsForAdmin(array $settings): array
     return $out;
 }
 
+function isShopPcAgentOnlinePhp(array $shop): bool
+{
+    $last = trim((string) ($shop['agentLastSeenAt'] ?? ''));
+    if ($last === '') {
+        return false;
+    }
+    $ts = strtotime($last);
+    if ($ts === false) {
+        return false;
+    }
+    return (time() - $ts) <= 25;
+}
+
 function maskShopForAdmin(array $shop): array
 {
     $shop['settings'] = maskSettingsForAdmin($shop['settings']);
+    $shop['pcAgentOnline'] = isShopPcAgentOnlinePhp($shop);
     return $shop;
 }
 
@@ -791,6 +805,295 @@ function resolveUploadFilePath(string $storedFilename): string
     return $path;
 }
 
+function parseSafePrinterHostPhp(string $target): ?array
+{
+    $cleaned = trim($target);
+    if ($cleaned === '') {
+        return null;
+    }
+    $isUrl = (bool) preg_match('/^(https?|ipps?|socket):\/\//i', $cleaned);
+    $host = '';
+    $port = null;
+    if (preg_match('/^(?:https?|ipps?|socket):\/\/([^\/:]+)(?::(\d+))?/i', $cleaned, $pm)) {
+        $host = $pm[1];
+        if (!empty($pm[2])) {
+            $port = (int) $pm[2];
+        }
+    } elseif (preg_match('/^([a-zA-Z0-9.-]+)(?::(\d+))?$/', $cleaned, $pm)) {
+        $host = $pm[1];
+        if (!empty($pm[2])) {
+            $port = (int) $pm[2];
+        }
+    }
+    $hostLower = strtolower($host);
+    if (
+        $host === ''
+        || $hostLower === 'localhost'
+        || $host === '127.0.0.1'
+        || $host === '0.0.0.0'
+        || $host === '::1'
+        || strpos($host, '127.') === 0
+        || strpos($host, '169.254.') === 0
+    ) {
+        return null;
+    }
+    if ($port !== null && ($port < 1 || $port > 65535)) {
+        $port = null;
+    }
+    return ['host' => $host, 'port' => $port, 'isUrl' => $isUrl];
+}
+
+function tcpProbePortPhp(string $host, int $port, float $timeoutSec = 0.9): bool
+{
+    $fp = @fsockopen($host, $port, $errno, $errstr, $timeoutSec);
+    if ($fp !== false) {
+        @fclose($fp);
+        return true;
+    }
+    return false;
+}
+
+function resolveJobNetworkEndpointPhp(array $job, array $shop): ?string
+{
+    $targetName = strtolower(trim((string) ($job['assignedPrinter'] ?? '')));
+    $candidates = array_merge(
+        is_array($shop['registeredPrinters'] ?? null) ? $shop['registeredPrinters'] : [],
+        is_array($shop['reportedPrinters'] ?? null) ? $shop['reportedPrinters'] : []
+    );
+    foreach ($candidates as $p) {
+        if (strtolower(trim((string) ($p['name'] ?? ''))) === $targetName) {
+            $portName = (string) ($p['portName'] ?? '');
+            if ($portName !== '' && preg_match('/^(https?|ipps?|socket):\/\//i', $portName)) {
+                return $portName;
+            }
+            $ip = (string) ($p['ipAddress'] ?? '');
+            if ($ip !== '') {
+                return (($p['connectionType'] ?? '') === 'wifi')
+                    ? "http://{$ip}:631/ipp/print"
+                    : "socket://{$ip}:9100";
+            }
+        }
+    }
+    $fallback = trim((string) ($shop['settings']['printers']['ippEndpoint'] ?? ''));
+    return $fallback !== '' ? $fallback : null;
+}
+
+function buildIppAttrPhp(int $tag, string $name, string $val): string
+{
+    return chr($tag) . pack('n', strlen($name)) . $name . pack('n', strlen($val)) . $val;
+}
+
+function buildIppPrintJobPhp(
+    string $printerUri,
+    string $jobName,
+    string $docFmt,
+    int $copies,
+    bool $duplex,
+    string $fileBytes
+): string {
+    $copiesVal = pack('N', max(1, min(200, $copies)));
+    $header = "\x02\x00\x00\x02\x00\x00\x00\x01";
+    return $header
+        . "\x01"
+        . buildIppAttrPhp(0x47, 'attributes-charset', 'utf-8')
+        . buildIppAttrPhp(0x48, 'attributes-natural-language', 'en')
+        . buildIppAttrPhp(0x45, 'printer-uri', $printerUri)
+        . buildIppAttrPhp(0x42, 'requesting-user-name', 'PrintFlow')
+        . buildIppAttrPhp(0x42, 'job-name', substr($jobName, 0, 64))
+        . buildIppAttrPhp(0x49, 'document-format', $docFmt)
+        . "\x02"
+        . buildIppAttrPhp(0x21, 'copies', $copiesVal)
+        . buildIppAttrPhp(0x44, 'sides', $duplex ? 'two-sided-long-edge' : 'one-sided')
+        . "\x03"
+        . $fileBytes;
+}
+
+function sendRawTcp9100Php(string $host, int $port, string $payload, float $timeoutSec = 4.0): array
+{
+    $sock = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, $timeoutSec);
+    if ($sock === false) {
+        return ['ok' => false, 'error' => $errstr ?: "TCP {$host}:{$port} connection failed"];
+    }
+    stream_set_timeout($sock, 5);
+    $total = strlen($payload);
+    $sent = 0;
+    while ($sent < $total) {
+        $written = @fwrite($sock, substr($payload, $sent));
+        if ($written === false || $written === 0) {
+            @fclose($sock);
+            return ['ok' => false, 'error' => "Failed writing to {$host}:{$port}"];
+        }
+        $sent += $written;
+    }
+    @fclose($sock);
+    return ['ok' => true];
+}
+
+function dispatchToNetworkPrinterPhp(
+    string $endpoint,
+    string $fileBytes,
+    string $mimeType,
+    string $ext,
+    string $jobName,
+    int $copies,
+    bool $duplex
+): array {
+    $rawEndpoint = trim($endpoint);
+    $isSocketUri = (bool) preg_match('/^socket:\/\//i', $rawEndpoint);
+    $parsed = parseSafePrinterHostPhp((string) preg_replace('/^socket:\/\//i', '', $rawEndpoint));
+    if ($parsed === null) {
+        return ['ok' => false, 'unreachable' => false, 'message' => 'Invalid or blocked printer host/IP.'];
+    }
+
+    $useTcp9100 = $isSocketUri || $parsed['port'] === 9100;
+    $targetHttpUrl = '';
+    $ippUri = '';
+
+    if (!$useTcp9100 && $parsed['isUrl']) {
+        $targetHttpUrl = (string) preg_replace(['/^ipps:\/\//i', '/^ipp:\/\//i'], ['https://', 'http://'], $rawEndpoint);
+        $ippUri = (string) preg_replace(['/^https:\/\//i', '/^http:\/\//i'], ['ipps://', 'ipp://'], $rawEndpoint);
+    } elseif (!$useTcp9100 && !$parsed['isUrl']) {
+        $p631 = $parsed['port'] ?: 631;
+        if (tcpProbePortPhp($parsed['host'], $p631, 0.9)) {
+            $targetHttpUrl = "http://{$parsed['host']}:{$p631}/ipp/print";
+            $ippUri = "ipp://{$parsed['host']}:{$p631}/ipp/print";
+        } elseif (tcpProbePortPhp($parsed['host'], 9100, 0.9)) {
+            $useTcp9100 = true;
+        } else {
+            return [
+                'ok' => false,
+                'unreachable' => true,
+                'message' => "Printer {$parsed['host']} unreachable on port 631/9100 from server",
+            ];
+        }
+    }
+
+    if ($useTcp9100) {
+        $port = $parsed['port'] ?: 9100;
+        $extLow = strtolower($ext);
+        $rawPayload = ($extLow === '.txt' || $extLow === '.csv') ? ($fileBytes . "\r\n\f") : $fileBytes;
+        $cMax = max(1, min(50, $copies));
+        for ($c = 0; $c < $cMax; $c++) {
+            $tcpRes = sendRawTcp9100Php($parsed['host'], $port, $rawPayload);
+            if (empty($tcpRes['ok'])) {
+                return [
+                    'ok' => false,
+                    'unreachable' => true,
+                    'message' => (string) ($tcpRes['error'] ?? "TCP {$parsed['host']}:{$port} unreachable"),
+                ];
+            }
+        }
+        return [
+            'ok' => true,
+            'method' => 'tcp9100',
+            'message' => "Sent directly to RAW TCP Network Printer ({$parsed['host']}:{$port})",
+        ];
+    }
+
+    $extLow = strtolower($ext);
+    $docFmt = 'application/octet-stream';
+    if ($extLow === '.pdf' || $mimeType === 'application/pdf') {
+        $docFmt = 'application/pdf';
+    } elseif ($extLow === '.jpg' || $extLow === '.jpeg' || $mimeType === 'image/jpeg') {
+        $docFmt = 'image/jpeg';
+    } elseif ($extLow === '.png' || $mimeType === 'image/png') {
+        $docFmt = 'image/png';
+    } elseif ($extLow === '.txt' || $extLow === '.csv' || strpos($mimeType, 'text/') === 0) {
+        $docFmt = 'text/plain';
+    }
+
+    $sendIpp = static function (string $fmt) use ($targetHttpUrl, $ippUri, $jobName, $copies, $duplex, $fileBytes): array {
+        $payload = buildIppPrintJobPhp($ippUri, $jobName, $fmt, $copies, $duplex, $fileBytes);
+        if (function_exists('curl_init')) {
+            $ch = curl_init($targetHttpUrl);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST => true,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/ipp'],
+                CURLOPT_POSTFIELDS => $payload,
+                CURLOPT_TIMEOUT => 5,
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_SSL_VERIFYPEER => true,
+            ]);
+            $raw = curl_exec($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err = curl_error($ch);
+            curl_close($ch);
+            if ($raw === false) {
+                return ['reachable' => false, 'httpOk' => false, 'httpStatus' => 0, 'ippStatus' => 0x0500, 'err' => $err ?: 'IPP connection failed'];
+            }
+            $rawStr = (string) $raw;
+            $ippStatus = strlen($rawStr) >= 4 ? unpack('n', substr($rawStr, 2, 2))[1] : ($httpCode >= 200 && $httpCode < 300 ? 0 : 0x0500);
+            return ['reachable' => true, 'httpOk' => $httpCode >= 200 && $httpCode < 300, 'httpStatus' => $httpCode, 'ippStatus' => (int) $ippStatus];
+        }
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => "Content-Type: application/ipp\r\n",
+                'content' => $payload,
+                'timeout' => 5,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $raw = @file_get_contents($targetHttpUrl, false, $ctx);
+        $httpCode = 0;
+        if (isset($http_response_header) && is_array($http_response_header) && preg_match('/\s(\d{3})\s/', (string) ($http_response_header[0] ?? ''), $sm)) {
+            $httpCode = (int) $sm[1];
+        }
+        if ($raw === false) {
+            return ['reachable' => false, 'httpOk' => false, 'httpStatus' => $httpCode, 'ippStatus' => 0x0500, 'err' => 'Cannot reach IPP printer'];
+        }
+        $rawStr = (string) $raw;
+        $ippStatus = strlen($rawStr) >= 4 ? unpack('n', substr($rawStr, 2, 2))[1] : ($httpCode >= 200 && $httpCode < 300 ? 0 : 0x0500);
+        return ['reachable' => true, 'httpOk' => $httpCode >= 200 && $httpCode < 300, 'httpStatus' => $httpCode, 'ippStatus' => (int) $ippStatus];
+    };
+
+    $res = $sendIpp($docFmt);
+    if (!empty($res['reachable']) && $res['ippStatus'] === 0x040a && $docFmt !== 'application/octet-stream') {
+        $res = $sendIpp('application/octet-stream');
+    }
+    if (empty($res['reachable'])) {
+        return ['ok' => false, 'unreachable' => true, 'message' => (string) ($res['err'] ?? "Cannot reach IPP printer {$targetHttpUrl}")];
+    }
+    if (!empty($res['httpOk']) && $res['ippStatus'] < 0x0100) {
+        return ['ok' => true, 'method' => 'ipp', 'message' => "Sent & accepted by IPP Network Printer ({$targetHttpUrl})"];
+    }
+    return [
+        'ok' => false,
+        'unreachable' => false,
+        'message' => "IPP printer returned HTTP {$res['httpStatus']} / IPP 0x" . dechex((int) $res['ippStatus']),
+    ];
+}
+
+function buildMinimalTestPdfPhp(string $shopName, string $endpoint): string
+{
+    $esc = static fn(string $s): string => str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], preg_replace('/[^\x20-\x7E]/', '', $s) ?: '');
+    $stream = "BT\n/F1 13 Tf\n24 210 Td\n(PrintFlow AutoPrint - Network Test Page) Tj\n"
+        . "0 -24 Td\n/F1 10 Tf\n(Shop: " . $esc($shopName) . ") Tj\n"
+        . "0 -18 Td\n(Endpoint: " . $esc($endpoint) . ") Tj\n"
+        . "0 -18 Td\n(Time: " . $esc(gmdate('c')) . ") Tj\nET\n";
+    $objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 260] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        "4 0 obj\n<< /Length " . strlen($stream) . " >>\nstream\n{$stream}endstream\nendobj\n",
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ];
+    $pdf = "%PDF-1.4\n";
+    $offsets = [0];
+    foreach ($objs as $o) {
+        $offsets[] = strlen($pdf);
+        $pdf .= $o;
+    }
+    $xrefPos = strlen($pdf);
+    $pdf .= "xref\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
+    for ($i = 1; $i <= count($objs); $i++) {
+        $pdf .= sprintf("%010d 00000 n \n", $offsets[$i]);
+    }
+    $pdf .= "trailer\n<< /Size " . (count($objs) + 1) . " /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF\n";
+    return $pdf;
+}
+
 function completeAutoPrintPhp(array &$state, int $jobIdx): void
 {
     $job =& $state['jobs'][$jobIdx];
@@ -804,21 +1107,81 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
             break;
         }
     }
-    $bridge = (string) ($state['shops'][$shopIdx]['settings']['printers']['bridgeMode'] ?? 'browser_auto');
-    if ($bridge === 'local_agent') {
+    $shop = $state['shops'][$shopIdx];
+    $bridge = (string) ($shop['settings']['printers']['bridgeMode'] ?? 'browser_auto');
+    $pcOnline = isShopPcAgentOnlinePhp($shop);
+    $networkEndpoint = resolveJobNetworkEndpointPhp($job, $shop);
+    $job['networkEndpoint'] = $networkEndpoint;
+    unset($job['lastPrinterError']);
+
+    if ($bridge === 'ipp_network' && $networkEndpoint !== null) {
+        try {
+            $filePath = resolveUploadFilePath((string) ($job['storedFilename'] ?? ''));
+            $fileBytes = @file_get_contents($filePath);
+            if ($fileBytes === false) {
+                throw new RuntimeException('Stored document file not found on disk.');
+            }
+            $netRes = dispatchToNetworkPrinterPhp(
+                $networkEndpoint,
+                $fileBytes,
+                (string) ($job['mimeType'] ?? 'application/octet-stream'),
+                (string) ($job['fileExtension'] ?? '.pdf'),
+                trim(((string) ($job['code'] ?? '')) . ' ' . ((string) ($job['originalFilename'] ?? ''))),
+                max(1, (int) ($job['options']['copies'] ?? 1)),
+                (($job['options']['sides'] ?? 'single') === 'double')
+            );
+            if (!empty($netRes['ok'])) {
+                $pages = (int) ($job['printablePages'] ?? 1);
+                $copies = max(1, (int) ($job['options']['copies'] ?? 1));
+                $sheetsUsed = (($job['options']['sides'] ?? 'single') === 'double')
+                    ? (int) ceil(($pages * $copies) / 2)
+                    : ($pages * $copies);
+                $currTray = (int) ($state['shops'][$shopIdx]['settings']['printers']['paperTrayRemaining'] ?? 0);
+                $state['shops'][$shopIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $currTray - $sheetsUsed);
+                $job['printStatus'] = 'completed';
+                $job['printedAt'] = gmdate('c');
+                $job['dispatchStage'] = 'printed_by_network';
+                $job['dispatchMessage'] = (string) ($netRes['message'] ?? 'Printed via Network Printer');
+                awardLoyaltyPointsForJob($state, $job);
+                return;
+            }
+            if ($pcOnline) {
+                $job['printStatus'] = 'queued';
+                $job['dispatchStage'] = 'waiting_for_pc';
+                $job['lastPrinterError'] = (string) ($netRes['message'] ?? 'LAN unreachable from server');
+                $pcName = (string) ($shop['agentDeviceName'] ?? 'PC');
+                $job['dispatchMessage'] = "Direct LAN unreachable from server — sent to Shop PC ({$pcName}) to print on {$networkEndpoint}";
+                return;
+            }
+            $job['printStatus'] = 'queued';
+            $job['dispatchStage'] = 'not_sent_pc_offline';
+            $job['lastPrinterError'] = (string) ($netRes['message'] ?? 'Printer unreachable');
+            $job['dispatchMessage'] = 'Not Sent to Printer: ' . $job['lastPrinterError'] . ' & Counter PC Agent is OFFLINE';
+            return;
+        } catch (Throwable $e) {
+            $job['printStatus'] = 'error';
+            $job['dispatchStage'] = 'dispatch_failed';
+            $job['lastPrinterError'] = $e->getMessage();
+            $job['dispatchMessage'] = 'Network print error: ' . $e->getMessage();
+            return;
+        }
+    }
+
+    if ($bridge === 'local_agent' || $pcOnline) {
         $job['printStatus'] = 'queued';
+        $job['dispatchStage'] = $pcOnline ? 'waiting_for_pc' : 'not_sent_pc_offline';
+        $pcName = (string) ($shop['agentDeviceName'] ?? 'Counter PC');
+        $job['dispatchMessage'] = $pcOnline
+            ? "Paid! Sending to Shop PC ({$pcName})..."
+            : 'Not Sent to PC — Windows Print Agent is OFFLINE on Counter PC';
         return;
     }
-    $pages = (int) ($job['printablePages'] ?? 1);
-    $copies = max(1, (int) ($job['options']['copies'] ?? 1));
-    $sheetsUsed = (($job['options']['sides'] ?? 'single') === 'double')
-        ? (int) ceil(($pages * $copies) / 2)
-        : ($pages * $copies);
-    $currTray = (int) ($state['shops'][$shopIdx]['settings']['printers']['paperTrayRemaining'] ?? 0);
-    $state['shops'][$shopIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $currTray - $sheetsUsed);
-    $job['printStatus'] = 'completed';
-    $job['printedAt'] = gmdate('c');
-    awardLoyaltyPointsForJob($state, $job);
+
+    $job['printStatus'] = 'queued';
+    $job['dispatchStage'] = 'waiting_for_pc';
+    $job['dispatchMessage'] = $networkEndpoint !== null
+        ? "Queued for Counter Browser / PC Agent ({$networkEndpoint}) — Not Printed Yet"
+        : 'Paid! Waiting for Counter PC Browser (/admin or /kiosk Auto-Print) to print...';
 }
 
 function classifyPortConnectionPhp(string $portOrIp, string $driver = ''): array
@@ -993,6 +1356,11 @@ if ($route === '/api/public/config' && $method === 'GET') {
             'colorPrinterName' => $s['printers']['colorPrinterName'],
             'photoPrinterName' => $s['printers']['photoPrinterName'],
             'bridgeMode' => $s['printers']['bridgeMode'],
+            'ippEndpointConfigured' => trim((string) ($s['printers']['ippEndpoint'] ?? '')) !== '',
+            'ippEndpointPreview' => trim((string) ($s['printers']['ippEndpoint'] ?? '')) ?: null,
+            'pcAgentOnline' => isShopPcAgentOnlinePhp($shop),
+            'agentDeviceName' => !empty($shop['agentDeviceName']) ? $shop['agentDeviceName'] : null,
+            'agentLastSeenAt' => !empty($shop['agentLastSeenAt']) ? $shop['agentLastSeenAt'] : null,
             'paperTrayRemaining' => $s['printers']['paperTrayRemaining'],
         ],
         'whatsapp' => [
@@ -1514,6 +1882,52 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     sendJson(['verified' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
 }
 
+// 12b. Browser Print Confirmation (PrintStudio / Kiosk / Counter Browser)
+if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method === 'POST') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') !== 'paid') {
+        sendJson(['error' => 'Payment must be verified before confirming print.'], 400);
+    }
+    $body = getJsonBody();
+    $reqStatus = (($body['status'] ?? '') === 'printing') ? 'printing' : 'completed';
+    $msg = substr(trim((string) ($body['message'] ?? '')), 0, 200);
+    if ($reqStatus === 'printing') {
+        $state['jobs'][$jobIdx]['printStatus'] = 'printing';
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'sent_to_pc';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $msg !== '' ? $msg : 'Opened browser print dialog...';
+    } elseif (($state['jobs'][$jobIdx]['printStatus'] ?? '') !== 'completed') {
+        $state['jobs'][$jobIdx]['printStatus'] = 'completed';
+        $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'printed_by_browser';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $msg !== '' ? $msg : 'Printed via Counter / Client Browser';
+        $pages = (int) ($state['jobs'][$jobIdx]['printablePages'] ?? 1);
+        $copies = max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
+        $sheets = (($state['jobs'][$jobIdx]['options']['sides'] ?? 'single') === 'double')
+            ? (int) ceil(($pages * $copies) / 2)
+            : ($pages * $copies);
+        foreach ($state['shops'] as $sIdx => $sh) {
+            if (($sh['id'] ?? '') === ($state['jobs'][$jobIdx]['shopId'] ?? '')) {
+                $curr = (int) ($sh['settings']['printers']['paperTrayRemaining'] ?? 0);
+                $state['shops'][$sIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $curr - $sheets);
+                break;
+            }
+        }
+        awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+    }
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
+}
+
 // 13. Claim Loyalty
 if (preg_match('#^/api/jobs/([^/]+)/claim-loyalty$#', $route, $m) && $method === 'POST') {
     $jobId = $m[1];
@@ -1796,6 +2210,27 @@ if ($route === '/api/whatsapp/logs' && $method === 'GET') {
 }
 
 // 17. Print Agent Routes (X-Agent-Key)
+if ($route === '/api/agent/heartbeat' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null) {
+        sendJson(['error' => 'Invalid or missing X-Agent-Key'], 401);
+    }
+    $body = getJsonBody();
+    $pcName = substr(trim((string) ($body['pcName'] ?? $_SERVER['HTTP_X_PC_NAME'] ?? '')), 0, 80);
+    $now = gmdate('c');
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') === $shop['id']) {
+            $state['shops'][$sIdx]['agentLastSeenAt'] = $now;
+            if ($pcName !== '') {
+                $state['shops'][$sIdx]['agentDeviceName'] = $pcName;
+            }
+            break;
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'shopId' => $shop['id'], 'agentLastSeenAt' => $now]);
+}
+
 if ($route === '/api/agent/pending' && $method === 'GET') {
     $shop = verifyShopAgentKeyPhp($state);
     if ($shop === null) {
@@ -1805,10 +2240,43 @@ if ($route === '/api/agent/pending' && $method === 'GET') {
     if ($reqShop !== $shop['id']) {
         sendJson(['error' => 'Agent key is not authorized for this shop.'], 403);
     }
-    $pending = array_values(array_filter($state['jobs'], static fn($j) =>
-        ($j['shopId'] ?? '') === $shop['id'] && ($j['paymentStatus'] ?? '') === 'paid' && ($j['printStatus'] ?? '') === 'queued'
-    ));
-    sendJson(['shopId' => $shop['id'], 'shopName' => $shop['settings']['shopName'], 'jobs' => $pending]);
+    $pcName = substr(trim((string) ($_GET['pcName'] ?? $_SERVER['HTTP_X_PC_NAME'] ?? '')), 0, 80);
+    $now = gmdate('c');
+    $wasOnline = isShopPcAgentOnlinePhp($shop);
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') === $shop['id']) {
+            $state['shops'][$sIdx]['agentLastSeenAt'] = $now;
+            if ($pcName !== '') {
+                $state['shops'][$sIdx]['agentDeviceName'] = $pcName;
+            }
+            $shop = $state['shops'][$sIdx];
+            break;
+        }
+    }
+    $pending = [];
+    $dirtyJobs = false;
+    foreach ($state['jobs'] as $jIdx => $j) {
+        if (($j['shopId'] ?? '') === $shop['id'] && ($j['paymentStatus'] ?? '') === 'paid' && ($j['printStatus'] ?? '') === 'queued') {
+            $ep = resolveJobNetworkEndpointPhp($j, $shop);
+            $state['jobs'][$jIdx]['networkEndpoint'] = $ep;
+            if (($j['dispatchStage'] ?? '') === 'not_sent_pc_offline') {
+                $state['jobs'][$jIdx]['dispatchStage'] = 'waiting_for_pc';
+                $devName = (string) ($shop['agentDeviceName'] ?? 'PC');
+                $state['jobs'][$jIdx]['dispatchMessage'] = "Shop PC ({$devName}) connected — picking up job...";
+            }
+            $dirtyJobs = true;
+            $pending[] = $state['jobs'][$jIdx];
+        }
+    }
+    if (!$wasOnline || $dirtyJobs) {
+        saveState($pdo, $state);
+    }
+    sendJson([
+        'shopId' => $shop['id'],
+        'shopName' => $shop['settings']['shopName'],
+        'jobs' => $pending,
+        'pcName' => $shop['agentDeviceName'] ?? null,
+    ]);
 }
 
 if (preg_match('#^/api/agent/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
@@ -1826,6 +2294,13 @@ if (preg_match('#^/api/agent/jobs/([^/]+)/file$#', $route, $m) && $method === 'G
     if (!$job) {
         sendJson(['error' => 'Job not found for this shop.'], 404);
     }
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') === $shop['id']) {
+            $state['shops'][$sIdx]['agentLastSeenAt'] = gmdate('c');
+            break;
+        }
+    }
+    saveState($pdo, $state);
     $filePath = resolveUploadFilePath((string) $job['storedFilename']);
     if (!file_exists($filePath)) {
         sendJson(['error' => 'Stored file not found.'], 404);
@@ -1853,10 +2328,41 @@ if (preg_match('#^/api/agent/jobs/([^/]+)/status$#', $route, $m) && $method === 
         sendJson(['error' => 'Job not found for this shop.'], 404);
     }
     $body = getJsonBody();
-    $st = ($body['status'] ?? '') === 'error' ? 'error' : 'completed';
-    $state['jobs'][$jobIdx]['printStatus'] = $st;
-    if ($st === 'completed') {
-        $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+    $pcName = substr(trim((string) ($body['pcName'] ?? $shop['agentDeviceName'] ?? 'Counter PC')), 0, 80) ?: 'Counter PC';
+    $printerUsed = substr(trim((string) ($body['printerName'] ?? $state['jobs'][$jobIdx]['assignedPrinter'] ?? '')), 0, 120);
+    $msg = substr(trim((string) ($body['message'] ?? '')), 0, 220);
+    $rawSt = (string) ($body['status'] ?? 'completed');
+    $now = gmdate('c');
+
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') === $shop['id']) {
+            $state['shops'][$sIdx]['agentLastSeenAt'] = $now;
+            $state['shops'][$sIdx]['agentDeviceName'] = $pcName;
+            break;
+        }
+    }
+
+    if ($rawSt === 'printing') {
+        $state['jobs'][$jobIdx]['printStatus'] = 'printing';
+        $state['jobs'][$jobIdx]['dispatchedToPcAt'] = $now;
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'sent_to_pc';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $msg !== '' ? $msg : "Sent to PC ({$pcName}) — printing on {$printerUsed}";
+        unset($state['jobs'][$jobIdx]['lastPrinterError']);
+    } elseif ($rawSt === 'error') {
+        $state['jobs'][$jobIdx]['printStatus'] = 'error';
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
+        $errMsg = $msg !== '' ? $msg : 'Windows printer error';
+        $state['jobs'][$jobIdx]['lastPrinterError'] = $errMsg;
+        $state['jobs'][$jobIdx]['dispatchMessage'] = "PC ({$pcName}) print failed: {$errMsg}";
+    } else {
+        $state['jobs'][$jobIdx]['printStatus'] = 'completed';
+        $state['jobs'][$jobIdx]['printedAt'] = $now;
+        if (empty($state['jobs'][$jobIdx]['dispatchedToPcAt'])) {
+            $state['jobs'][$jobIdx]['dispatchedToPcAt'] = $now;
+        }
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'printed_by_pc';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $msg !== '' ? $msg : "Printed by PC ({$pcName}) on {$printerUsed}";
+        unset($state['jobs'][$jobIdx]['lastPrinterError']);
         $pages = (int) ($state['jobs'][$jobIdx]['printablePages'] ?? 1);
         $copies = max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
         $sheets = (($state['jobs'][$jobIdx]['options']['sides'] ?? 'single') === 'double') ? (int) ceil(($pages * $copies) / 2) : ($pages * $copies);
@@ -1879,6 +2385,7 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
         sendJson(['error' => 'Invalid or missing X-Agent-Key'], 401);
     }
     $body = getJsonBody();
+    $pcName = substr(trim((string) ($body['pcName'] ?? $_SERVER['HTTP_X_PC_NAME'] ?? '')), 0, 80);
     $rawPrinters = is_array($body['printers'] ?? null) ? $body['printers'] : [];
     $now = gmdate('c');
     $cleaned = [];
@@ -1916,6 +2423,10 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
         if (($sh['id'] ?? '') === $shop['id']) {
             $state['shops'][$sIdx]['reportedPrinters'] = $cleaned;
             $state['shops'][$sIdx]['printersSyncedAt'] = $now;
+            $state['shops'][$sIdx]['agentLastSeenAt'] = $now;
+            if ($pcName !== '') {
+                $state['shops'][$sIdx]['agentDeviceName'] = $pcName;
+            }
             break;
         }
     }
@@ -2314,8 +2825,15 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         }
         completeAutoPrintPhp($state, $jobIdx);
     } elseif ($action === 'mark_completed') {
+        $stageRaw = (string) ($body['stage'] ?? '');
         $state['jobs'][$jobIdx]['printStatus'] = 'completed';
         $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+        $state['jobs'][$jobIdx]['dispatchStage'] = $stageRaw === 'printed_by_browser' ? 'printed_by_browser' : 'printed_by_pc';
+        $msgRaw = trim((string) ($body['message'] ?? ''));
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== ''
+            ? substr($msgRaw, 0, 220)
+            : ($stageRaw === 'printed_by_browser' ? 'Printed via Counter Browser Auto-Print' : 'Marked printed by Admin');
+        unset($state['jobs'][$jobIdx]['lastPrinterError']);
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
     } elseif ($action === 'cancel') {
         $state['jobs'][$jobIdx]['printStatus'] = 'cancelled';
@@ -2624,6 +3142,43 @@ if ($route === '/api/admin/printers/scan-lan' && $method === 'POST') {
     ]);
 }
 
+if ($route === '/api/admin/printers/test-print' && $method === 'POST') {
+    requireAdmin();
+    $body = getJsonBody();
+    $shop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+    $target = trim((string) ($body['endpoint'] ?? $shop['settings']['printers']['ippEndpoint'] ?? ''));
+    if ($target === '') {
+        sendJson([
+            'ok' => false,
+            'error' => 'Enter a Network Printer IP or IPP URL first (e.g. 192.168.1.50 or http://192.168.1.50:631/ipp/print).',
+        ], 400);
+    }
+    $pdfBytes = buildMinimalTestPdfPhp((string) $shop['settings']['shopName'], $target);
+    $res = dispatchToNetworkPrinterPhp(
+        $target,
+        $pdfBytes,
+        'application/pdf',
+        '.pdf',
+        'PrintFlow-Network-Test',
+        1,
+        false
+    );
+    if (!empty($res['ok'])) {
+        sendJson(['ok' => true, 'message' => $res['message'], 'method' => $res['method'] ?? 'ipp']);
+    }
+    $pcOnline = isShopPcAgentOnlinePhp($shop);
+    $devName = (string) ($shop['agentDeviceName'] ?? 'PC');
+    $statusCode = !empty($res['unreachable']) ? 200 : 400;
+    sendJson([
+        'ok' => false,
+        'unreachable' => !empty($res['unreachable']),
+        'pcAgentOnline' => $pcOnline,
+        'error' => $pcOnline
+            ? "{$res['message']}. Tip: Your Shop PC Agent ({$devName}) is ONLINE — paid jobs will automatically forward through your Shop PC to this LAN printer."
+            : "{$res['message']}. Run the Windows Print Agent on your shop PC to bridge local router printers (192.168.x.x) when hosted in the cloud.",
+    ], $statusCode);
+}
+
 // 25. Admin Test Payment Gateways
 if ($route === '/api/admin/gateways/test' && $method === 'POST') {
     requireAdmin();
@@ -2728,7 +3283,7 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
             . 'elseif($pn -match \'^\\\\\\\\\'){$ct=\'shared\'} '
             . 'elseif($pn -match \'PORTPROMPT|FILE:|NUL:\' -or $_.DriverName -match \'PDF|XPS|OneNote|Fax\'){$ct=\'virtual\'}; '
             . '@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip} }); '
-            . '$body=@{printers=$list}|ConvertTo-Json -Depth 4; '
+            . '$body=@{pcName=$env:COMPUTERNAME;printers=$list}|ConvertTo-Json -Depth 4; '
             . "Invoke-RestMethod -Uri '{$safeServer}/api/agent/printers' -Headers @{'X-Agent-Key'='{$safeKey}'} -Method Post -ContentType 'application/json' -Body \$body -TimeoutSec 15 | Out-Null; "
             . "Write-Host ('SUCCESS! Picked up ' + \$list.Count + ' printer(s) (USB/Wi-Fi/LAN) to {$safeName}.') -ForegroundColor Green";
         $cmdBody = "@echo off\r\ntitle PrintFlow Printer Pickup - {$safeName}\r\n"

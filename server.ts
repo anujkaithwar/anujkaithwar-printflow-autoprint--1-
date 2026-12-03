@@ -228,9 +228,17 @@ function maskSettingsForAdmin(settings: BusinessSettings): BusinessSettings {
   };
 }
 
+function isShopPcAgentOnline(shop: ShopConfig): boolean {
+  if (!shop.agentLastSeenAt) return false;
+  const ts = Date.parse(shop.agentLastSeenAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts < 25000;
+}
+
 function maskShopForAdmin(shop: ShopConfig): ShopConfig {
   return {
     ...shop,
+    pcAgentOnline: isShopPcAgentOnline(shop),
     settings: maskSettingsForAdmin(shop.settings),
   };
 }
@@ -326,6 +334,8 @@ function loadStore(): StoreSchema {
           reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : undefined,
           registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : undefined,
           printersSyncedAt: typeof s.printersSyncedAt === 'string' ? s.printersSyncedAt : undefined,
+          agentLastSeenAt: typeof s.agentLastSeenAt === 'string' ? s.agentLastSeenAt : undefined,
+          agentDeviceName: typeof s.agentDeviceName === 'string' ? s.agentDeviceName : undefined,
         }));
       } else {
         shops = [createDefaultShop(parsed.settings)];
@@ -725,16 +735,300 @@ function resolveUploadPath(storedFilename: string): string {
   return resolved;
 }
 
+function resolveJobNetworkEndpoint(job: PrintJob, shop: ShopConfig): string | undefined {
+  const targetName = (job.assignedPrinter || '').trim().toLowerCase();
+  const candidates = [
+    ...(Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : []),
+    ...(Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : []),
+  ];
+  const matched = candidates.find((p) => p.name.trim().toLowerCase() === targetName);
+  if (matched) {
+    if (matched.portName && /^(https?|ipps?|socket):\/\//i.test(matched.portName)) {
+      return matched.portName;
+    }
+    if (matched.ipAddress) {
+      return matched.connectionType === 'wifi'
+        ? `http://${matched.ipAddress}:631/ipp/print`
+        : `socket://${matched.ipAddress}:9100`;
+    }
+  }
+  const fallback = shop.settings.printers.ippEndpoint?.trim();
+  return fallback || undefined;
+}
+
+function buildIppAttribute(tag: number, name: string, value: Buffer | string): Buffer {
+  const nameBuf = Buffer.from(name, 'utf8');
+  const valBuf = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
+  const out = Buffer.alloc(1 + 2 + nameBuf.length + 2 + valBuf.length);
+  let offset = 0;
+  out.writeUInt8(tag, offset);
+  offset += 1;
+  out.writeUInt16BE(nameBuf.length, offset);
+  offset += 2;
+  nameBuf.copy(out, offset);
+  offset += nameBuf.length;
+  out.writeUInt16BE(valBuf.length, offset);
+  offset += 2;
+  valBuf.copy(out, offset);
+  return out;
+}
+
+function buildIppPrintJobPayload(params: {
+  printerUri: string;
+  jobName: string;
+  documentFormat: string;
+  copies: number;
+  duplex: boolean;
+  fileBuffer: Buffer;
+}): Buffer {
+  const header = Buffer.from([0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01]);
+  const copiesBuf = Buffer.alloc(4);
+  copiesBuf.writeInt32BE(Math.max(1, Math.min(200, params.copies)), 0);
+
+  return Buffer.concat([
+    header,
+    Buffer.from([0x01]), // operation-attributes-tag
+    buildIppAttribute(0x47, 'attributes-charset', 'utf-8'),
+    buildIppAttribute(0x48, 'attributes-natural-language', 'en'),
+    buildIppAttribute(0x45, 'printer-uri', params.printerUri),
+    buildIppAttribute(0x42, 'requesting-user-name', 'PrintFlow'),
+    buildIppAttribute(0x42, 'job-name', params.jobName.slice(0, 64)),
+    buildIppAttribute(0x49, 'document-format', params.documentFormat),
+    Buffer.from([0x02]), // job-attributes-tag
+    buildIppAttribute(0x21, 'copies', copiesBuf),
+    buildIppAttribute(0x44, 'sides', params.duplex ? 'two-sided-long-edge' : 'one-sided'),
+    Buffer.from([0x03]), // end-of-attributes-tag
+    params.fileBuffer,
+  ]);
+}
+
+function sendRawTcp9100(host: string, port: number, payload: Buffer, timeoutMs = 4500): Promise<{ ok: boolean; error?: string }> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok: boolean, error?: string) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ ok, error });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('timeout', () => finish(false, `TCP ${host}:${port} timed out`));
+    socket.once('error', (err) => finish(false, err.message || `TCP ${host}:${port} connection failed`));
+    socket.connect(port, host, () => {
+      socket.write(payload, () => {
+        socket.end(() => finish(true));
+      });
+    });
+  });
+}
+
+function resolveDocumentMimeForIpp(mimeType: string, ext: string): string {
+  const e = ext.toLowerCase();
+  if (e === '.pdf' || mimeType === 'application/pdf') return 'application/pdf';
+  if (e === '.jpg' || e === '.jpeg' || mimeType === 'image/jpeg') return 'image/jpeg';
+  if (e === '.png' || mimeType === 'image/png') return 'image/png';
+  if (e === '.txt' || e === '.csv' || mimeType.startsWith('text/')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+async function dispatchToNetworkPrinter(params: {
+  endpoint: string;
+  fileBuffer: Buffer;
+  mimeType: string;
+  fileExtension: string;
+  jobName: string;
+  copies: number;
+  duplex: boolean;
+}): Promise<{ ok: boolean; method?: 'ipp' | 'tcp9100'; unreachable?: boolean; message: string }> {
+  const rawEndpoint = params.endpoint.trim();
+  const isSocketUri = /^socket:\/\//i.test(rawEndpoint);
+  const parsed = parseSafePrinterHost(rawEndpoint.replace(/^socket:\/\//i, ''));
+  if (!parsed) {
+    return { ok: false, unreachable: false, message: 'Invalid or blocked printer host/IP.' };
+  }
+
+  let useTcp9100 = isSocketUri || parsed.port === 9100;
+  let targetHttpUrl = '';
+  let ippUri = '';
+
+  if (!useTcp9100 && parsed.isUrl) {
+    targetHttpUrl = rawEndpoint.replace(/^ipps:\/\//i, 'https://').replace(/^ipp:\/\//i, 'http://');
+    ippUri = rawEndpoint.replace(/^https:\/\//i, 'ipps://').replace(/^http:\/\//i, 'ipp://');
+  } else if (!useTcp9100 && !parsed.isUrl) {
+    const [open631, open9100] = await Promise.all([
+      tcpProbePort(parsed.host, parsed.port || 631, 1000),
+      tcpProbePort(parsed.host, 9100, 1000),
+    ]);
+    if (open631) {
+      targetHttpUrl = `http://${parsed.host}:${parsed.port || 631}/ipp/print`;
+      ippUri = `ipp://${parsed.host}:${parsed.port || 631}/ipp/print`;
+    } else if (open9100) {
+      useTcp9100 = true;
+    } else {
+      return {
+        ok: false,
+        unreachable: true,
+        message: `Printer ${parsed.host} unreachable on port 631/9100 from server`,
+      };
+    }
+  }
+
+  if (useTcp9100) {
+    const port = parsed.port || 9100;
+    const isText = params.fileExtension === '.txt' || params.fileExtension === '.csv';
+    const rawPayload = isText ? Buffer.concat([params.fileBuffer, Buffer.from('\r\n\f', 'utf8')]) : params.fileBuffer;
+    const copiesCount = Math.max(1, Math.min(50, params.copies));
+    for (let c = 0; c < copiesCount; c++) {
+      const tcpRes = await sendRawTcp9100(parsed.host, port, rawPayload);
+      if (!tcpRes.ok) {
+        return { ok: false, unreachable: true, message: tcpRes.error || `TCP ${parsed.host}:${port} unreachable` };
+      }
+    }
+    return {
+      ok: true,
+      method: 'tcp9100',
+      message: `Sent directly to RAW TCP Network Printer (${parsed.host}:${port})`,
+    };
+  }
+
+  const docFmt = resolveDocumentMimeForIpp(params.mimeType, params.fileExtension);
+  const sendIpp = async (fmt: string) => {
+    const ippBody = buildIppPrintJobPayload({
+      printerUri: ippUri,
+      jobName: params.jobName,
+      documentFormat: fmt,
+      copies: params.copies,
+      duplex: params.duplex,
+      fileBuffer: params.fileBuffer,
+    });
+    const resp = await fetch(targetHttpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/ipp' },
+      body: new Uint8Array(ippBody),
+      signal: AbortSignal.timeout(5000),
+    });
+    const respBuf = Buffer.from(await resp.arrayBuffer());
+    const ippStatus = respBuf.length >= 4 ? respBuf.readUInt16BE(2) : resp.ok ? 0 : 0x0500;
+    return { httpOk: resp.ok, httpStatus: resp.status, ippStatus };
+  };
+
+  try {
+    let res = await sendIpp(docFmt);
+    if (res.ippStatus === 0x040a && docFmt !== 'application/octet-stream') {
+      res = await sendIpp('application/octet-stream');
+    }
+    if (res.httpOk && res.ippStatus < 0x0100) {
+      return {
+        ok: true,
+        method: 'ipp',
+        message: `Sent & accepted by IPP Network Printer (${targetHttpUrl})`,
+      };
+    }
+    return {
+      ok: false,
+      unreachable: false,
+      message: `IPP printer returned HTTP ${res.httpStatus} / IPP 0x${res.ippStatus.toString(16)}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      unreachable: true,
+      message: err instanceof Error ? err.message : `Cannot reach IPP printer ${targetHttpUrl}`,
+    };
+  }
+}
+
 function triggerAutoPrintPipeline(jobId: string): void {
   const job = store.jobs.find((j) => j.id === jobId);
   if (!job || job.paymentStatus !== 'paid') return;
 
   const shop = resolveShop(job.shopId);
+  const bridgeMode = shop.settings.printers.bridgeMode;
+  const pcOnline = isShopPcAgentOnline(shop);
+  const networkEndpoint = resolveJobNetworkEndpoint(job, shop);
+  job.networkEndpoint = networkEndpoint;
+  job.lastPrinterError = undefined;
 
-  // If shop uses local_agent (Windows/Android print agent), keep job in 'queued' or 'printing' until agent picks it up,
-  // or auto-complete in browser_auto mode
-  if (shop.settings.printers.bridgeMode === 'local_agent') {
+  // 1. Network Printer Mode (or explicit network printer when not locked exclusively to local_agent)
+  if (bridgeMode === 'ipp_network' && networkEndpoint) {
+    job.printStatus = 'printing';
+    job.dispatchStage = 'printing_on_network';
+    job.dispatchMessage = `Sending to Network Printer (${networkEndpoint})...`;
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+
+    void (async () => {
+      try {
+        const filePath = resolveUploadPath(job.storedFilename);
+        const fileBuffer = fs.readFileSync(filePath);
+        const netRes = await dispatchToNetworkPrinter({
+          endpoint: networkEndpoint,
+          fileBuffer,
+          mimeType: job.mimeType,
+          fileExtension: job.fileExtension,
+          jobName: `${job.code} ${job.originalFilename}`,
+          copies: job.options.copies,
+          duplex: job.options.sides === 'double',
+        });
+
+        const curr = store.jobs.find((j) => j.id === jobId);
+        if (!curr) return;
+        const livePcOnline = isShopPcAgentOnline(shop);
+
+        if (netRes.ok) {
+          const sheetsUsed =
+            curr.options.sides === 'double'
+              ? Math.ceil((curr.printablePages * curr.options.copies) / 2)
+              : curr.printablePages * curr.options.copies;
+          shop.settings.printers.paperTrayRemaining = Math.max(
+            0,
+            shop.settings.printers.paperTrayRemaining - sheetsUsed
+          );
+          curr.printStatus = 'completed';
+          curr.printedAt = new Date().toISOString();
+          curr.dispatchStage = 'printed_by_network';
+          curr.dispatchMessage = netRes.message;
+          curr.lastPrinterError = undefined;
+          awardLoyaltyPointsForJob(curr);
+          saveStore(store);
+          broadcastEvent('job_updated', sanitizeJobForPublic(curr));
+        } else if (livePcOnline) {
+          curr.printStatus = 'queued';
+          curr.dispatchStage = 'waiting_for_pc';
+          curr.lastPrinterError = netRes.message;
+          curr.dispatchMessage = `Direct LAN unreachable from server — sent to Shop PC (${shop.agentDeviceName || 'PC'}) to print on ${networkEndpoint}`;
+          saveStore(store);
+          broadcastEvent('job_updated', sanitizeJobForPublic(curr));
+        } else {
+          curr.printStatus = 'queued';
+          curr.dispatchStage = 'not_sent_pc_offline';
+          curr.lastPrinterError = netRes.message;
+          curr.dispatchMessage = `Not Sent to Printer: ${netRes.message} & Counter PC Agent is OFFLINE`;
+          saveStore(store);
+          broadcastEvent('job_updated', sanitizeJobForPublic(curr));
+        }
+      } catch (err) {
+        const curr = store.jobs.find((j) => j.id === jobId);
+        if (!curr) return;
+        curr.printStatus = 'error';
+        curr.dispatchStage = 'dispatch_failed';
+        curr.lastPrinterError = err instanceof Error ? err.message : 'Network print failed';
+        curr.dispatchMessage = `Network print error: ${curr.lastPrinterError}`;
+        saveStore(store);
+        broadcastEvent('job_updated', sanitizeJobForPublic(curr));
+      }
+    })();
+    return;
+  }
+
+  // 2. Local PC Agent Mode (or Browser Mode when PC Agent is actively connected)
+  if (bridgeMode === 'local_agent' || pcOnline) {
     job.printStatus = 'queued';
+    job.dispatchStage = pcOnline ? 'waiting_for_pc' : 'not_sent_pc_offline';
+    job.dispatchMessage = pcOnline
+      ? `Paid! Sending to Shop PC (${shop.agentDeviceName || 'Counter PC'})...`
+      : 'Not Sent to PC — Windows Print Agent is OFFLINE on Counter PC';
     saveStore(store);
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
     broadcastEvent('auto_print_dispatch', {
@@ -742,7 +1036,7 @@ function triggerAutoPrintPipeline(jobId: string): void {
       shopId: job.shopId,
       code: job.code,
       printer: job.assignedPrinter,
-      bridgeMode: shop.settings.printers.bridgeMode,
+      bridgeMode,
       originalFilename: job.originalFilename,
       copies: job.options.copies,
       colorMode: job.options.colorMode,
@@ -750,7 +1044,12 @@ function triggerAutoPrintPipeline(jobId: string): void {
     return;
   }
 
-  job.printStatus = 'printing';
+  // 3. Browser / Kiosk Auto-Print Mode (no silent PC agent active — stays queued until Admin/Kiosk/Client prints it)
+  job.printStatus = 'queued';
+  job.dispatchStage = 'waiting_for_pc';
+  job.dispatchMessage = networkEndpoint
+    ? `Queued for Counter Browser / PC Agent (${networkEndpoint}) — Not Printed Yet`
+    : 'Paid! Waiting for Counter PC Browser (/admin or /kiosk Auto-Print) to print...';
   saveStore(store);
   broadcastEvent('job_updated', sanitizeJobForPublic(job));
   broadcastEvent('auto_print_dispatch', {
@@ -758,29 +1057,11 @@ function triggerAutoPrintPipeline(jobId: string): void {
     shopId: job.shopId,
     code: job.code,
     printer: job.assignedPrinter,
-    bridgeMode: shop.settings.printers.bridgeMode,
+    bridgeMode,
     originalFilename: job.originalFilename,
     copies: job.options.copies,
     colorMode: job.options.colorMode,
   });
-
-  setTimeout(() => {
-    const current = store.jobs.find((j) => j.id === jobId);
-    if (!current || current.printStatus !== 'printing') return;
-    const sheetsUsed =
-      current.options.sides === 'double'
-        ? Math.ceil((current.printablePages * current.options.copies) / 2)
-        : current.printablePages * current.options.copies;
-    shop.settings.printers.paperTrayRemaining = Math.max(
-      0,
-      shop.settings.printers.paperTrayRemaining - sheetsUsed
-    );
-    current.printStatus = 'completed';
-    current.printedAt = new Date().toISOString();
-    awardLoyaltyPointsForJob(current);
-    saveStore(store);
-    broadcastEvent('job_updated', sanitizeJobForPublic(current));
-  }, 2400);
 }
 
 function parseWhatsAppCaptionOptions(caption: string, defaultColor: ColorMode): PrintOptions {
@@ -1166,6 +1447,11 @@ async function startServer() {
         colorPrinterName: s.printers.colorPrinterName,
         photoPrinterName: s.printers.photoPrinterName,
         bridgeMode: s.printers.bridgeMode,
+        ippEndpointConfigured: Boolean(s.printers.ippEndpoint?.trim()),
+        ippEndpointPreview: s.printers.ippEndpoint?.trim() || undefined,
+        pcAgentOnline: isShopPcAgentOnline(shop),
+        agentDeviceName: shop.agentDeviceName || undefined,
+        agentLastSeenAt: shop.agentLastSeenAt || undefined,
         paperTrayRemaining: s.printers.paperTrayRemaining,
       },
       whatsapp: {
@@ -1915,6 +2201,42 @@ async function startServer() {
     res.json({ verified: true, job: sanitizeJobForPublic(job) });
   });
 
+  app.post('/api/jobs/:id/browser-printed', (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus !== 'paid') {
+      res.status(400).json({ error: 'Payment must be verified before confirming print.' });
+      return;
+    }
+    const shop = resolveShop(job.shopId);
+    const bodyStatus = req.body?.status === 'printing' ? 'printing' : 'completed';
+    if (bodyStatus === 'printing') {
+      job.printStatus = 'printing';
+      job.dispatchStage = 'sent_to_pc';
+      job.dispatchMessage = String(req.body?.message || 'Opened browser print dialog...').slice(0, 200);
+    } else if (job.printStatus !== 'completed') {
+      job.printStatus = 'completed';
+      job.printedAt = new Date().toISOString();
+      job.dispatchStage = 'printed_by_browser';
+      job.dispatchMessage = String(req.body?.message || 'Printed via Counter / Client Browser').slice(0, 200);
+      const sheetsUsed =
+        job.options.sides === 'double'
+          ? Math.ceil((job.printablePages * job.options.copies) / 2)
+          : job.printablePages * job.options.copies;
+      shop.settings.printers.paperTrayRemaining = Math.max(
+        0,
+        shop.settings.printers.paperTrayRemaining - sheetsUsed
+      );
+      awardLoyaltyPointsForJob(job);
+    }
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ ok: true, job: sanitizeJobForPublic(job) });
+  });
+
   app.post('/api/jobs/:id/claim-loyalty', (req, res) => {
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
@@ -2291,6 +2613,19 @@ async function startServer() {
   });
 
   // ---- Print Agent Routes (Windows & Android Clients using X-Agent-Key) ----
+  app.post('/api/agent/heartbeat', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const pcName = String(req.body?.pcName || req.headers['x-pc-name'] || '').trim().slice(0, 80);
+    shop.agentLastSeenAt = new Date().toISOString();
+    if (pcName) shop.agentDeviceName = pcName;
+    saveStore(store);
+    res.json({ ok: true, shopId: shop.id, agentLastSeenAt: shop.agentLastSeenAt });
+  });
+
   app.get('/api/agent/pending', (req, res) => {
     const shop = verifyShopAgentKey(req);
     if (!shop) {
@@ -2302,10 +2637,31 @@ async function startServer() {
       res.status(403).json({ error: 'Agent key is not authorized for this shop.' });
       return;
     }
+    const pcName = String(req.query.pcName || req.headers['x-pc-name'] || '').trim().slice(0, 80);
+    const now = new Date().toISOString();
+    const wasOnline = isShopPcAgentOnline(shop);
+    shop.agentLastSeenAt = now;
+    if (pcName) shop.agentDeviceName = pcName;
+
     const pendingJobs = store.jobs.filter(
       (j) => j.shopId === shop.id && j.paymentStatus === 'paid' && j.printStatus === 'queued'
     );
-    res.json({ shopId: shop.id, shopName: shop.settings.shopName, jobs: pendingJobs });
+    for (const pj of pendingJobs) {
+      pj.networkEndpoint = resolveJobNetworkEndpoint(pj, shop);
+      if (pj.dispatchStage === 'not_sent_pc_offline') {
+        pj.dispatchStage = 'waiting_for_pc';
+        pj.dispatchMessage = `Shop PC (${shop.agentDeviceName || 'PC'}) connected — picking up job...`;
+      }
+    }
+    if (!wasOnline || pendingJobs.length > 0) {
+      saveStore(store);
+    }
+    res.json({
+      shopId: shop.id,
+      shopName: shop.settings.shopName,
+      jobs: pendingJobs,
+      pcName: shop.agentDeviceName || null,
+    });
   });
 
   app.get('/api/agent/jobs/:id/file', (req, res) => {
@@ -2319,6 +2675,7 @@ async function startServer() {
       res.status(404).json({ error: 'Job not found for this shop.' });
       return;
     }
+    shop.agentLastSeenAt = new Date().toISOString();
     try {
       const filePath = resolveUploadPath(job.storedFilename);
       if (!fs.existsSync(filePath)) {
@@ -2344,10 +2701,32 @@ async function startServer() {
       res.status(404).json({ error: 'Job not found for this shop.' });
       return;
     }
-    const status = req.body?.status === 'error' ? 'error' : 'completed';
-    job.printStatus = status;
-    if (status === 'completed') {
-      job.printedAt = new Date().toISOString();
+    const pcName = String(req.body?.pcName || shop.agentDeviceName || 'Counter PC').trim().slice(0, 80);
+    const printerUsed = String(req.body?.printerName || job.assignedPrinter || '').trim().slice(0, 120);
+    const msg = String(req.body?.message || '').trim().slice(0, 220);
+    const rawStatus = String(req.body?.status || 'completed');
+    const now = new Date().toISOString();
+    shop.agentLastSeenAt = now;
+    shop.agentDeviceName = pcName;
+
+    if (rawStatus === 'printing') {
+      job.printStatus = 'printing';
+      job.dispatchedToPcAt = now;
+      job.dispatchStage = 'sent_to_pc';
+      job.dispatchMessage = msg || `Sent to PC (${pcName}) — printing on ${printerUsed || job.assignedPrinter}`;
+      job.lastPrinterError = undefined;
+    } else if (rawStatus === 'error') {
+      job.printStatus = 'error';
+      job.dispatchStage = 'dispatch_failed';
+      job.lastPrinterError = msg || 'Windows printer error';
+      job.dispatchMessage = `PC (${pcName}) print failed: ${job.lastPrinterError}`;
+    } else {
+      job.printStatus = 'completed';
+      job.printedAt = now;
+      if (!job.dispatchedToPcAt) job.dispatchedToPcAt = now;
+      job.dispatchStage = 'printed_by_pc';
+      job.dispatchMessage = msg || `Printed by PC (${pcName}) on ${printerUsed || job.assignedPrinter}`;
+      job.lastPrinterError = undefined;
       const sheetsUsed =
         job.options.sides === 'double'
           ? Math.ceil((job.printablePages * job.options.copies) / 2)
@@ -2370,6 +2749,7 @@ async function startServer() {
       return;
     }
     const rawPrinters = Array.isArray(req.body?.printers) ? req.body.printers : [];
+    const pcName = String(req.body?.pcName || req.headers['x-pc-name'] || '').trim().slice(0, 80);
     const now = new Date().toISOString();
     const cleaned: SystemPrinterInfo[] = [];
     const seenNames = new Set<string>();
@@ -2397,6 +2777,8 @@ async function startServer() {
 
     shop.reportedPrinters = cleaned;
     shop.printersSyncedAt = now;
+    shop.agentLastSeenAt = now;
+    if (pcName) shop.agentDeviceName = pcName;
     saveStore(store);
     broadcastEvent('printers_updated', { shopId: shop.id, count: cleaned.length, syncedAt: now });
     res.json({ ok: true, count: cleaned.length, syncedAt: now });
@@ -2858,8 +3240,16 @@ async function startServer() {
       saveStore(store);
       triggerAutoPrintPipeline(job.id);
     } else if (action === 'mark_completed') {
+      const stageRaw = String(req.body?.stage || '');
       job.printStatus = 'completed';
       job.printedAt = new Date().toISOString();
+      job.dispatchStage = stageRaw === 'printed_by_browser' ? 'printed_by_browser' : 'printed_by_pc';
+      job.dispatchMessage =
+        String(req.body?.message || '').trim().slice(0, 220) ||
+        (stageRaw === 'printed_by_browser'
+          ? 'Printed via Counter Browser Auto-Print'
+          : 'Marked printed by Admin');
+      job.lastPrinterError = undefined;
       awardLoyaltyPointsForJob(job);
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -3266,6 +3656,49 @@ async function startServer() {
         found.length > 0
           ? `Found ${found.length} network printer(s) on ${prefix}.0/24`
           : `Scanned ${prefix}.0/24 (ports 9100/631) — no open network printers responded.`,
+    });
+  });
+
+  // Admin-Only: Send Real Test Print to Network Printer (IPP / RAW TCP 9100)
+  app.post('/api/admin/printers/test-print', requireAdmin, async (req, res) => {
+    const shop = resolveShop(String(req.body?.shopId || ''));
+    const target = String(req.body?.endpoint || shop.settings.printers.ippEndpoint || '').trim();
+    if (!target) {
+      res.status(400).json({ ok: false, error: 'Enter a Network Printer IP or IPP URL first (e.g. 192.168.1.50 or http://192.168.1.50:631/ipp/print).' });
+      return;
+    }
+
+    const pdfDoc = await PDFDocument.create();
+    const page = pdfDoc.addPage([420, 260]);
+    page.drawText('PrintFlow AutoPrint - Network Printer Test Page', { x: 24, y: 215, size: 13 });
+    page.drawText(`Shop: ${shop.settings.shopName}`, { x: 24, y: 185, size: 11 });
+    page.drawText(`Endpoint: ${target}`, { x: 24, y: 162, size: 10 });
+    page.drawText(`Time: ${new Date().toISOString()}`, { x: 24, y: 138, size: 10 });
+    const pdfBytes = Buffer.from(await pdfDoc.save());
+
+    const result = await dispatchToNetworkPrinter({
+      endpoint: target,
+      fileBuffer: pdfBytes,
+      mimeType: 'application/pdf',
+      fileExtension: '.pdf',
+      jobName: 'PrintFlow-Network-Test',
+      copies: 1,
+      duplex: false,
+    });
+
+    if (result.ok) {
+      res.json({ ok: true, message: result.message, method: result.method });
+      return;
+    }
+
+    const pcOnline = isShopPcAgentOnline(shop);
+    res.status(result.unreachable ? 200 : 400).json({
+      ok: false,
+      unreachable: Boolean(result.unreachable),
+      pcAgentOnline: pcOnline,
+      error: pcOnline
+        ? `${result.message}. Tip: Your Shop PC Agent (${shop.agentDeviceName || 'PC'}) is ONLINE — paid jobs will automatically forward through your Shop PC to this LAN printer.`
+        : `${result.message}. Run the Windows Print Agent on your shop PC to bridge local router printers (192.168.x.x) when hosted in the cloud.`,
     });
   });
 
@@ -3682,7 +4115,7 @@ async function startServer() {
         `elseif($pn -match '^\\\\\\\\'){$ct='shared'} ` +
         `elseif($pn -match 'PORTPROMPT|FILE:|NUL:' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax'){$ct='virtual'}; ` +
         `@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip} }); ` +
-        `$body=@{printers=$list}|ConvertTo-Json -Depth 4; ` +
+        `$body=@{pcName=$env:COMPUTERNAME;printers=$list}|ConvertTo-Json -Depth 4; ` +
         `Invoke-RestMethod -Uri '${safeServer}/api/agent/printers' -Headers @{'X-Agent-Key'='${safeKey}'} -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 15 | Out-Null; ` +
         `Write-Host ('SUCCESS! Picked up ' + $list.Count + ' printer(s) (USB/Wi-Fi/LAN) to ${safeName}.') -ForegroundColor Green`;
 

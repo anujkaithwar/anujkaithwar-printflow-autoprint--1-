@@ -2,9 +2,10 @@
 .SYNOPSIS
   PrintFlow AutoPrint — Windows Print Agent & Installer (Windows 10 / 11)
 .DESCRIPTION
-  Installs the PrintFlow silent auto-print agent for a specific shop branch,
-  creates a Desktop shortcut, optionally enables Windows startup, and dispatches
-  paid print jobs directly to your local USB or Network Windows printers.
+  Installs the PrintFlow live silent auto-print agent for a specific shop branch,
+  reports real-time PC online status & printers, dispatches paid jobs directly to
+  USB / Wi-Fi / LAN / Shared printers (including direct LAN IPP & RAW TCP 9100),
+  and reports genuine printing/completed/error status back to the server.
 #>
 
 param(
@@ -23,7 +24,7 @@ Write-Host " PrintFlow AutoPrint — Windows Client Setup" -ForegroundColor Cyan
 Write-Host "===============================================" -ForegroundColor Cyan
 
 if ($ServerUrl -like "__*") {
-  $ServerUrl = Read-Host "Enter PrintFlow Server URL (e.g. https://your-app.run.app)"
+  $ServerUrl = Read-Host "Enter PrintFlow Server URL (e.g. https://your-domain.com)"
 }
 if ($ShopId -like "__*") {
   $ShopId = Read-Host "Enter Shop ID"
@@ -76,7 +77,6 @@ function Get-PrintFlowPrinterPayload {
   return $list
 }
 
-# List available Windows printers and sync to server so Admin Panel shows them
 Write-Host "`nDetected Windows Printers (USB / Wi-Fi / LAN / Shared):" -ForegroundColor Yellow
 $DetectedPrinters = Get-PrintFlowPrinterPayload
 $DetectedPrinters | ForEach-Object {
@@ -89,9 +89,9 @@ $DetectedPrinters | ForEach-Object {
 } | Format-Table -AutoSize
 
 try {
-  $printerPayload = @{ printers = $DetectedPrinters } | ConvertTo-Json -Depth 4
+  $printerPayload = @{ pcName = $env:COMPUTERNAME; printers = $DetectedPrinters } | ConvertTo-Json -Depth 4
   Invoke-RestMethod -Uri "$($ServerUrl.TrimEnd('/'))/api/agent/printers" -Headers @{ "X-Agent-Key" = $AgentKey } -Method Post -ContentType "application/json" -Body $printerPayload -TimeoutSec 10 | Out-Null
-  Write-Host "Synced $($DetectedPrinters.Count) Windows printer(s) to Admin Panel." -ForegroundColor Green
+  Write-Host "Synced $($DetectedPrinters.Count) Windows printer(s) to Admin Panel ($($env:COMPUTERNAME) ONLINE)." -ForegroundColor Green
 } catch {
   Write-Host "Note: Could not pre-sync printers during setup ($($_.Exception.Message)). Agent will sync automatically when started." -ForegroundColor DarkYellow
 }
@@ -117,51 +117,286 @@ $ConfigObj | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding U
 
 $AgentScript = @'
 $ErrorActionPreference = "Continue"
+Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 $InstallDir = Join-Path $env:LOCALAPPDATA "PrintFlowAgent"
 $ConfigPath = Join-Path $InstallDir "config.json"
 $TempDir = Join-Path $env:TEMP "PrintFlowJobs"
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 $cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-$headers = @{ "X-Agent-Key" = $cfg.agentKey }
+$pcName = $env:COMPUTERNAME
+$headers = @{ "X-Agent-Key" = $cfg.agentKey; "X-PC-Name" = $pcName }
 
-function Sync-InstalledPrinters {
+function Get-InstalledPrinterTable {
+  $portMap = @{}
   try {
-    $portMap = @{}
     foreach ($pt in @(Get-PrinterPort -ErrorAction SilentlyContinue)) {
       if ($pt.Name) { $portMap[$pt.Name] = $pt }
     }
-    $list = @(Get-Printer | Select-Object Name, DriverName, PrinterStatus, Default, PortName | ForEach-Object {
-      $portName = [string]$_.PortName
-      $portObj = if ($portName -and $portMap.ContainsKey($portName)) { $portMap[$portName] } else { $null }
-      $hostAddr = if ($portObj -and $portObj.PrinterHostAddress) { [string]$portObj.PrinterHostAddress } else { "" }
-      if (-not $hostAddr -and $portName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $hostAddr = $Matches[1] }
-      $conn = "unknown"
-      if ($portName -match '^USB\d*|^DOT4|USBPRINT') { $conn = "usb" }
-      elseif ($portName -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|^HPWSD|ipp|airprint|wifi|wlan') { $conn = "wifi" }
-      elseif ($hostAddr -or $portName -match '^IP_|^TCPIP|^9100|^LPR|Standard TCP') { $conn = "lan" }
-      elseif ($portName -match '^BTH|Bluetooth') { $conn = "bluetooth" }
-      elseif ($portName -match '^\\\\') { $conn = "shared" }
-      elseif ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax') { $conn = "virtual" }
+  } catch { }
+  return @(Get-Printer | Select-Object Name, DriverName, PrinterStatus, Default, PortName | ForEach-Object {
+    $portName = [string]$_.PortName
+    $portObj = if ($portName -and $portMap.ContainsKey($portName)) { $portMap[$portName] } else { $null }
+    $hostAddr = if ($portObj -and $portObj.PrinterHostAddress) { [string]$portObj.PrinterHostAddress } else { "" }
+    if (-not $hostAddr -and $portName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $hostAddr = $Matches[1] }
+    $conn = "unknown"
+    if ($portName -match '^USB\d*|^DOT4|USBPRINT') { $conn = "usb" }
+    elseif ($portName -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|^HPWSD|ipp|airprint|wifi|wlan') { $conn = "wifi" }
+    elseif ($hostAddr -or $portName -match '^IP_|^TCPIP|^9100|^LPR|Standard TCP') { $conn = "lan" }
+    elseif ($portName -match '^BTH|Bluetooth') { $conn = "bluetooth" }
+    elseif ($portName -match '^\\\\') { $conn = "shared" }
+    elseif ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax') { $conn = "virtual" }
+    @{
+      name = $_.Name
+      driver = $_.DriverName
+      status = [string]$_.PrinterStatus
+      isDefault = [bool]$_.Default
+      connectionType = $conn
+      portName = $portName
+      ipAddress = $hostAddr
+    }
+  })
+}
 
-      @{
-        name = $_.Name
-        driver = $_.DriverName
-        status = [string]$_.PrinterStatus
-        isDefault = [bool]$_.Default
-        connectionType = $conn
-        portName = $portName
-        ipAddress = $hostAddr
-      }
-    })
-    $payload = @{ printers = $list } | ConvertTo-Json -Depth 4
+function Sync-InstalledPrinters {
+  try {
+    $list = Get-InstalledPrinterTable
+    $payload = @{ pcName = $pcName; printers = $list } | ConvertTo-Json -Depth 4
     Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
-  } catch {
-    # Non-fatal printer sync error
+  } catch { }
+}
+
+function New-IppAttrBytes([byte]$tag, [string]$name, [byte[]]$valBytes) {
+  $nb = [System.Text.Encoding]::UTF8.GetBytes($name)
+  $nLen = [BitConverter]::GetBytes([uint16]$nb.Length)
+  [Array]::Reverse($nLen)
+  $vLen = [BitConverter]::GetBytes([uint16]$valBytes.Length)
+  [Array]::Reverse($vLen)
+  $ms = New-Object System.IO.MemoryStream
+  $ms.WriteByte($tag)
+  $ms.Write($nLen, 0, 2)
+  $ms.Write($nb, 0, $nb.Length)
+  $ms.Write($vLen, 0, 2)
+  $ms.Write($valBytes, 0, $valBytes.Length)
+  return $ms.ToArray()
+}
+
+function Send-PrintFlowIppJob([string]$httpUrl, [string]$jobName, [string]$docFmt, [int]$copies, [bool]$duplex, [byte[]]$fileBytes) {
+  $ippUri = ($httpUrl -replace '^https://','ipps://' -replace '^http://','ipp://')
+  $ms = New-Object System.IO.MemoryStream
+  $hdr = [byte[]]@(0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01)
+  $ms.Write($hdr, 0, $hdr.Length)
+  $ms.WriteByte(0x01)
+  foreach ($pair in @(
+    @(0x47, "attributes-charset", "utf-8"),
+    @(0x48, "attributes-natural-language", "en"),
+    @(0x45, "printer-uri", $ippUri),
+    @(0x42, "requesting-user-name", "PrintFlow-$pcName"),
+    @(0x42, "job-name", $jobName.Substring(0, [Math]::Min(64, $jobName.Length))),
+    @(0x49, "document-format", $docFmt)
+  )) {
+    $b = New-IppAttrBytes ([byte]$pair[0]) ([string]$pair[1]) ([System.Text.Encoding]::UTF8.GetBytes([string]$pair[2]))
+    $ms.Write($b, 0, $b.Length)
+  }
+  $ms.WriteByte(0x02)
+  $cBytes = [BitConverter]::GetBytes([int32][Math]::Max(1, $copies))
+  [Array]::Reverse($cBytes)
+  $bCopies = New-IppAttrBytes 0x21 "copies" $cBytes
+  $ms.Write($bCopies, 0, $bCopies.Length)
+  $sidesStr = if ($duplex) { "two-sided-long-edge" } else { "one-sided" }
+  $bSides = New-IppAttrBytes 0x44 "sides" ([System.Text.Encoding]::UTF8.GetBytes($sidesStr))
+  $ms.Write($bSides, 0, $bSides.Length)
+  $ms.WriteByte(0x03)
+  $ms.Write($fileBytes, 0, $fileBytes.Length)
+  $payload = $ms.ToArray()
+
+  $resp = Invoke-WebRequest -Uri $httpUrl -Method Post -ContentType "application/ipp" -Body $payload -TimeoutSec 15 -UseBasicParsing
+  if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+    throw "IPP printer returned HTTP $($resp.StatusCode)"
   }
 }
 
-Write-Host "PrintFlow Windows Agent active for [$($cfg.shopName)] ($($cfg.shopId))" -ForegroundColor Green
+function Send-PrintFlowTcp9100([string]$targetHost, [int]$port, [byte[]]$fileBytes, [int]$copies) {
+  for ($c = 1; $c -le [Math]::Max(1, $copies); $c++) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $iar = $client.BeginConnect($targetHost, $port, $null, $null)
+    if (-not $iar.AsyncWaitHandle.WaitOne(3500, $false)) {
+      $client.Close()
+      throw "Timed out connecting to RAW TCP $targetHost`:$port"
+    }
+    $client.EndConnect($iar)
+    $stream = $client.GetStream()
+    $stream.Write($fileBytes, 0, $fileBytes.Length)
+    $stream.Flush()
+    $stream.Close()
+    $client.Close()
+  }
+}
+
+function Send-PrintFlowImageDotNet([string]$filePath, [string]$printerName, [int]$copies, [bool]$landscape) {
+  $img = [System.Drawing.Image]::FromFile($filePath)
+  try {
+    $pd = New-Object System.Drawing.Printing.PrintDocument
+    if (-not [string]::IsNullOrWhiteSpace($printerName)) {
+      $pd.PrinterSettings.PrinterName = $printerName
+    }
+    $pd.PrinterSettings.Copies = [int16][Math]::Max(1, [Math]::Min(100, $copies))
+    if ($landscape -or ($img.Width -gt $img.Height)) {
+      $pd.DefaultPageSettings.Landscape = $true
+    }
+    $pd.add_PrintPage({
+      param($sender, $ev)
+      $bounds = $ev.MarginBounds
+      $ratio = [Math]::Min($bounds.Width / $img.Width, $bounds.Height / $img.Height)
+      $w = [int]($img.Width * $ratio)
+      $h = [int]($img.Height * $ratio)
+      $x = [int]($bounds.X + (($bounds.Width - $w) / 2))
+      $y = [int]($bounds.Y + (($bounds.Height - $h) / 2))
+      $ev.Graphics.DrawImage($img, $x, $y, $w, $h)
+      $ev.HasMorePages = $false
+    })
+    $pd.Print()
+  } finally {
+    $img.Dispose()
+  }
+}
+
+function Find-SilentPdfExe {
+  $candidates = @(
+    "$env:LOCALAPPDATA\SumatraPDF\SumatraPDF.exe",
+    "$env:ProgramFiles\SumatraPDF\SumatraPDF.exe",
+    "${env:ProgramFiles(x86)}\SumatraPDF\SumatraPDF.exe",
+    "$env:ProgramFiles\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+    "${env:ProgramFiles(x86)}\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+    "$env:ProgramFiles\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+    "${env:ProgramFiles(x86)}\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe",
+    "$env:ProgramFiles\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"
+  )
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path $p)) { return $p }
+  }
+  return $null
+}
+
+function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter) {
+  $ext = if ($job.fileExtension) { [string]$job.fileExtension.ToLower() } else { [IO.Path]::GetExtension($localFile).ToLower() }
+  $copies = [Math]::Max(1, [int]$job.options.copies)
+  $duplex = ($job.options.sides -eq "double")
+  $netEp = [string]$job.networkEndpoint
+
+  # 1) Direct Network Printer (IPP / RAW TCP 9100) from Shop PC if networkEndpoint configured
+  if (-not [string]::IsNullOrWhiteSpace($netEp) -and ($ext -in @(".pdf", ".jpg", ".jpeg", ".png", ".txt", ".csv"))) {
+    $bytes = [System.IO.File]::ReadAllBytes($localFile)
+    if ($netEp -match '^socket://([^/:]+)(?::(\d+))?') {
+      $h = $Matches[1]
+      $pt = if ($Matches[2]) { [int]$Matches[2] } else { 9100 }
+      Send-PrintFlowTcp9100 $h $pt $bytes $copies
+      return "Printed via Shop PC -> RAW TCP ($h`:$pt)"
+    }
+    if ($netEp -match '^(https?|ipps?)://') {
+      $httpUrl = ($netEp -replace '^ipps://','https://' -replace '^ipp://','http://')
+      $fmt = switch ($ext) {
+        ".pdf" { "application/pdf" }
+        ".jpg" { "image/jpeg" }
+        ".jpeg" { "image/jpeg" }
+        ".png" { "image/png" }
+        default { "text/plain" }
+      }
+      Send-PrintFlowIpp $httpUrl "$($job.code) $($job.originalFilename)" $fmt $copies $duplex $bytes
+      return "Printed via Shop PC -> IPP ($httpUrl)"
+    }
+  }
+
+  # Resolve fallback Windows default printer if empty
+  $resolvedPrinter = $targetPrinter
+  if ([string]::IsNullOrWhiteSpace($resolvedPrinter)) {
+    $def = Get-Printer | Where-Object { $_.Default -eq $true } | Select-Object -First 1
+    if ($def) { $resolvedPrinter = [string]$def.Name }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($resolvedPrinter)) {
+    $matchedLocal = Get-Printer -Name $resolvedPrinter -ErrorAction SilentlyContinue
+    if (-not $matchedLocal) {
+      $def2 = Get-Printer | Where-Object { $_.Default -eq $true -or $_.Name -notmatch 'PDF|XPS|OneNote|Fax' } | Select-Object -First 1
+      if ($def2) { $resolvedPrinter = [string]$def2.Name }
+    }
+  }
+
+  # 2) Images: Reliable native .NET PrintDocument (works on every USB/Wi-Fi Windows printer)
+  if ($ext -in @(".jpg", ".jpeg", ".png", ".bmp", ".gif")) {
+    Send-PrintFlowImageDotNet $localFile $resolvedPrinter $copies ($job.options.orientation -eq "landscape")
+    return "Printed image via Windows Spooler ($resolvedPrinter)"
+  }
+
+  # 3) Plain text / CSV: Out-Printer
+  if ($ext -in @(".txt", ".csv")) {
+    $txtContent = Get-Content -Path $localFile -Raw
+    for ($c = 1; $c -le $copies; $c++) {
+      if (-not [string]::IsNullOrWhiteSpace($resolvedPrinter)) {
+        $txtContent | Out-Printer -Name $resolvedPrinter
+      } else {
+        $txtContent | Out-Printer
+      }
+    }
+    return "Printed text via Windows Spooler ($resolvedPrinter)"
+  }
+
+  # 4) PDF: Try silent PDF print engine (SumatraPDF / Adobe / Foxit) -> IPP port IP -> PrintTo verb
+  if ($ext -eq ".pdf") {
+    $pdfExe = Find-SilentPdfExe
+    if ($pdfExe) {
+      if ($pdfExe -like "*SumatraPDF*") {
+        $arg = if ($resolvedPrinter) { "-print-to `"$resolvedPrinter`" -silent `"$localFile`"" } else { "-print-to-default -silent `"$localFile`"" }
+        for ($c = 1; $c -le $copies; $c++) {
+          $proc = Start-Process -FilePath $pdfExe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
+        }
+        return "Printed PDF via SumatraPDF ($resolvedPrinter)"
+      } else {
+        for ($c = 1; $c -le $copies; $c++) {
+          $arg = "/n /t `"$localFile`" `"$resolvedPrinter`""
+          Start-Process -FilePath $pdfExe -ArgumentList $arg -WindowStyle Hidden -Wait
+        }
+        return "Printed PDF via Acrobat/Foxit ($resolvedPrinter)"
+      }
+    }
+    # Check if matched Windows printer has a LAN IP port we can send IPP/9100 directly
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPrinter)) {
+      $pObj = Get-Printer -Name $resolvedPrinter -ErrorAction SilentlyContinue
+      if ($pObj -and $pObj.PortName) {
+        $pt = Get-PrinterPort -Name $pObj.PortName -ErrorAction SilentlyContinue
+        $lanIp = if ($pt -and $pt.PrinterHostAddress) { [string]$pt.PrinterHostAddress } elseif ($pObj.PortName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $Matches[1] } else { "" }
+        if ($lanIp) {
+          $bytes = [System.IO.File]::ReadAllBytes($localFile)
+          try {
+            Send-PrintFlowIpp "http://$lanIp`:631/ipp/print" "$($job.code)" "application/pdf" $copies $duplex $bytes
+            return "Printed PDF directly to printer IP $lanIp (IPP 631)"
+          } catch {
+            Send-PrintFlowTcp9100 $lanIp 9100 $bytes $copies
+            return "Printed PDF directly to printer IP $lanIp (RAW 9100)"
+          }
+        }
+      }
+    }
+  }
+
+  # 5) Fallback Shell PrintTo / Print verb (check verb exists so we don't fake success)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo $localFile
+  $hasPrintTo = $psi.Verbs -contains "PrintTo" -or $psi.Verbs -contains "printto"
+  $hasPrint = $psi.Verbs -contains "Print" -or $psi.Verbs -contains "print"
+  if (-not $hasPrintTo -and -not $hasPrint) {
+    throw "No Windows silent print app (install SumatraPDF or set Network Printer IP) for $ext files"
+  }
+  for ($c = 1; $c -le $copies; $c++) {
+    if ($hasPrintTo -and -not [string]::IsNullOrWhiteSpace($resolvedPrinter)) {
+      Start-Process -FilePath $localFile -Verb PrintTo -ArgumentList "`"$resolvedPrinter`"" -WindowStyle Hidden -Wait
+    } else {
+      Start-Process -FilePath $localFile -Verb Print -WindowStyle Hidden -Wait
+    }
+  }
+  return "Dispatched via Windows Print Spooler ($resolvedPrinter)"
+}
+
+Write-Host "PrintFlow Windows Agent active on [$pcName] for [$($cfg.shopName)] ($($cfg.shopId))" -ForegroundColor Green
 Write-Host "Polling $($cfg.serverUrl) every $($cfg.pollSeconds)s... Press Ctrl+C to stop."
 Sync-InstalledPrinters
 $loopCount = 0
@@ -173,34 +408,60 @@ while ($true) {
       Sync-InstalledPrinters
     }
 
-    $pendingUrl = "$($cfg.serverUrl)/api/agent/pending?shopId=$([uri]::EscapeDataString($cfg.shopId))"
+    $pendingUrl = "$($cfg.serverUrl)/api/agent/pending?shopId=$([uri]::EscapeDataString($cfg.shopId))&pcName=$([uri]::EscapeDataString($pcName))"
     $resp = Invoke-RestMethod -Uri $pendingUrl -Headers $headers -Method Get -TimeoutSec 15
 
     foreach ($job in $resp.jobs) {
-      Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Dispatching $($job.code): $($job.originalFilename) ($($job.options.colorMode), $($job.options.copies) copies)" -ForegroundColor Cyan
-      $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
-      $localFile = Join-Path $TempDir "$($job.id)$safeExt"
-
-      $fileUrl = "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/file"
-      Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $localFile -TimeoutSec 60
-
-      $targetPrinter = if ($job.options.colorMode -eq "color") { $cfg.colorPrinter } else { $cfg.bwPrinter }
-      $copies = [Math]::Max(1, [int]$job.options.copies)
-
-      for ($c = 1; $c -le $copies; $c++) {
-        if (-not [string]::IsNullOrWhiteSpace($targetPrinter)) {
-          Start-Process -FilePath $localFile -Verb PrintTo -ArgumentList "`"$targetPrinter`"" -WindowStyle Hidden -Wait
-        } else {
-          Start-Process -FilePath $localFile -Verb Print -WindowStyle Hidden -Wait
-        }
+      $targetPrinter = if ($job.assignedPrinter) {
+        [string]$job.assignedPrinter
+      } elseif ($job.options.colorMode -eq "color") {
+        [string]$cfg.colorPrinter
+      } else {
+        [string]$cfg.bwPrinter
       }
 
-      $doneUrl = "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status"
-      $body = @{ status = "completed" } | ConvertTo-Json
-      Invoke-RestMethod -Uri $doneUrl -Headers $headers -Method Post -ContentType "application/json" -Body $body | Out-Null
-      Write-Host "  -> Printed & marked completed: $($job.code)" -ForegroundColor Green
+      Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Job $($job.code): $($job.originalFilename) -> $targetPrinter" -ForegroundColor Cyan
 
-      if (Test-Path $localFile) { Remove-Item $localFile -Force -ErrorAction SilentlyContinue }
+      try {
+        # Notify server & customer UI immediately: Sent to PC -> Printing Now
+        $printingBody = @{
+          status = "printing"
+          pcName = $pcName
+          printerName = $targetPrinter
+          message = "Sent to PC ($pcName) — dispatching to $targetPrinter..."
+        } | ConvertTo-Json
+        Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $printingBody -TimeoutSec 10 | Out-Null
+
+        $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
+        $localFile = Join-Path $TempDir "$($job.id)$safeExt"
+        $fileUrl = "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/file"
+        Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $localFile -TimeoutSec 60
+
+        $outcomeMsg = Invoke-PrintFlowJob $job $localFile $targetPrinter
+
+        $doneBody = @{
+          status = "completed"
+          pcName = $pcName
+          printerName = $targetPrinter
+          message = "$outcomeMsg ($pcName)"
+        } | ConvertTo-Json
+        Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $doneBody -TimeoutSec 10 | Out-Null
+        Write-Host "  -> Printed: $($job.code) [$outcomeMsg]" -ForegroundColor Green
+
+        if (Test-Path $localFile) { Remove-Item $localFile -Force -ErrorAction SilentlyContinue }
+      } catch {
+        $errTxt = [string]$_.Exception.Message
+        Write-Host "  -> PRINT ERROR on $($job.code): $errTxt" -ForegroundColor Red
+        try {
+          $errBody = @{
+            status = "error"
+            pcName = $pcName
+            printerName = $targetPrinter
+            message = $errTxt
+          } | ConvertTo-Json
+          Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $errBody -TimeoutSec 10 | Out-Null
+        } catch { }
+      }
     }
   } catch {
     Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Agent poll warning: $($_.Exception.Message)" -ForegroundColor DarkYellow
