@@ -1,0 +1,59 @@
+DirectoryIndex dist/index.html index.php
+Options -Indexes
+
+<IfModule mod_mime.c>
+  AddType text/javascript .js .mjs
+  AddType text/css .css
+  AddType application/manifest+json .webmanifest
+  AddType image/svg+xml .svg
+  AddType application/json .json
+</IfModule>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # Preserve Authorization Bearer header on cPanel Apache CGI / PHP-FPM
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+  # Prevent rewrite loops after routing to PHP front controller or built dist/
+  RewriteRule ^api/index\.php$ - [L]
+  RewriteRule ^dist/ - [L]
+
+  # Block direct web access to internal source, data, and config files
+  RewriteCond %{REQUEST_URI} !/src/assets/
+  RewriteRule ^(src|config|storage|data|dist-server|node_modules|windows-client|android-client|scripts)/ - [F,L]
+  RewriteRule ^(\.env|\.npmrc|\.git|\.cpanel\.yml|\.gitattributes|store\.json|printflow\.sqlite|composer\.json|package\.json|package-lock\.json|bun\.lock|app\.cjs|server\.ts|tsconfig\.json|vite\.config\.ts) - [F,L]
+
+  # Auto-Ready PHP API backend (no Node.js or install.php required)
+  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+  # Never serve raw Vite root index.html; serve built dist/index.html instead
+  RewriteRule ^index\.html$ dist/index.html [L]
+
+  # Support /admin and /admin/ trailing-slash asset resolution
+  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\.webmanifest|sw\.js|registerSW\.js|workbox-[^/]+\.js|[^/]+\.(?:png|svg|ico|webp|jpg))$ dist/$1 [L]
+  RewriteRule ^admin/?$ dist/index.html [L]
+
+  # Serve built Vite assets and PWA files from dist/
+  RewriteRule ^(assets/.*|src/assets/.*|manifest\.webmanifest|sw\.js|registerSW\.js|workbox-[^/]+\.js|[^/]+\.(?:png|svg|ico|webp|jpg))$ dist/$1 [L]
+  RewriteRule ^$ dist/index.html [L]
+
+  # Serve existing static files if present outside protected paths
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # Never return index.html for missing JS/CSS/asset files
+  RewriteRule \.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]
+
+  # SPA fallback to built dist/index.html
+  RewriteRule ^ dist/index.html [L]
+</IfModule>
+
+<IfModule mod_headers.c>
+  <FilesMatch "^(index\.html|sw\.js)$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+  </FilesMatch>
+</IfModule>

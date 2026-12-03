@@ -1,0 +1,3568 @@
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Award,
+  Bluetooth,
+  Cable,
+  Check,
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  Download,
+  KeyRound,
+  Laptop,
+  Loader2,
+  Lock,
+  LogOut,
+  Monitor,
+  Network,
+  Plus,
+  Printer,
+  QrCode,
+  RefreshCw,
+  Save,
+  Search,
+  ShieldCheck,
+  Smartphone,
+  Store,
+  Trash2,
+  Usb,
+  Wifi,
+  XCircle,
+} from 'lucide-react';
+import { copy, getStatusLabel } from '../i18n';
+import {
+  filterAndSortJobs,
+  getJobFileCategory,
+  type FileTypeFilter,
+  type JobSortBy,
+  type JobStatusFilter,
+} from '../utils/jobFilters';
+import { apiUrl, getAppBasePath } from '../utils/api';
+import { generateQrDataUrl } from '../utils/qrHelper';
+
+const AdminStatsView = lazy(() =>
+  import('./AdminStats').then((mod) => ({ default: mod.AdminStats }))
+);
+import type {
+  AuthStatus,
+  BusinessSettings,
+  GatewayEnvironment,
+  IntegrationStatus,
+  Language,
+  PaymentGatewayProvider,
+  PrinterConnectionType,
+  PrintJob,
+  ShopConfig,
+  SystemPrinterInfo,
+} from '../types';
+
+interface AdminPanelProps {
+  lang: Language;
+  onSettingsUpdated: () => void;
+  liveEventCounter: number;
+  onExitAdminView?: () => void;
+}
+
+interface AdminStats {
+  totalJobs: number;
+  paidJobs: number;
+  completedJobs: number;
+  pendingJobs: number;
+  whatsappJobs: number;
+  totalRevenue: number;
+  totalPagesPrinted: number;
+}
+
+const ALL_EXTENSIONS = [
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.txt',
+  '.csv',
+];
+
+export const AdminPanel: React.FC<AdminPanelProps> = ({
+  lang,
+  onSettingsUpdated,
+  liveEventCounter,
+  onExitAdminView,
+}) => {
+  const t = copy[lang];
+  const printFrameRef = useRef<HTMLIFrameElement | null>(null);
+
+  const [token, setToken] = useState<string>('');
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [newPasscodeInput, setNewPasscodeInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [activeSubTab, setActiveSubTab] = useState<
+    'queue' | 'stats' | 'shops' | 'settings' | 'clients' | 'integrations'
+  >('queue');
+
+  const [shops, setShops] = useState<ShopConfig[]>([]);
+  const [selectedShopId, setSelectedShopId] = useState<string>('all');
+  const [editingShopId, setEditingShopId] = useState<string>('');
+
+  const [jobs, setJobs] = useState<PrintJob[]>([]);
+  const [stats, setStats] = useState<AdminStats | null>(null);
+  const [settings, setSettings] = useState<BusinessSettings | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
+
+  const [filterStatus, setFilterStatus] = useState<JobStatusFilter>('all');
+  const [filterFileType, setFilterFileType] = useState<FileTypeFilter>('all');
+  const [sortBy, setSortBy] = useState<JobSortBy>('newest');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [saveNotice, setSaveNotice] = useState('');
+  const [copiedUrl, setCopiedUrl] = useState('');
+
+  // New Shop Creation State
+  const [newShopName, setNewShopName] = useState('');
+  const [newShopAddress, setNewShopAddress] = useState('');
+  const [newShopUpiId, setNewShopUpiId] = useState('');
+  const [newShopPayee, setNewShopPayee] = useState('');
+  const [newShopWa, setNewShopWa] = useState('+91');
+  const [newShopBwRate, setNewShopBwRate] = useState('2');
+  const [newShopColorRate, setNewShopColorRate] = useState('10');
+  const [creatingShop, setCreatingShop] = useState(false);
+  const [shopError, setShopError] = useState('');
+
+  // QR previews for Multi-Shop & Android Client
+  const [shopQrMap, setShopQrMap] = useState<Record<string, { counter: string; wa: string }>>({});
+
+  // Payment Gateways & System Printer Discovery State
+  const [activeGatewayTab, setActiveGatewayTab] = useState<'cashfree' | 'razorpay' | 'phonepe' | 'paytm'>('cashfree');
+  const [testingGateway, setTestingGateway] = useState(false);
+  const [gatewayTestResult, setGatewayTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [systemPrinters, setSystemPrinters] = useState<SystemPrinterInfo[]>([]);
+  const [systemPrinterMeta, setSystemPrinterMeta] = useState<{
+    osPlatform: string;
+    osPrinterCount: number;
+    agentPrinterCount: number;
+    registeredPrinterCount?: number;
+    agentSyncedAt: string | null;
+  } | null>(null);
+  const [scanningPrinters, setScanningPrinters] = useState(false);
+  const [printerPickupPanel, setPrinterPickupPanel] = useState<'none' | 'network' | 'windows_pc'>('none');
+  const [pickupNotice, setPickupNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [lanTargetInput, setLanTargetInput] = useState('');
+  const [lanPrinterNameInput, setLanPrinterNameInput] = useState('');
+  const [lanConnType, setLanConnType] = useState<PrinterConnectionType>('wifi');
+  const [lanAssignRole, setLanAssignRole] = useState<'' | 'bw' | 'color' | 'photo'>('');
+  const [probingLan, setProbingLan] = useState(false);
+  const [scanningLanSubnet, setScanningLanSubnet] = useState(false);
+  const [lanDiscoveredList, setLanDiscoveredList] = useState<SystemPrinterInfo[]>([]);
+  const [customPrinterMode, setCustomPrinterMode] = useState<{
+    bw: boolean;
+    color: boolean;
+    photo: boolean;
+  }>({ bw: false, color: false, photo: false });
+
+  const fetchAuthStatus = useCallback(async (currentToken: string) => {
+    try {
+      const res = await fetch(apiUrl('/api/auth/status'), {
+        headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatus;
+        setAuthStatus(data);
+        if (!data.authenticated && currentToken) {
+          setToken('');
+        }
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  const fetchAdminData = useCallback(
+    async (activeToken: string, queueFilterShopId?: string) => {
+      if (!activeToken) return;
+      const scope = queueFilterShopId || selectedShopId || 'all';
+      try {
+        const [jobsRes, intRes] = await Promise.all([
+          fetch(apiUrl(`/api/admin/jobs?shopId=${encodeURIComponent(scope)}`), {
+            headers: { Authorization: `Bearer ${activeToken}` },
+          }),
+          fetch(apiUrl('/api/admin/integration-status'), {
+            headers: { Authorization: `Bearer ${activeToken}` },
+          }),
+        ]);
+        if (jobsRes.status === 401) {
+          setToken('');
+          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+          return;
+        }
+        if (jobsRes.ok) {
+          const data = await jobsRes.json();
+          const loadedShops = (data.shops || []) as ShopConfig[];
+          setJobs(data.jobs || []);
+          setShops(loadedShops);
+          setStats(data.stats || null);
+
+          const targetEditId =
+            editingShopId && loadedShops.some((s) => s.id === editingShopId)
+              ? editingShopId
+              : loadedShops[0]?.id || '';
+          setEditingShopId(targetEditId);
+          const editTarget = loadedShops.find((s) => s.id === targetEditId);
+          if (editTarget) {
+            setSettings(editTarget.settings);
+          }
+        }
+        if (intRes.ok) {
+          const iData = (await intRes.json()) as IntegrationStatus;
+          setIntegrations(iData);
+        }
+      } catch {
+        // Ignore transient network error
+      }
+    },
+    [selectedShopId, editingShopId]
+  );
+
+  const fetchSystemPrinters = useCallback(
+    async (activeToken: string, targetShopId: string) => {
+      if (!activeToken || !targetShopId) return;
+      setScanningPrinters(true);
+      try {
+        const res = await fetch(
+          apiUrl(`/api/admin/printers/system?shopId=${encodeURIComponent(targetShopId)}`),
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            printers?: SystemPrinterInfo[];
+            osPlatform?: string;
+            osPrinterCount?: number;
+            agentPrinterCount?: number;
+            agentSyncedAt?: string | null;
+          };
+          setSystemPrinters(Array.isArray(data.printers) ? data.printers : []);
+          setSystemPrinterMeta({
+            osPlatform: data.osPlatform || 'linux',
+            osPrinterCount: data.osPrinterCount || 0,
+            agentPrinterCount: data.agentPrinterCount || 0,
+            registeredPrinterCount: (data as { registeredPrinterCount?: number }).registeredPrinterCount || 0,
+            agentSyncedAt: data.agentSyncedAt || null,
+          });
+        }
+      } catch {
+        // Ignore transient network errors
+      } finally {
+        setScanningPrinters(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void fetchAuthStatus(token);
+  }, [fetchAuthStatus, token]);
+
+  useEffect(() => {
+    if (token && authStatus?.authenticated) {
+      void fetchAdminData(token, selectedShopId);
+    }
+  }, [token, authStatus?.authenticated, liveEventCounter, selectedShopId, fetchAdminData]);
+
+  useEffect(() => {
+    if (token && authStatus?.authenticated && activeSubTab === 'settings' && editingShopId) {
+      void fetchSystemPrinters(token, editingShopId);
+    }
+  }, [token, authStatus?.authenticated, activeSubTab, editingShopId, liveEventCounter, fetchSystemPrinters]);
+
+  // Generate QR codes for shops when viewing Multi-Shop or Clients tab
+  useEffect(() => {
+    if ((activeSubTab !== 'shops' && activeSubTab !== 'clients') || shops.length === 0) return;
+    void (async () => {
+      const nextMap: Record<string, { counter: string; wa: string }> = {};
+      for (const s of shops) {
+        const counterUrl = `${window.location.origin}${getAppBasePath()}/?shop=${encodeURIComponent(s.slug)}&kiosk=1`;
+        const waNum = s.settings.whatsapp.businessNumber.replace(/[^0-9]/g, '');
+        const waUrl = `https://wa.me/${waNum}?text=${encodeURIComponent(
+          `Hi, I want to print at ${s.settings.shopName}`
+        )}`;
+        try {
+          const [cUrl, wUrl] = await Promise.all([
+            generateQrDataUrl(counterUrl),
+            generateQrDataUrl(waUrl),
+          ]);
+          nextMap[s.id] = { counter: cUrl || '', wa: wUrl || '' };
+        } catch {
+          nextMap[s.id] = { counter: '', wa: '' };
+        }
+      }
+      setShopQrMap(nextMap);
+    })();
+  }, [activeSubTab, shops]);
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      const endpoint = authStatus?.configured ? '/api/auth/login' : '/api/auth/setup';
+      const res = await fetch(apiUrl(endpoint), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Authentication failed');
+        return;
+      }
+      setToken(data.token);
+      setPasscodeInput('');
+      setAuthStatus({
+        configured: true,
+        envControlled: Boolean(authStatus?.envControlled),
+        authenticated: true,
+      });
+      await fetchAdminData(data.token);
+    } catch {
+      setAuthError('Unable to reach server.');
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleCreateShop(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token) return;
+    setShopError('');
+    setCreatingShop(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/shops'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          shopName: newShopName,
+          shopAddress: newShopAddress,
+          upiId: newShopUpiId,
+          upiPayeeName: newShopPayee || newShopName,
+          whatsappNumber: newShopWa,
+          bwPerPage: Number(newShopBwRate) || 2,
+          colorPerPage: Number(newShopColorRate) || 10,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setShopError(data.error || 'Could not create shop');
+        return;
+      }
+      setNewShopName('');
+      setNewShopAddress('');
+      setNewShopUpiId('');
+      setNewShopPayee('');
+      setNewShopWa('+91');
+      onSettingsUpdated();
+      await fetchAdminData(token, selectedShopId);
+    } finally {
+      setCreatingShop(false);
+    }
+  }
+
+  async function handleToggleShop(shopId: string) {
+    if (!token) return;
+    const res = await fetch(apiUrl(`/api/admin/shops/${shopId}/toggle`), {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      onSettingsUpdated();
+      await fetchAdminData(token, selectedShopId);
+    }
+  }
+
+  async function handleDeleteShop(shopId: string) {
+    if (!token) return;
+    const res = await fetch(apiUrl(`/api/admin/shops/${shopId}`), {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      if (editingShopId === shopId) setEditingShopId('');
+      if (selectedShopId === shopId) setSelectedShopId('all');
+      onSettingsUpdated();
+      await fetchAdminData(token, 'all');
+    }
+  }
+
+  async function handleRotateAgentKey(shopId: string) {
+    if (!token) return;
+    const res = await fetch(apiUrl(`/api/admin/shops/${shopId}/rotate-agent-key`), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      await fetchAdminData(token, selectedShopId);
+    }
+  }
+
+  async function handleJobAction(
+    jobId: string,
+    action: 'mark_paid' | 'print_now' | 'mark_completed' | 'cancel' | 'reprint'
+  ) {
+    if (!token) return;
+    await fetch(apiUrl(`/api/admin/jobs/${jobId}/action`), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ action }),
+    });
+    await fetchAdminData(token, selectedShopId);
+  }
+
+  async function handleDeleteJob(jobId: string) {
+    if (!token) return;
+    await fetch(apiUrl(`/api/admin/jobs/${jobId}`), {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await fetchAdminData(token, selectedShopId);
+  }
+
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !settings || !editingShopId) return;
+    setSavingSettings(true);
+    setSaveNotice('');
+    try {
+      const res = await fetch(apiUrl('/api/admin/settings'), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ ...settings, shopId: editingShopId }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.settings) setSettings(data.settings);
+        setSaveNotice(t.settingsSaved);
+        onSettingsUpdated();
+        await fetchAdminData(token, selectedShopId);
+      }
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function handleTestGateway(gateway: 'cashfree' | 'razorpay' | 'phonepe' | 'paytm') {
+    if (!token || !settings || !editingShopId) return;
+    setTestingGateway(true);
+    setGatewayTestResult(null);
+    try {
+      const payload: Record<string, unknown> = {
+        shopId: editingShopId,
+        gateway,
+        environment: settings.payment.gatewayEnvironment,
+      };
+      if (gateway === 'cashfree') {
+        payload.appId = settings.payment.cashfree.appId;
+        payload.secretKey = settings.payment.cashfree.secretKey;
+      } else if (gateway === 'razorpay') {
+        payload.keyId = settings.payment.razorpay.keyId;
+        payload.keySecret = settings.payment.razorpay.keySecret;
+      } else if (gateway === 'phonepe') {
+        payload.merchantId = settings.payment.phonepe.merchantId;
+        payload.saltKey = settings.payment.phonepe.saltKey;
+      } else if (gateway === 'paytm') {
+        payload.merchantId = settings.payment.paytm.merchantId;
+        payload.merchantKey = settings.payment.paytm.merchantKey;
+      }
+
+      const res = await fetch(apiUrl('/api/admin/gateways/test'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (res.ok && data.ok) {
+        setGatewayTestResult({ ok: true, text: data.message || 'Gateway verified!' });
+      } else {
+        setGatewayTestResult({ ok: false, text: data.error || 'Gateway verification failed.' });
+      }
+    } catch {
+      setGatewayTestResult({ ok: false, text: 'Could not reach server to test gateway.' });
+    } finally {
+      setTestingGateway(false);
+    }
+  }
+
+  async function handleChangePasscode() {
+    if (!token || newPasscodeInput.trim().length < 4) return;
+    const res = await fetch(apiUrl('/api/auth/change-passcode'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ newPasscode: newPasscodeInput.trim() }),
+    });
+    if (res.ok) {
+      setNewPasscodeInput('');
+      setSaveNotice(lang === 'hi' ? 'एडमिन पासकोड अपडेट हो गया।' : 'Admin passcode updated.');
+    }
+  }
+
+  async function downloadProtectedFile(endpoint: string, fallbackName: string) {
+    if (!token) return;
+    const res = await fetch(apiUrl(endpoint), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return;
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : fallbackName;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function triggerBrowserPrint(jobId: string) {
+    const frame = printFrameRef.current;
+    if (!frame) return;
+    frame.src = apiUrl(`/api/jobs/${jobId}/file`);
+    frame.onload = () => {
+      try {
+        frame.contentWindow?.focus();
+        frame.contentWindow?.print();
+      } catch {
+        window.print();
+      }
+    };
+  }
+
+  function copyText(text: string) {
+    void navigator.clipboard.writeText(text);
+    setCopiedUrl(text);
+    setTimeout(() => setCopiedUrl(''), 2000);
+  }
+
+  async function registerAdminPcPrinter(payload: {
+    name: string;
+    driver?: string;
+    connectionType: PrinterConnectionType;
+    source: 'admin_pc_usb' | 'admin_pc_network' | 'admin_pc_manual';
+    portName?: string;
+    ipAddress?: string;
+    status?: string;
+    assignRole?: '' | 'bw' | 'color' | 'photo';
+  }) {
+    if (!token || !editingShopId) return false;
+    try {
+      const res = await fetch(apiUrl('/api/admin/printers/register'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          shopId: editingShopId,
+          ...payload,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPickupNotice({ ok: false, text: data.error || 'Could not register printer.' });
+        return false;
+      }
+      if (data.settings) {
+        setSettings(data.settings);
+      }
+      await fetchSystemPrinters(token, editingShopId);
+      setPickupNotice({
+        ok: true,
+        text:
+          lang === 'hi'
+            ? `प्रिंटर "${payload.name}" (${(payload.connectionType || 'PC').toUpperCase()}) सफलतापूर्वक पिक-अप हो गया!`
+            : `Picked up printer "${payload.name}" (${(payload.connectionType || 'PC').toUpperCase()}) into Admin PC list.`,
+      });
+      return true;
+    } catch {
+      setPickupNotice({ ok: false, text: 'Network error while saving picked printer.' });
+      return false;
+    }
+  }
+
+  async function handleWebUsbPickup() {
+    setPickupNotice(null);
+    const navUsb = (
+      navigator as Navigator & {
+        usb?: {
+          requestDevice: (opts: { filters: Array<{ classCode?: number }> }) => Promise<{
+            productName?: string;
+            manufacturerName?: string;
+            serialNumber?: string;
+            vendorId: number;
+            productId: number;
+          }>;
+        };
+      }
+    ).usb;
+
+    if (!navUsb || typeof navUsb.requestDevice !== 'function') {
+      setPickupNotice({
+        ok: false,
+        text:
+          lang === 'hi'
+            ? 'इस ब्राउज़र में WebUSB उपलब्ध नहीं है (Chrome/Edge HTTPS में चलता है)। नीचे "Windows 1-Click Pickup (.cmd)" से सभी USB/Wi-Fi/LAN प्रिंटर ऑटो-सिंक करें।'
+            : 'WebUSB is unavailable in this browser/iframe. Use "Windows 1-Click Pickup (.cmd)" to automatically grab all USB, Wi-Fi & LAN printers from this PC.',
+      });
+      setPrinterPickupPanel('windows_pc');
+      return;
+    }
+
+    try {
+      let device;
+      try {
+        // Class 7 = USB Printing Devices
+        device = await navUsb.requestDevice({ filters: [{ classCode: 7 }] });
+      } catch (innerErr) {
+        if ((innerErr as { name?: string })?.name === 'NotFoundError') {
+          // Retry unrestricted so printers exposing vendor-specific class still show
+          device = await navUsb.requestDevice({ filters: [] });
+        } else {
+          throw innerErr;
+        }
+      }
+      const vidHex = device.vendorId.toString(16).padStart(4, '0').toUpperCase();
+      const pidHex = device.productId.toString(16).padStart(4, '0').toUpperCase();
+      const label =
+        [device.manufacturerName, device.productName].filter(Boolean).join(' ').trim() ||
+        `USB Printer (${vidHex}:${pidHex})`;
+      await registerAdminPcPrinter({
+        name: label,
+        driver: `WebUSB (${vidHex}:${pidHex})`,
+        connectionType: 'usb',
+        source: 'admin_pc_usb',
+        portName: `USB:${vidHex}:${pidHex}${device.serialNumber ? `#${device.serialNumber}` : ''}`,
+        status: 'Connected (USB)',
+      });
+    } catch (err) {
+      const msg = (err as { message?: string; name?: string })?.name === 'NotFoundError'
+        ? lang === 'hi'
+          ? 'कोई USB प्रिंटर चुना नहीं गया। यदि Windows पर प्रिंटर पहले से इंस्टॉल है तो "Windows 1-Click Pickup" चलाएं।'
+          : 'No USB device selected. If your USB printer is already installed in Windows, use "Windows 1-Click Pickup" to import all installed printers automatically.'
+        : (err as { message?: string })?.message || 'USB pickup cancelled or blocked.';
+      setPickupNotice({ ok: false, text: msg });
+    }
+  }
+
+  async function handleProbeAndAddNetworkPrinter() {
+    const target = lanTargetInput.trim();
+    const customName = lanPrinterNameInput.trim();
+    if (!target && !customName) {
+      setPickupNotice({
+        ok: false,
+        text: lang === 'hi' ? 'प्रिंटर IP/URL या नाम दर्ज करें।' : 'Enter Printer IP/URL or Name first.',
+      });
+      return;
+    }
+    setProbingLan(true);
+    setPickupNotice(null);
+    let resolvedEndpoint = target;
+    let resolvedIp = '';
+    let statusLabel = 'Configured (LAN/Wi-Fi)';
+
+    if (target && !/^(usb|\\\\|bth)/i.test(target) && lanConnType !== 'usb' && lanConnType !== 'bluetooth') {
+      try {
+        const res = await fetch(apiUrl('/api/admin/printers/probe'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ target }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          resolvedIp = data.host || '';
+          resolvedEndpoint = data.suggestedEndpoint || target;
+          statusLabel = data.reachable
+            ? `Online (${(data.openPorts || []).join('/')})`
+            : 'Saved for Admin PC';
+          if (settings && /^https?:/i.test(resolvedEndpoint)) {
+            setSettings({
+              ...settings,
+              printers: { ...settings.printers, ippEndpoint: resolvedEndpoint },
+            });
+          }
+        }
+      } catch {
+        // Non-fatal probe failure — allow local PC registration anyway
+      }
+    }
+
+    const finalName =
+      customName ||
+      `${lanConnType === 'wifi' ? 'Wi-Fi' : lanConnType === 'lan' ? 'LAN' : lanConnType.toUpperCase()} Printer (${
+        resolvedIp || target
+      })`;
+
+    const ok = await registerAdminPcPrinter({
+      name: finalName,
+      driver:
+        lanConnType === 'wifi'
+          ? 'Wi-Fi / AirPrint / IPP'
+          : lanConnType === 'lan'
+          ? 'LAN Network Printer'
+          : lanConnType === 'usb'
+          ? 'USB Direct Printer'
+          : lanConnType === 'bluetooth'
+          ? 'Bluetooth Thermal/Ink'
+          : 'Shared Network Printer',
+      connectionType: lanConnType,
+      source: lanConnType === 'usb' ? 'admin_pc_usb' : 'admin_pc_network',
+      portName: resolvedEndpoint || target,
+      ipAddress: resolvedIp,
+      status: statusLabel,
+      assignRole: lanAssignRole,
+    });
+
+    if (ok) {
+      setLanTargetInput('');
+      setLanPrinterNameInput('');
+      setLanAssignRole('');
+    }
+    setProbingLan(false);
+  }
+
+  async function handleScanLocalSubnet() {
+    if (!token) return;
+    setScanningLanSubnet(true);
+    setPickupNotice(null);
+    try {
+      const res = await fetch(apiUrl('/api/admin/printers/scan-lan'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ shopId: editingShopId }),
+      });
+      const data = await res.json();
+      setLanDiscoveredList(Array.isArray(data.printers) ? data.printers : []);
+      setPickupNotice({
+        ok: Boolean(data.localNetworkAvailable && (data.printers || []).length > 0),
+        text: data.message || 'Subnet scan finished.',
+      });
+    } catch {
+      setPickupNotice({ ok: false, text: 'Could not scan local subnet.' });
+    } finally {
+      setScanningLanSubnet(false);
+    }
+  }
+
+  async function handleRemoveRegisteredPrinter(name: string) {
+    if (!token || !editingShopId) return;
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/api/admin/printers/register?shopId=${encodeURIComponent(editingShopId)}&name=${encodeURIComponent(name)}`
+        ),
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (res.ok) {
+        await fetchSystemPrinters(token, editingShopId);
+      }
+    } catch {
+      // Ignore error
+    }
+  }
+
+  function assignDetectedPrinterToRole(printerName: string, role: 'bw' | 'color' | 'photo') {
+    if (!settings) return;
+    const field =
+      role === 'bw' ? 'bwPrinterName' : role === 'color' ? 'colorPrinterName' : 'photoPrinterName';
+    setCustomPrinterMode((prev) => ({ ...prev, [role]: false }));
+    setSettings({
+      ...settings,
+      printers: { ...settings.printers, [field]: printerName },
+    });
+    setPickupNotice({
+      ok: true,
+      text:
+        lang === 'hi'
+          ? `"${printerName}" को ${role.toUpperCase()} प्रिंटर सेट किया गया — अब Save Settings दबाएं।`
+          : `Assigned "${printerName}" as ${role.toUpperCase()} printer — click Save Settings to apply.`,
+    });
+  }
+
+  if (!authStatus) {
+    return (
+      <div className="py-16 flex items-center justify-center">
+        <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+      </div>
+    );
+  }
+
+  if (!token || !authStatus.authenticated) {
+    const isFirstRun = !authStatus.configured && !authStatus.envControlled;
+    return (
+      <div className="max-w-md mx-auto py-8">
+        <form
+          onSubmit={handleAuthSubmit}
+          className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 space-y-5"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+              {isFirstRun ? <KeyRound className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900">
+                {isFirstRun ? t.adminSetupTitle : t.adminAuthTitle}
+              </h1>
+              <p className="text-xs text-slate-500">
+                {isFirstRun
+                  ? lang === 'hi'
+                    ? 'पहली बार एडमिन पैनल सुरक्षित करने के लिए एक पासकोड चुनें।'
+                    : 'Claim your shop Admin Panel by choosing an access passcode.'
+                  : lang === 'hi'
+                  ? 'प्रिंट कतार, मल्टी-शॉप व बिजनेस सेटिंग्स खोलने के लिए लॉगिन करें।'
+                  : 'Sign in to manage branches, printers, rates & clients.'}
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+              {authError}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              {t.adminPasscodeLabel}
+            </label>
+            <input
+              type="password"
+              required
+              minLength={4}
+              value={passcodeInput}
+              onChange={(e) => setPasscodeInput(e.target.value)}
+              placeholder={isFirstRun ? 'Min 4 characters' : 'Enter passcode'}
+              className="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={authLoading}
+            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+            <span>{isFirstRun ? t.adminSetupBtn : t.adminLoginBtn}</span>
+          </button>
+
+          {onExitAdminView && (
+            <button
+              type="button"
+              onClick={onExitAdminView}
+              className="w-full min-h-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              {lang === 'hi' ? '← कस्टमर व्यू पर वापस जाएं' : '← Back to Customer View'}
+            </button>
+          )}
+        </form>
+      </div>
+    );
+  }
+
+  const filteredJobs = filterAndSortJobs(jobs, {
+    statusFilter: filterStatus,
+    fileTypeFilter: filterFileType,
+    sortBy,
+    searchQuery,
+  });
+
+  const editingShop = shops.find((s) => s.id === editingShopId) || shops[0] || null;
+
+  return (
+    <div className="space-y-6">
+      <iframe ref={printFrameRef} title="admin-print-sheet" className="hidden" />
+
+      {/* Top Admin Header & Sub-Navigation */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            {lang === 'hi' ? 'एडमिन कंट्रोल पैनल' : 'Business Admin Console'}
+          </h1>
+          <p className="text-xs text-slate-500 mt-1">
+            {shops.length} {lang === 'hi' ? 'शॉप / ब्रांच सक्रिय' : 'Active Branches'} ·{' '}
+            {lang === 'hi'
+              ? 'मल्टी-शॉप, अलग UPI व WhatsApp, और Windows/Android क्लाइंट्स'
+              : 'Multi-shop UPI, WhatsApp & Client Installers'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
+            {(['queue', 'stats', 'shops', 'settings', 'clients', 'integrations'] as const).map((tabKey) => (
+              <button
+                key={tabKey}
+                type="button"
+                onClick={() => setActiveSubTab(tabKey)}
+                className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSubTab === tabKey
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {t.adminTabs[tabKey]}
+              </button>
+            ))}
+          </div>
+
+          {onExitAdminView && (
+            <button
+              type="button"
+              onClick={onExitAdminView}
+              className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Store className="w-3.5 h-3.5 text-blue-600" />
+              <span>{lang === 'hi' ? 'कस्टमर व्यू' : 'Customer View'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setToken('');
+              setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+            }}
+            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>{t.adminSignOut}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Tab 1: Queue & Spooler */}
+      {activeSubTab === 'queue' && (
+        <div className="space-y-6">
+          {stats && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल आय (Paid)' : 'Verified Revenue'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  ₹{stats.totalRevenue.toFixed(2)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल प्रिंट जॉब्स' : 'Total Jobs'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  {stats.totalJobs}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'प्रिंट हुए पेज' : 'Pages Printed'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  {stats.totalPagesPrinted}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'वाट्सअप ऑर्डर्स' : 'WhatsApp Orders'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700">
+                  {stats.whatsappJobs}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedShopId}
+                  onChange={(e) => setSelectedShopId(e.target.value)}
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                >
+                  <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
+                  {shops.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.settings.shopName}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                  {([
+                    { id: 'all', label: lang === 'hi' ? 'सभी' : 'All' },
+                    { id: 'pending', label: lang === 'hi' ? 'पेंडिंग' : 'Pending' },
+                    { id: 'printing', label: lang === 'hi' ? 'प्रिंटिंग' : 'Printing' },
+                    { id: 'completed', label: lang === 'hi' ? 'पूर्ण' : 'Completed' },
+                    { id: 'whatsapp', label: 'WhatsApp' },
+                  ] as const).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setFilterStatus(f.id)}
+                      className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                        filterStatus === f.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                  {([
+                    { id: 'all', label: lang === 'hi' ? 'सभी फाइलें' : 'All Files' },
+                    { id: 'pdf', label: 'PDF' },
+                    { id: 'image', label: lang === 'hi' ? 'इमेज' : 'Image' },
+                    { id: 'word', label: 'Word' },
+                  ] as const).map((ft) => (
+                    <button
+                      key={ft.id}
+                      type="button"
+                      onClick={() => setFilterFileType(ft.id)}
+                      className={`min-h-[34px] rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                        filterFileType === ft.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {ft.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as JobSortBy)}
+                  aria-label={lang === 'hi' ? 'क्रमबद्ध करें' : 'Sort Print Jobs'}
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                >
+                  <option value="newest">{lang === 'hi' ? 'नवीनतम पहले' : 'Sort: Newest'}</option>
+                  <option value="status">{lang === 'hi' ? 'स्थिति (Pending → Completed)' : 'Sort: Status'}</option>
+                  <option value="fileType">{lang === 'hi' ? 'फाइल प्रकार (PDF → Image → Word)' : 'Sort: File Type'}</option>
+                </select>
+                <div className="relative flex-1 sm:w-56">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={lang === 'hi' ? 'कोड, शॉप, फाइल खोजें' : 'Search code, shop, file'}
+                    className="w-full min-h-[40px] rounded-lg border border-slate-300 pl-9 pr-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchAdminData(token, selectedShopId)}
+                  className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  aria-label="Refresh Queue"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {jobs.length === 0 ? (
+              <div className="py-12 text-center text-sm text-slate-500">{t.emptyQueue}</div>
+            ) : filteredJobs.length === 0 ? (
+              <div className="py-12 text-center space-y-3">
+                <p className="text-sm text-slate-500">
+                  {lang === 'hi'
+                    ? 'चुने गए फ़िल्टर में कोई प्रिंट जॉब नहीं मिली।'
+                    : 'No print jobs match your selected filters.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterStatus('all');
+                    setFilterFileType('all');
+                    setSortBy('newest');
+                    setSearchQuery('');
+                  }}
+                  className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  {lang === 'hi' ? 'फ़िल्टर रीसेट करें' : 'Reset Filters'}
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 font-semibold">
+                      <th className="py-2.5 pr-3">Code / Shop</th>
+                      <th className="py-2.5 pr-3">Customer / Source</th>
+                      <th className="py-2.5 pr-3">Document &amp; Specs</th>
+                      <th className="py-2.5 pr-3 text-right">Amount</th>
+                      <th className="py-2.5 pr-3">Status</th>
+                      <th className="py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredJobs.map((job) => {
+                      const cat = getJobFileCategory(job);
+                      const catLabel =
+                        cat === 'pdf'
+                          ? 'PDF'
+                          : cat === 'image'
+                          ? 'Image'
+                          : cat === 'word'
+                          ? 'Word'
+                          : job.fileExtension.replace('.', '').toUpperCase() || 'File';
+                      return (
+                      <tr key={job.id} className="hover:bg-slate-50/80">
+                        <td className="py-3 pr-3 whitespace-nowrap">
+                          <div className="font-mono font-bold tabular-nums text-slate-900">
+                            {job.code} · PIN {job.pin}
+                          </div>
+                          <div className="text-[11px] text-blue-700 font-medium">{job.shopName}</div>
+                        </td>
+                        <td className="py-3 pr-3 whitespace-nowrap">
+                          <div className="font-medium text-slate-900">{job.customerName}</div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {job.source} {job.customerPhone ? `· ${job.customerPhone}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-3 max-w-[230px]">
+                          <div className="font-medium text-slate-900 truncate">{job.originalFilename}</div>
+                          <div className="text-[11px] text-slate-500 tabular-nums">
+                            {catLabel} · {job.options.colorMode === 'color' ? 'Color' : 'B&W'} · {job.options.paperSize} ·{' '}
+                            {job.options.sides} · {job.printablePages}p × {job.options.copies}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="font-semibold text-slate-900">
+                            ₹{job.pricingBreakdown.totalAmount.toFixed(2)}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {job.paymentStatus === 'paid' ? `Paid (${job.utrNumber || 'UPI'})` : 'Unpaid'}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-3 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              job.printStatus === 'completed'
+                                ? 'text-emerald-700'
+                                : job.printStatus === 'printing'
+                                ? 'text-blue-700'
+                                : job.printStatus === 'cancelled'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {getStatusLabel(job.printStatus, lang)}
+                          </span>
+                        </td>
+                        <td className="py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {job.paymentStatus !== 'paid' && job.printStatus !== 'cancelled' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleJobAction(job.id, 'mark_paid')}
+                                className="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                              >
+                                Mark Paid
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleJobAction(job.id, 'print_now')}
+                              className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                            >
+                              Auto-Print
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => triggerBrowserPrint(job.id)}
+                              className="rounded border border-slate-200 bg-white p-1.5 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              title="Browser Print"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                            <a
+                              href={apiUrl(`/api/jobs/${job.id}/file?download=1`)}
+                              className="rounded border border-slate-200 bg-white p-1.5 text-slate-700 hover:bg-slate-100"
+                              title="Download"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                            {job.printStatus !== 'cancelled' && job.printStatus !== 'completed' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleJobAction(job.id, 'cancel')}
+                                className="rounded border border-slate-200 bg-white p-1.5 text-amber-700 hover:bg-amber-50 cursor-pointer"
+                                title="Cancel"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteJob(job.id)}
+                              className="rounded border border-slate-200 bg-white p-1.5 text-red-700 hover:bg-red-50 cursor-pointer"
+                              title="Delete"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Analytics & Stats (Recharts) */}
+      {activeSubTab === 'stats' && (
+        <Suspense
+          fallback={
+            <div className="py-16 flex items-center justify-center">
+              <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+            </div>
+          }
+        >
+          <AdminStatsView
+            lang={lang}
+            token={token}
+            shops={shops}
+            liveEventCounter={liveEventCounter}
+          />
+        </Suspense>
+      )}
+
+      {/* Tab 3: Admin-Only Multi-Shop Manager */}
+      {activeSubTab === 'shops' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left: Add New Shop Form (Admin Only) */}
+          <form
+            onSubmit={handleCreateShop}
+            className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <Store className="w-5 h-5 text-blue-600" />
+              <h2 className="text-base font-semibold text-slate-900">
+                {lang === 'hi' ? 'नई शॉप / ब्रांच जोड़ें (Admin Only)' : 'Add New Shop / Branch (Admin Only)'}
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500">
+              {lang === 'hi'
+                ? 'हर शॉप का अपना अलग UPI पेमेंट QR, WhatsApp नंबर, रेट कार्ड और प्रिंटर एजेंट होगा।'
+                : 'Each branch gets its own UPI payment ID, WhatsApp number, counter QR, and Windows/Android print agent key.'}
+            </p>
+
+            {shopError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                {shopError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {lang === 'hi' ? 'शॉप का नाम *' : 'Shop Name *'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newShopName}
+                  onChange={(e) => setNewShopName(e.target.value)}
+                  placeholder="e.g. PrintFlow College Gate Branch"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {lang === 'hi' ? 'शॉप का पता' : 'Counter Address'}
+                </label>
+                <input
+                  type="text"
+                  value={newShopAddress}
+                  onChange={(e) => setNewShopAddress(e.target.value)}
+                  placeholder="Shop 22, University Road"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Merchant UPI ID *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newShopUpiId}
+                    onChange={(e) => setNewShopUpiId(e.target.value)}
+                    placeholder="branch2@upi"
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    UPI Payee Name
+                  </label>
+                  <input
+                    type="text"
+                    value={newShopPayee}
+                    onChange={(e) => setNewShopPayee(e.target.value)}
+                    placeholder="Owner / Shop Name"
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  WhatsApp Business Number *
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={newShopWa}
+                  onChange={(e) => setNewShopWa(e.target.value)}
+                  placeholder="+9198XXXXXXXX"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">B&W Rate (₹)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={newShopBwRate}
+                    onChange={(e) => setNewShopBwRate(e.target.value)}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Color Rate (₹)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    value={newShopColorRate}
+                    onChange={(e) => setNewShopColorRate(e.target.value)}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={creatingShop}
+              className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {creatingShop ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+              <span>{lang === 'hi' ? 'नई शॉप जोड़ें' : 'Create Shop Branch'}</span>
+            </button>
+          </form>
+
+          {/* Right: Existing Shops with Individual QRs, UPI & WhatsApp Info */}
+          <div className="lg:col-span-7 space-y-4">
+            {shops.map((shop) => {
+              const counterUrl =
+                typeof window !== 'undefined'
+                  ? `${window.location.origin}${getAppBasePath()}/?shop=${encodeURIComponent(shop.slug)}&kiosk=1`
+                  : '';
+              const qrSet = shopQrMap[shop.id];
+              return (
+                <div
+                  key={shop.id}
+                  className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <span className="font-mono">{shop.slug}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className={shop.active ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                          {shop.active ? 'Active' : 'Paused'}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900 mt-0.5">
+                        {shop.settings.shopName}
+                      </h3>
+                      <p className="text-xs text-slate-500">{shop.settings.shopAddress}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingShopId(shop.id);
+                          setSettings(shop.settings);
+                          setActiveSubTab('settings');
+                        }}
+                        className="min-h-[36px] rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {lang === 'hi' ? 'सेटिंग्स बदलें' : 'Edit Settings'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleShop(shop.id)}
+                        className="min-h-[36px] rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {shop.active ? 'Pause' : 'Activate'}
+                      </button>
+                      {shops.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteShop(shop.id)}
+                          className="min-h-[36px] rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                          title="Delete Shop"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+                    <div className="sm:col-span-2 space-y-2 text-xs">
+                      <div className="flex justify-between py-1 border-b border-slate-100">
+                        <span className="text-slate-500">UPI Payment ID</span>
+                        <span className="font-mono font-semibold text-slate-900">
+                          {shop.settings.payment.upiId}
+                        </span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-slate-100">
+                        <span className="text-slate-500">WhatsApp Number</span>
+                        <span className="font-mono font-semibold text-emerald-700">
+                          {shop.settings.whatsapp.businessNumber}
+                        </span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-slate-100">
+                        <span className="text-slate-500">Rates (B&W / Color)</span>
+                        <span className="font-mono tabular-nums text-slate-900">
+                          ₹{shop.settings.pricing.bwPerPage} / ₹{shop.settings.pricing.colorPerPage}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-slate-500 truncate font-mono text-[11px]">
+                          {counterUrl}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(counterUrl)}
+                          className="inline-flex items-center gap-1 text-blue-700 font-semibold shrink-0 cursor-pointer"
+                        >
+                          {copiedUrl === counterUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>Copy URL</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Shop Counter QR + WhatsApp QR thumbnails */}
+                    <div className="flex items-center justify-center gap-3">
+                      <div className="text-center">
+                        {qrSet?.counter ? (
+                          <img
+                            src={qrSet.counter}
+                            alt={`${shop.settings.shopName} Counter QR`}
+                            className="w-20 h-20 rounded-lg border border-slate-200 p-1 bg-white"
+                          />
+                        ) : (
+                          <div className="w-20 h-20 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-center">
+                            <QrCode className="w-5 h-5 text-slate-400" />
+                          </div>
+                        )}
+                        <span className="block text-[10px] text-slate-500 mt-1">Counter QR</span>
+                      </div>
+                      <div className="text-center">
+                        {qrSet?.wa ? (
+                          <img
+                            src={qrSet.wa}
+                            alt={`${shop.settings.shopName} WhatsApp QR`}
+                            className="w-20 h-20 rounded-lg border border-slate-200 p-1 bg-white"
+                          />
+                        ) : (
+                          <div className="w-20 h-20 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-center">
+                            <QrCode className="w-5 h-5 text-slate-400" />
+                          </div>
+                        )}
+                        <span className="block text-[10px] text-slate-500 mt-1">WhatsApp QR</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Per-Shop Business Settings */}
+      {activeSubTab === 'settings' && settings && editingShop && (
+        <form onSubmit={handleSaveSettings} className="space-y-6">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Store className="w-4 h-4 text-blue-600" />
+              <span className="text-xs font-semibold text-slate-700">
+                {lang === 'hi' ? 'सेटिंग्स चुनें (किस शॉप के लिए):' : 'Editing Settings For Shop:'}
+              </span>
+            </div>
+            <select
+              value={editingShop.id}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setEditingShopId(nextId);
+                const found = shops.find((s) => s.id === nextId);
+                if (found) setSettings(found.settings);
+                setSaveNotice('');
+              }}
+              className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+            >
+              {shops.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.settings.shopName} ({s.slug})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {saveNotice && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{saveNotice}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Shop Profile */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">
+                {lang === 'hi' ? '1. शॉप प्रोफाइल' : '1. Shop Profile'}
+              </h2>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Shop Name</label>
+                  <input
+                    type="text"
+                    value={settings.shopName}
+                    onChange={(e) => setSettings({ ...settings, shopName: e.target.value })}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Tagline</label>
+                  <input
+                    type="text"
+                    value={settings.shopTagline}
+                    onChange={(e) => setSettings({ ...settings, shopTagline: e.target.value })}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Counter Address</label>
+                    <input
+                      type="text"
+                      value={settings.shopAddress}
+                      onChange={(e) => setSettings({ ...settings, shopAddress: e.target.value })}
+                      className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">GSTIN (Optional)</label>
+                    <input
+                      type="text"
+                      value={settings.gstNumber}
+                      onChange={(e) => setSettings({ ...settings, gstNumber: e.target.value })}
+                      className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Pricing Matrix */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">
+                {lang === 'hi' ? '2. प्रिंटिंग रेट सेटिंग्स (₹)' : '2. Pricing Matrix (INR)'}
+              </h2>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">B&W / page (₹)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={settings.pricing.bwPerPage}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, bwPerPage: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Color / page (₹)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    value={settings.pricing.colorPerPage}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, colorPerPage: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Duplex Discount %</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="50"
+                    value={settings.pricing.duplexDiscountPercent}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, duplexDiscountPercent: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">A3 Multiplier (×)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    value={settings.pricing.a3Multiplier}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, a3Multiplier: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Photo 4×6 (₹)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={settings.pricing.photo4x6Rate}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, photo4x6Rate: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Min Order (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={settings.pricing.minOrderAmount}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, minOrderAmount: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Payment Gateways & UPI */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-blue-600" />
+                  <span>
+                    {lang === 'hi' ? '3. पेमेंट गेटवे व UPI सेटिंग्स' : '3. Payment Gateways & UPI'}
+                  </span>
+                </h2>
+                <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 uppercase tracking-wide">
+                  {settings.payment.gatewayEnvironment === 'production' ? 'Live / Production' : 'Sandbox / Test'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'प्रमुख पेमेंट मोड' : 'Primary Checkout Method'}
+                  </label>
+                  <select
+                    value={settings.payment.activeGateway}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          activeGateway: e.target.value as PaymentGatewayProvider,
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white font-medium"
+                  >
+                    <option value="upi_qr">Direct UPI QR (Zero Fee)</option>
+                    <option value="cashfree">Cashfree Payment Gateway</option>
+                    <option value="razorpay">Razorpay Payment Gateway</option>
+                    <option value="phonepe">PhonePe Business PG</option>
+                    <option value="paytm">Paytm Payment Gateway</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'गेटवे एनवायरनमेंट' : 'Gateway Environment'}
+                  </label>
+                  <select
+                    value={settings.payment.gatewayEnvironment}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          gatewayEnvironment: e.target.value as GatewayEnvironment,
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white font-medium"
+                  >
+                    <option value="sandbox">Sandbox / Test Mode</option>
+                    <option value="production">Production / Live Mode</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Merchant UPI ID</label>
+                  <input
+                    type="text"
+                    value={settings.payment.upiId}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: { ...settings.payment, upiId: e.target.value },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">UPI Payee Name</label>
+                  <input
+                    type="text"
+                    value={settings.payment.upiPayeeName}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: { ...settings.payment, upiPayeeName: e.target.value },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Multi-Gateway Credential Tabs */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700">
+                    {lang === 'hi' ? 'ऑनलाइन गेटवे API सेटिंग्स' : 'Online Gateway Integrations'}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'cashfree', label: 'Cashfree', enabled: settings.payment.cashfree.enabled },
+                        { id: 'razorpay', label: 'Razorpay', enabled: settings.payment.razorpay.enabled },
+                        { id: 'phonepe', label: 'PhonePe', enabled: settings.payment.phonepe.enabled },
+                        { id: 'paytm', label: 'Paytm', enabled: settings.payment.paytm.enabled },
+                      ] as const
+                    ).map((gw) => (
+                      <button
+                        key={gw.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveGatewayTab(gw.id);
+                          setGatewayTestResult(null);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          activeGatewayTab === gw.id
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            gw.enabled ? 'bg-emerald-500' : 'bg-slate-300'
+                          }`}
+                        />
+                        <span>{gw.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {activeGatewayTab === 'cashfree' && (
+                  <div className="space-y-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.payment.cashfree.enabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            payment: {
+                              ...settings.payment,
+                              cashfree: { ...settings.payment.cashfree, enabled: e.target.checked },
+                            },
+                          })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Enable Cashfree Payment Gateway (PG v3 Orders & Links)</span>
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Cashfree App ID (x-client-id)
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.cashfree.appId}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                cashfree: { ...settings.payment.cashfree, appId: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="TEST... or CF..."
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Cashfree Secret Key (x-client-secret)
+                        </label>
+                        <input
+                          type="password"
+                          value={settings.payment.cashfree.secretKey}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                cashfree: { ...settings.payment.cashfree, secretKey: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="cfsk_ma_test_..."
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {activeGatewayTab === 'razorpay' && (
+                  <div className="space-y-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.payment.razorpay.enabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            payment: {
+                              ...settings.payment,
+                              razorpay: { ...settings.payment.razorpay, enabled: e.target.checked },
+                            },
+                          })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Enable Razorpay Checkout</span>
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Razorpay Key ID
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.razorpay.keyId}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                razorpay: { ...settings.payment.razorpay, keyId: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="rzp_test_... or rzp_live_..."
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Razorpay Key Secret
+                        </label>
+                        <input
+                          type="password"
+                          value={settings.payment.razorpay.keySecret}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                razorpay: { ...settings.payment.razorpay, keySecret: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="Enter Key Secret"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {activeGatewayTab === 'phonepe' && (
+                  <div className="space-y-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.payment.phonepe.enabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            payment: {
+                              ...settings.payment,
+                              phonepe: { ...settings.payment.phonepe, enabled: e.target.checked },
+                            },
+                          })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Enable PhonePe Business Gateway</span>
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Merchant ID
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.phonepe.merchantId}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                phonepe: { ...settings.payment.phonepe, merchantId: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="PGTESTPAYUAT"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Salt Key
+                        </label>
+                        <input
+                          type="password"
+                          value={settings.payment.phonepe.saltKey}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                phonepe: { ...settings.payment.phonepe, saltKey: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="Salt key UUID"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Salt Index
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.phonepe.saltIndex}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                phonepe: { ...settings.payment.phonepe, saltIndex: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="1"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {activeGatewayTab === 'paytm' && (
+                  <div className="space-y-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.payment.paytm.enabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            payment: {
+                              ...settings.payment,
+                              paytm: { ...settings.payment.paytm, enabled: e.target.checked },
+                            },
+                          })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Enable Paytm Payment Gateway</span>
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Merchant ID (MID)
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.paytm.merchantId}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                paytm: { ...settings.payment.paytm, merchantId: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="Merchant MID"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Merchant Key
+                        </label>
+                        <input
+                          type="password"
+                          value={settings.payment.paytm.merchantKey}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                paytm: { ...settings.payment.paytm, merchantKey: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="Merchant Key"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Website Name
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.payment.paytm.websiteName}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              payment: {
+                                ...settings.payment,
+                                paytm: { ...settings.payment.paytm, websiteName: e.target.value },
+                              },
+                            })
+                          }
+                          placeholder="WEBSTAGING / DEFAULT"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                  <button
+                    type="button"
+                    disabled={testingGateway}
+                    onClick={() => void handleTestGateway(activeGatewayTab)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                  >
+                    {testingGateway ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-blue-600" />
+                    )}
+                    <span>Test {activeGatewayTab.toUpperCase()} Credentials</span>
+                  </button>
+                  <span className="text-[11px] text-slate-500">
+                    Secrets stay encrypted/masked on server & never exposed publicly.
+                  </span>
+                </div>
+
+                {gatewayTestResult && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs font-medium flex items-center gap-2 ${
+                      gatewayTestResult.ok
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-red-50 text-red-800 border border-red-200'
+                    }`}
+                  >
+                    {gatewayTestResult.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{gatewayTestResult.text}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.payment.autoPrintOnPayment}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: { ...settings.payment, autoPrintOnPayment: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'पेमेंट होते ही ऑटो-प्रिंट शुरू करें'
+                      : 'Auto-print immediately after payment'}
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.payment.sandboxInstantPayEnabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: { ...settings.payment, sandboxInstantPayEnabled: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'टेस्टिंग सैंडबॉक्स पेमेंट बटन सक्षम करें'
+                      : 'Enable Sandbox Instant Pay button'}
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Printer Hardware & Admin PC Printer Pickup (USB / Wi-Fi / LAN) */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                    <Printer className="w-4 h-4 text-blue-600" />
+                    <span>
+                      {lang === 'hi'
+                        ? '4. एडमिन PC प्रिंटर पिक-अप (USB / Wi-Fi / LAN)'
+                        : '4. Admin PC Printer Pickup (USB / Wi-Fi / LAN)'}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {lang === 'hi'
+                      ? 'अपने शॉप एडमिन PC से USB, Wi-Fi, LAN या नेटवर्क प्रिंटर सीधे स्कैन कर चुनें।'
+                      : 'Pick up USB, Wi-Fi, LAN, or shared printers directly from your shop Admin PC.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={scanningPrinters}
+                  onClick={() => token && editingShopId && void fetchSystemPrinters(token, editingShopId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
+                >
+                  {scanningPrinters ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{lang === 'hi' ? 'प्रिंटर रीफ्रेश करें' : 'Refresh Printers'}</span>
+                </button>
+              </div>
+
+              {/* Admin PC Pickup Action Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleWebUsbPickup()}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                >
+                  <Usb className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>{lang === 'hi' ? 'USB प्रिंटर स्कैन (PC)' : 'USB Printer (This PC)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrinterPickupPanel((prev) => (prev === 'network' ? 'none' : 'network'))
+                  }
+                  className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    printerPickupPanel === 'network'
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-blue-200 bg-blue-50/70 text-blue-800 hover:bg-blue-100'
+                  }`}
+                >
+                  <Wifi className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'hi' ? 'Wi-Fi / LAN प्रिंटर जोड़ें' : 'Wi-Fi / LAN IP Pickup'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrinterPickupPanel((prev) => (prev === 'windows_pc' ? 'none' : 'windows_pc'))
+                  }
+                  className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    printerPickupPanel === 'windows_pc'
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200'
+                  }`}
+                >
+                  <Laptop className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'hi' ? 'Windows PC 1-क्लिक पिक-अप' : 'Windows PC 1-Click Pickup'}</span>
+                </button>
+              </div>
+
+              {pickupNotice && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 ${
+                    pickupNotice.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  <span>{pickupNotice.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPickupNotice(null)}
+                    className="text-[11px] font-semibold opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {/* Wi-Fi / LAN / Manual IP Pickup Drawer */}
+              {printerPickupPanel === 'network' && (
+                <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-blue-950 flex items-center gap-1.5">
+                      <Network className="w-4 h-4 text-blue-600" />
+                      {lang === 'hi'
+                        ? 'Wi-Fi / LAN IP या शेयर किए गए प्रिंटर को जोड़ें व टेस्ट करें'
+                        : 'Probe & Pick Up Wi-Fi / LAN / Shared Printer'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={scanningLanSubnet}
+                      onClick={() => void handleScanLocalSubnet()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer disabled:opacity-50"
+                    >
+                      {scanningLanSubnet ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Search className="w-3 h-3" />
+                      )}
+                      <span>{lang === 'hi' ? 'ऑटो LAN/Wi-Fi स्कैन' : 'Auto Scan LAN/Wi-Fi'}</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Connection Type
+                      </label>
+                      <select
+                        value={lanConnType}
+                        onChange={(e) => setLanConnType(e.target.value as PrinterConnectionType)}
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                      >
+                        <option value="wifi">Wi-Fi / Wireless (IPP/WSD)</option>
+                        <option value="lan">LAN / Ethernet (IP / TCP 9100)</option>
+                        <option value="usb">USB Port (USB001 / Local)</option>
+                        <option value="shared">Windows Shared (\\PC\Printer)</option>
+                        <option value="bluetooth">Bluetooth Thermal/Printer</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        IP / URL / Port
+                      </label>
+                      <input
+                        type="text"
+                        value={lanTargetInput}
+                        onChange={(e) => setLanTargetInput(e.target.value)}
+                        placeholder={
+                          lanConnType === 'usb'
+                            ? 'USB001'
+                            : lanConnType === 'shared'
+                            ? '\\\\COUNTER-PC\\Canon-G3010'
+                            : '192.168.1.50'
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Printer Name (OS / Friendly)
+                      </label>
+                      <input
+                        type="text"
+                        value={lanPrinterNameInput}
+                        onChange={(e) => setLanPrinterNameInput(e.target.value)}
+                        placeholder="Epson L8050 Wi-Fi / HP M404dn"
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Auto-Assign Role
+                      </label>
+                      <select
+                        value={lanAssignRole}
+                        onChange={(e) =>
+                          setLanAssignRole(e.target.value as '' | 'bw' | 'color' | 'photo')
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                      >
+                        <option value="">Add to List Only</option>
+                        <option value="bw">Set as B&amp;W Printer</option>
+                        <option value="color">Set as Color Printer</option>
+                        <option value="photo">Set as Photo Printer</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      {lang === 'hi'
+                        ? 'टिप: क्लाउड होस्टिंग में Admin PC का IP बाहर से पिंग नहीं होता—फिर भी प्रिंटर सेव होकर आपके PC एजेंट से प्रिंट करेगा।'
+                        : 'Tip: If hosted on cPanel/Cloud, local router IPs (192.168.x.x) still save cleanly for your Admin PC agent.'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={probingLan}
+                      onClick={() => void handleProbeAndAddNetworkPrinter()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                    >
+                      {probingLan ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      <span>{lang === 'hi' ? 'प्रिंटर पिक-अप व सेव करें' : 'Probe & Pick Up Printer'}</span>
+                    </button>
+                  </div>
+
+                  {lanDiscoveredList.length > 0 && (
+                    <div className="pt-2 border-t border-blue-200 space-y-1.5">
+                      <p className="text-[11px] font-semibold text-blue-900">
+                        Subnet Scan Found {lanDiscoveredList.length} Printer(s):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {lanDiscoveredList.map((dp) => (
+                          <button
+                            key={`${dp.ipAddress}-${dp.name}`}
+                            type="button"
+                            onClick={() =>
+                              void registerAdminPcPrinter({
+                                name: dp.name,
+                                driver: dp.driver,
+                                connectionType: dp.connectionType || 'lan',
+                                source: 'admin_pc_network',
+                                portName: dp.portName,
+                                ipAddress: dp.ipAddress,
+                                status: dp.status,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span className="font-mono">{dp.ipAddress || dp.name}</span>
+                            <span className="text-slate-400">({dp.driver})</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Windows Admin PC 1-Click Pickup Drawer */}
+              {printerPickupPanel === 'windows_pc' && (() => {
+                const originUrl = `${window.location.origin}${getAppBasePath()}`;
+                const shopKey = shops.find((s) => s.id === editingShopId)?.agentKey || '';
+                const oneLinePs = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$pm=@{};Get-PrinterPort -EA SilentlyContinue|%{$pm[$_.Name]=$_.PrinterHostAddress};$l=@(Get-Printer|%{ $pn=[string]$_.PortName;$ip=if($pn -and $pm[$pn]){$pm[$pn]}else{''};$ct=if($pn -match '^USB|^DOT4'){'usb'}elseif($pn -match '^WSD|wifi|ipp'){'wifi'}elseif($ip -or $pn -match '^IP_|TCP'){'lan'}elseif($pn -match '^\\\\\\\\'){'shared'}else{'unknown'};@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip}});Invoke-RestMethod -Uri '${originUrl}/api/agent/printers' -Headers @{'X-Agent-Key'='${shopKey}'} -Method Post -ContentType 'application/json' -Body (@{printers=$l}|ConvertTo-Json -Depth 4)"`;
+                return (
+                  <div className="rounded-xl border border-slate-300 bg-slate-900 text-slate-100 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          {lang === 'hi'
+                            ? 'Windows Admin PC से सभी USB / Wi-Fi / LAN प्रिंटर 1 क्लिक में उठाएं'
+                            : 'Instant Pickup from Windows Admin PC (USB + Wi-Fi + LAN + Shared)'}
+                        </p>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {lang === 'hi'
+                            ? 'फ़ाइल डाउनलोड करके अपने काउंटर PC पर Double-Click करें — सारे प्रिंटर तुरंत यहाँ दिख जाएंगे।'
+                            : 'Download and double-click on your shop Windows PC — all installed printers sync live here in 2 seconds.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadProtectedFile(
+                            `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShopId)}&mode=pickup-cmd`,
+                            `PrintFlow-${editingShopId}-Pickup-Printers.cmd`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{lang === 'hi' ? '1-Click Pickup (.cmd) डाउनलोड' : 'Download 1-Click Pickup (.cmd)'}</span>
+                      </button>
+                    </div>
+
+                    <div className="rounded-lg bg-slate-950 border border-slate-800 p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Or paste in Windows PowerShell / Win+R:</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(oneLinePs)}
+                          className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
+                        >
+                          {copiedUrl === oneLinePs ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedUrl === oneLinePs ? 'Copied' : 'Copy Command'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[10px] font-mono text-slate-300 break-all line-clamp-2">
+                        {oneLinePs}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* System & Admin PC Picked-Up Printers List */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    {systemPrinters.length > 0
+                      ? `${systemPrinters.length} Printer(s) Ready for Selection`
+                      : 'No OS / Admin PC printers picked up yet'}
+                  </span>
+                  {systemPrinterMeta && (
+                    <span className="text-[11px] font-mono text-slate-500">
+                      OS ({systemPrinterMeta.osPlatform}): {systemPrinterMeta.osPrinterCount} · Admin PC:{' '}
+                      {systemPrinterMeta.registeredPrinterCount || 0} · Agent:{' '}
+                      {systemPrinterMeta.agentPrinterCount}
+                    </span>
+                  )}
+                </div>
+
+                {systemPrinters.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {systemPrinters.map((p) => {
+                      const conn = p.connectionType || 'unknown';
+                      const isRemovable =
+                        p.source === 'admin_pc_usb' ||
+                        p.source === 'admin_pc_network' ||
+                        p.source === 'admin_pc_manual';
+                      const connLabel =
+                        conn === 'usb'
+                          ? 'USB'
+                          : conn === 'wifi'
+                          ? 'Wi-Fi'
+                          : conn === 'lan'
+                          ? 'LAN'
+                          : conn === 'bluetooth'
+                          ? 'BT'
+                          : conn === 'shared'
+                          ? 'Shared'
+                          : conn === 'virtual'
+                          ? 'Virtual'
+                          : p.source === 'windows_agent'
+                          ? 'Agent'
+                          : 'OS';
+                      const connColor =
+                        conn === 'usb'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : conn === 'wifi'
+                          ? 'bg-sky-50 text-sky-700 border-sky-200'
+                          : conn === 'lan'
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          : conn === 'bluetooth'
+                          ? 'bg-violet-50 text-violet-700 border-violet-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200';
+                      const isBw = settings.printers.bwPrinterName === p.name;
+                      const isColor = settings.printers.colorPrinterName === p.name;
+                      const isPhoto = settings.printers.photoPrinterName === p.name;
+
+                      return (
+                        <div
+                          key={`${p.source}-${p.name}`}
+                          className="rounded-xl border border-slate-200 bg-white p-2.5 flex flex-col gap-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    /disable|offline|error/i.test(p.status) ? 'bg-amber-500' : 'bg-emerald-500'
+                                  }`}
+                                />
+                                <span className="font-mono text-xs font-semibold text-slate-900 truncate">
+                                  {p.name}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${connColor}`}
+                                >
+                                  {conn === 'usb' && <Usb className="w-2.5 h-2.5" />}
+                                  {conn === 'wifi' && <Wifi className="w-2.5 h-2.5" />}
+                                  {conn === 'lan' && <Cable className="w-2.5 h-2.5" />}
+                                  {conn === 'bluetooth' && <Bluetooth className="w-2.5 h-2.5" />}
+                                  <span>{connLabel}</span>
+                                </span>
+                                {p.isDefault && (
+                                  <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
+                                    Default
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-slate-500 font-mono truncate mt-0.5">
+                                {p.ipAddress || p.portName || p.driver} · {p.status}
+                              </p>
+                            </div>
+                            {isRemovable && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveRegisteredPrinter(p.name)}
+                                className="text-slate-400 hover:text-red-600 p-1 cursor-pointer shrink-0"
+                                title="Remove printer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => assignDetectedPrinterToRole(p.name, 'bw')}
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-semibold border cursor-pointer transition-colors ${
+                                isBw
+                                  ? 'border-slate-900 bg-slate-900 text-white'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {isBw ? '✓ B&W' : 'Use B&W'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => assignDetectedPrinterToRole(p.name, 'color')}
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-semibold border cursor-pointer transition-colors ${
+                                isColor
+                                  ? 'border-blue-600 bg-blue-600 text-white'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-blue-50'
+                              }`}
+                            >
+                              {isColor ? '✓ Color' : 'Use Color'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => assignDetectedPrinterToRole(p.name, 'photo')}
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-semibold border cursor-pointer transition-colors ${
+                                isPhoto
+                                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-emerald-50'
+                              }`}
+                            >
+                              {isPhoto ? '✓ Photo' : 'Use Photo'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'hi'
+                      ? 'ऊपर दिए गए USB प्रिंटर, Wi-Fi / LAN IP पिक-अप या Windows PC 1-क्लिक पिक-अप बटन से अपने शॉप PC के सभी प्रिंटर जोड़ें।'
+                      : 'Click "USB Printer (This PC)", "Wi-Fi / LAN IP Pickup", or "Windows PC 1-Click Pickup" above to import printers directly from your Admin PC.'}
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {(
+                  [
+                    {
+                      key: 'bw' as const,
+                      label: 'B&W Printer',
+                      field: 'bwPrinterName' as const,
+                      value: settings.printers.bwPrinterName,
+                    },
+                    {
+                      key: 'color' as const,
+                      label: 'Color Printer',
+                      field: 'colorPrinterName' as const,
+                      value: settings.printers.colorPrinterName,
+                    },
+                    {
+                      key: 'photo' as const,
+                      label: 'Photo Printer',
+                      field: 'photoPrinterName' as const,
+                      value: settings.printers.photoPrinterName,
+                    },
+                  ] as const
+                ).map((item) => {
+                  const inSystemList = systemPrinters.some((p) => p.name === item.value);
+                  const isCustom = customPrinterMode[item.key];
+                  return (
+                    <div key={item.key} className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-600">{item.label}</label>
+                      <select
+                        value={isCustom ? '__custom__' : item.value}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
+                            setCustomPrinterMode((prev) => ({ ...prev, [item.key]: true }));
+                          } else {
+                            setCustomPrinterMode((prev) => ({ ...prev, [item.key]: false }));
+                            setSettings({
+                              ...settings,
+                              printers: { ...settings.printers, [item.field]: val },
+                            });
+                          }
+                        }}
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white"
+                      >
+                        {systemPrinters.length > 0 && (
+                          <optgroup label="Detected System Installed Printers">
+                            {systemPrinters.map((p) => (
+                              <option key={`${item.key}-${p.name}`} value={p.name}>
+                                {p.name} — {p.status}
+                                {p.isDefault ? ' (Default)' : ''}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {!inSystemList && item.value && (
+                          <optgroup label="Current Configured Printer">
+                            <option value={item.value}>{item.value}</option>
+                          </optgroup>
+                        )}
+                        <option value="__custom__">+ Custom / Manual Printer Name...</option>
+                      </select>
+                      {isCustom && (
+                        <input
+                          type="text"
+                          value={item.value}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              printers: { ...settings.printers, [item.field]: e.target.value },
+                            })
+                          }
+                          placeholder="Enter exact OS printer name"
+                          className="w-full min-h-[38px] rounded-lg border border-blue-300 bg-blue-50/40 px-3 text-xs font-mono"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1.5">Paper Tray Sheets</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={settings.printers.paperTrayRemaining}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        printers: { ...settings.printers, paperTrayRemaining: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Spooler Bridge Mode</label>
+                  <select
+                    value={settings.printers.bridgeMode}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        printers: {
+                          ...settings.printers,
+                          bridgeMode: e.target.value as BusinessSettings['printers']['bridgeMode'],
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white"
+                  >
+                    <option value="browser_auto">Browser / Kiosk Auto-Print</option>
+                    <option value="local_agent">Windows / Android Print Agent (Queued)</option>
+                    <option value="ipp_network">IPP / CUPS Network Printer</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">IPP Endpoint</label>
+                  <input
+                    type="text"
+                    value={settings.printers.ippEndpoint}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        printers: { ...settings.printers, ippEndpoint: e.target.value },
+                      })
+                    }
+                    placeholder="http://192.168.1.50:631/ipp/print"
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* WhatsApp Bot Config */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">
+                {lang === 'hi' ? '5. इस शॉप का वाट्सअप नंबर व बॉट' : '5. Shop WhatsApp Number & Bot'}
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    WhatsApp Business Number
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.whatsapp.businessNumber}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        whatsapp: { ...settings.whatsapp, businessNumber: e.target.value },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Default Color Mode
+                  </label>
+                  <select
+                    value={settings.whatsapp.defaultColorMode}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        whatsapp: {
+                          ...settings.whatsapp,
+                          defaultColorMode: e.target.value === 'color' ? 'color' : 'bw',
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white"
+                  >
+                    <option value="bw">Black & White</option>
+                    <option value="color">Full Color</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Auto-Reply Welcome Message
+                </label>
+                <textarea
+                  rows={2}
+                  value={settings.whatsapp.welcomeMessage}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      whatsapp: { ...settings.whatsapp, welcomeMessage: e.target.value },
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 p-3 text-sm"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-4">
+                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.whatsapp.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        whatsapp: { ...settings.whatsapp, enabled: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Enable WhatsApp Print</span>
+                </label>
+                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.whatsapp.autoReplyOnUpload}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        whatsapp: { ...settings.whatsapp, autoReplyOnUpload: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Auto-Reply Payment Link</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Supported Formats & Admin Passcode */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">
+                {lang === 'hi' ? '6. फाइल फॉर्मेट और सुरक्षा' : '6. File Formats & Security'}
+              </h2>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-2">
+                  Allowed Extensions
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {ALL_EXTENSIONS.map((ext) => {
+                    const active = settings.formats.allowedExtensions.includes(ext);
+                    return (
+                      <button
+                        key={ext}
+                        type="button"
+                        onClick={() => {
+                          const next = active
+                            ? settings.formats.allowedExtensions.filter((x) => x !== ext)
+                            : [...settings.formats.allowedExtensions, ext];
+                          if (next.length > 0) {
+                            setSettings({
+                              ...settings,
+                              formats: { ...settings.formats, allowedExtensions: next },
+                            });
+                          }
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-mono font-medium cursor-pointer transition-colors ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-slate-50 text-slate-500'
+                        }`}
+                      >
+                        {ext}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Max Size (MB)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    value={settings.formats.maxFileSizeMb}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        formats: { ...settings.formats, maxFileSizeMb: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Auto-Delete (Hrs)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={settings.formats.autoDeleteHours}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        formats: { ...settings.formats, autoDeleteHours: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {!authStatus.envControlled && (
+                <div className="pt-3 border-t border-slate-100">
+                  <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                    Update Admin Passcode
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={newPasscodeInput}
+                      onChange={(e) => setNewPasscodeInput(e.target.value)}
+                      placeholder="New passcode (min 4 chars)"
+                      className="flex-1 min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleChangePasscode()}
+                      className="min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Update
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 7. Loyalty Points & Earn Rate */}
+            <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Award className="w-5 h-5 text-amber-600" />
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">
+                      {lang === 'hi' ? '7. लॉयल्टी पॉइंट्स व अर्न रेट सेटिंग्स' : '7. Loyalty Points & Earn Rate'}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      {lang === 'hi'
+                        ? 'ग्राहकों को प्रत्येक पूर्ण प्रिंट जॉब पर कितने लॉयल्टी पॉइंट्स मिलें, यहाँ सेट करें।'
+                        : 'Configure how customers earn loyalty points for each completed print job at this shop.'}
+                    </p>
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.loyalty.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        loyalty: { ...settings.loyalty, enabled: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi' ? 'लॉयल्टी पॉइंट्स चालू करें' : 'Enable Loyalty Points'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'अर्न करने का आधार (Earn Basis)' : 'Earn Basis'}
+                  </label>
+                  <select
+                    value={settings.loyalty.earnMode}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        loyalty: {
+                          ...settings.loyalty,
+                          earnMode: e.target.value as BusinessSettings['loyalty']['earnMode'],
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                  >
+                    <option value="per_rupee">
+                      {lang === 'hi' ? 'प्रति ₹1 खर्च पर पॉइंट्स' : 'Points per ₹1 spent'}
+                    </option>
+                    <option value="per_page">
+                      {lang === 'hi' ? 'प्रति प्रिंट पेज पर पॉइंट्स' : 'Points per printed page'}
+                    </option>
+                    <option value="per_job">
+                      {lang === 'hi' ? 'प्रति प्रिंट जॉब निश्चित पॉइंट्स' : 'Fixed points per printed job'}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'अर्न रेट (Points Rate)' : 'Earn Rate (Points)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="1000"
+                    value={settings.loyalty.earnRate}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        loyalty: {
+                          ...settings.loyalty,
+                          earnRate: Math.max(0, Number(e.target.value) || 0),
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900">
+                  <span className="block text-[11px] text-amber-700 font-medium">
+                    {lang === 'hi' ? 'उदाहरण प्रीव्यू (10 पेज, ₹50 ऑर्डर)' : 'Live Preview (10 pages, ₹50 order)'}
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-sm">
+                    {!settings.loyalty.enabled || settings.loyalty.earnRate <= 0
+                      ? '0 pts'
+                      : settings.loyalty.earnMode === 'per_page'
+                      ? `+${Math.max(1, Math.floor(10 * settings.loyalty.earnRate))} pts`
+                      : settings.loyalty.earnMode === 'per_job'
+                      ? `+${Math.max(1, Math.floor(settings.loyalty.earnRate))} pts`
+                      : `+${Math.max(1, Math.floor(50 * settings.loyalty.earnRate))} pts`}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="min-h-[48px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {savingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              <span>{t.saveSettings}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Tab 4: Windows Installation Client & Android Client App */}
+      {activeSubTab === 'clients' && editingShop && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Store className="w-4 h-4 text-blue-600" />
+              <span className="text-xs font-semibold text-slate-700">
+                {lang === 'hi' ? 'क्लाइंट ऐप जेनरेट करें (शॉप चुनें):' : 'Configure Client Installers For Shop:'}
+              </span>
+            </div>
+            <select
+              value={editingShop.id}
+              onChange={(e) => setEditingShopId(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+            >
+              {shops.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.settings.shopName} ({s.slug})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Windows 10/11 Print Agent Installer */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                  <Monitor className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    {lang === 'hi'
+                      ? 'Windows 10/11 ऑटो-प्रिंट क्लाइंट व इंस्टॉलर'
+                      : 'Windows 10/11 Auto-Print Client & Installer'}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {editingShop.settings.shopName} · Silent USB &amp; Network Printer Spooler
+                  </p>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {lang === 'hi'
+                  ? 'यह इंस्टॉलर स्क्रिप्ट इस शॉप के लिए पहले से कॉन्फ़िगर है। इसे अपने Windows काउंटर PC पर चलाएं—पेमेंट होते ही PDF और फोटो अपने आप संबंधित B&W या Color प्रिंटर से प्रिंट हो जाएंगे।'
+                  : 'Pre-configured PowerShell setup & silent print agent for this branch. Run it on your shop Windows counter PC to auto-print paid jobs to your local B&W or Color printers.'}
+              </p>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Admin URL</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-blue-700 truncate max-w-[200px]">
+                      {`${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyText(
+                          `${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`
+                        )
+                      }
+                      className="text-blue-700 font-semibold cursor-pointer"
+                    >
+                      {copiedUrl ===
+                      `${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`
+                        ? 'Copied'
+                        : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Shop ID</span>
+                  <span className="font-mono font-semibold text-slate-900">{editingShop.id}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Agent Key</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-slate-800 truncate max-w-[160px]">
+                      {editingShop.agentKey}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(editingShop.agentKey)}
+                      className="text-blue-700 font-semibold cursor-pointer"
+                    >
+                      {copiedUrl === editingShop.agentKey ? 'Copied' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRotateAgentKey(editingShop.id)}
+                      className="text-slate-600 hover:text-slate-900 cursor-pointer"
+                      title="Rotate Agent Key"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <ol className="text-xs text-slate-600 space-y-1.5 list-decimal list-inside">
+                <li>
+                  {lang === 'hi'
+                    ? 'नीचे से Windows Setup (.ps1) फ़ाइल डाउनलोड करें।'
+                    : 'Download the pre-configured Windows Setup (.ps1) file below.'}
+                </li>
+                <li>
+                  {lang === 'hi'
+                    ? 'फाइल पर Right-Click करके "Run with PowerShell" चुनें।'
+                    : 'Right-click the file on your Windows PC and click "Run with PowerShell".'}
+                </li>
+                <li>
+                  {lang === 'hi'
+                    ? 'Shop Settings में Bridge Mode को "Windows / Android Print Agent" पर सेट करें।'
+                    : 'In Shop Settings, set Bridge Mode to "Windows / Android Print Agent".'}
+                </li>
+              </ol>
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadProtectedFile(
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}`,
+                      `PrintFlow-${editingShop.slug}-Windows-Setup.ps1`
+                    )
+                  }
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {lang === 'hi'
+                      ? `Windows Setup (.ps1) डाउनलोड करें — ${editingShop.slug}`
+                      : `Download Windows Installer (.ps1) — ${editingShop.slug}`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadProtectedFile(
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pickup-cmd`,
+                      `PrintFlow-${editingShop.slug}-Pickup-Printers.cmd`
+                    )
+                  }
+                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                >
+                  <Laptop className="w-4 h-4" />
+                  <span>
+                    {lang === 'hi'
+                      ? `केवल प्रिंटर पिक-अप (.cmd) — USB / Wi-Fi / LAN`
+                      : `Quick Printer Pickup Only (.cmd) — USB / Wi-Fi / LAN`}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Android Client App (Instant WebAPK + Native Kotlin Source) */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Smartphone className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    {lang === 'hi'
+                      ? 'Android क्लाइंट ऐप व APK प्रोजेक्ट'
+                      : 'Android Client App & APK Source'}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    UPI App Launch + File Upload + Android PrintManager
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                {shopQrMap[editingShop.id]?.counter ? (
+                  <img
+                    src={shopQrMap[editingShop.id].counter}
+                    alt="Android App Install QR"
+                    className="w-28 h-28 rounded-lg border border-slate-200 p-1 bg-white shrink-0"
+                  />
+                ) : (
+                  <div className="w-28 h-28 rounded-lg border border-slate-200 bg-white shrink-0" />
+                )}
+                <div className="space-y-1.5 text-center sm:text-left">
+                  <p className="text-xs font-semibold text-slate-900">
+                    {lang === 'hi'
+                      ? 'तुरंत Android App इंस्टॉल (QR स्कैन करें)'
+                      : 'Instant Android App Install (Scan QR)'}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {lang === 'hi'
+                      ? 'Android Chrome में यह QR खोलकर "Install Mobile App" दबाते ही बिना Play Store के ऐप फोन में इंस्टॉल हो जाता है।'
+                      : 'Scan on any Android phone and tap "Install Mobile App" to install this branch as a standalone Android app.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-slate-700">
+                  {lang === 'hi'
+                    ? 'Android Studio APK बिल्ड फ़ाइलें डाउनलोड करें:'
+                    : 'Download Pre-Configured Android Studio Kotlin Files (for APK build):'}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/android?shopId=${encodeURIComponent(editingShop.id)}&file=activity`,
+                        `MainActivity-${editingShop.slug}.kt`
+                      )
+                    }
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>MainActivity.kt</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/android?shopId=${encodeURIComponent(editingShop.id)}&file=manifest`,
+                        'AndroidManifest.xml'
+                      )
+                    }
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Manifest.xml</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/android?shopId=${encodeURIComponent(editingShop.id)}&file=gradle`,
+                        'build.gradle.kts'
+                      )
+                    }
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>build.gradle.kts</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 5: WhatsApp Cloud API, Webhooks & PHP Hosting Installer */}
+      {activeSubTab === 'integrations' && integrations && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-blue-600" />
+              <h2 className="text-base font-semibold text-slate-900">
+                Meta WhatsApp Business Cloud API
+              </h2>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {lang === 'hi'
+                ? 'रियल वाट्सअप मैसेज रिसीव करने के लिए Meta Developer Console में नीचे दिया Webhook URL और Verify Token डालें। सिस्टम रिसीव होने वाले नंबर के आधार पर सही शॉप अपने आप चुन लेता है।'
+                : 'Paste this Webhook URL into Meta WhatsApp Developer Console. Incoming messages automatically route to the matching shop branch.'}
+            </p>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-600">WhatsApp Webhook Callback URL</label>
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  value={integrations.webhookUrl}
+                  className="flex-1 min-h-[40px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-mono text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText(integrations.webhookUrl)}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  {copiedUrl === integrations.webhookUrl ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-2 divide-y divide-slate-100 text-xs">
+              <div className="py-2.5 flex items-center justify-between">
+                <span className="font-mono text-slate-700">WHATSAPP_VERIFY_TOKEN</span>
+                <span className={integrations.whatsappVerifySet ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+                  {integrations.whatsappVerifySet ? 'Configured' : 'Not set in Secrets'}
+                </span>
+              </div>
+              <div className="py-2.5 flex items-center justify-between">
+                <span className="font-mono text-slate-700">WHATSAPP_ACCESS_TOKEN</span>
+                <span className={integrations.whatsappTokenSet ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+                  {integrations.whatsappTokenSet ? 'Configured' : 'Not set in Secrets'}
+                </span>
+              </div>
+              <div className="py-2.5 flex items-center justify-between">
+                <span className="font-mono text-slate-700">WHATSAPP_PHONE_NUMBER_ID</span>
+                <span className={integrations.whatsappPhoneIdSet ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+                  {integrations.whatsappPhoneIdSet ? 'Configured' : 'Not set in Secrets'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+            <h2 className="text-base font-semibold text-slate-900">
+              UPI / Payment Gateway Auto-Print Webhook
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {lang === 'hi'
+                ? 'Razorpay, Cashfree या PhonePe Business के पेमेंट सफल होते ही ऑटोमैटिक प्रिंट शुरू करने के लिए इस Webhook का उपयोग करें।'
+                : 'Connect Razorpay, Cashfree, or your UPI gateway webhook to mark jobs Paid and trigger auto-printing instantaneously.'}
+            </p>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-600">Payment Webhook Endpoint</label>
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  value={integrations.paymentWebhookUrl}
+                  className="flex-1 min-h-[40px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-mono text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText(integrations.paymentWebhookUrl)}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  {copiedUrl === integrations.paymentWebhookUrl ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-2 divide-y divide-slate-100 text-xs">
+              <div className="py-2.5 flex items-center justify-between">
+                <span className="font-mono text-slate-700">PAYMENT_WEBHOOK_SECRET</span>
+                <span className={integrations.paymentSecretSet ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+                  {integrations.paymentSecretSet ? 'Configured' : 'Not set in Secrets'}
+                </span>
+              </div>
+              <div className="py-2.5 flex items-center justify-between">
+                <span className="font-mono text-slate-700">ADMIN_PASSCODE (Env Override)</span>
+                <span className={integrations.adminEnvOverride ? 'text-emerald-700 font-semibold' : 'text-slate-500 font-medium'}>
+                  {integrations.adminEnvOverride ? 'Active from Env' : 'Managed via Admin Claim'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* cPanel Shared PHP & GitHub Zero-Rebuild Package Card */}
+          <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <h2 className="text-base font-semibold text-slate-900">
+                  {lang === 'hi'
+                    ? 'cPanel होस्टिंग पैकेज (Auto-Ready PHP + dist/ — बिना install.php)'
+                    : 'cPanel Hosting Package (Auto-Ready PHP API + dist/ — Zero install.php)'}
+                </h2>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {lang === 'hi'
+                    ? 'साधारण Shared PHP public_html और GitHub Zero-Rebuild डिप्लॉयमेंट के लिए तैयार ZIP पैकेज (SQLite/JSON ऑटो-सेटअप के साथ)।'
+                    : 'Download ready-to-deploy ZIP bundles for Shared PHP public_html hosting (pre-built dist/ + auto-ready api/index.php SQLite backend) or full GitHub/Node.js repo.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadProtectedFile(
+                      '/api/admin/cpanel-package?mode=php-public',
+                      'PrintFlow-cPanel-public_html.zip'
+                    )
+                  }
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {lang === 'hi'
+                      ? 'Shared PHP public_html ZIP'
+                      : 'Shared PHP public_html ZIP'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadProtectedFile(
+                      '/api/admin/cpanel-package?mode=npm-full',
+                      'PrintFlow-cPanel-Full.zip'
+                    )
+                  }
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {lang === 'hi'
+                      ? 'Full Git + Node.js ZIP'
+                      : 'Full Git + Node.js ZIP'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-1.5 text-xs text-slate-600">
+              <p className="font-semibold text-slate-900">
+                {lang === 'hi'
+                  ? 'VS Code → GitHub → cPanel (एक बार Build, बिना install.php)'
+                  : 'VS Code → GitHub → cPanel Shared PHP Zero-Rebuild Workflow'}
+              </p>
+              <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                <li>
+                  {lang === 'hi'
+                    ? 'VS Code में एक बार npm run build करके GitHub पर Push करें (dist/, api/index.php और root .htaccess पहले से शामिल रहते हैं)।'
+                    : 'Run npm run build once in VS Code and push to GitHub (dist/, api/index.php, and root .htaccess are tracked automatically).'}
+                </li>
+                <li>
+                  {lang === 'hi'
+                    ? 'cPanel Git Version Control से सीधे public_html या सबडोमेन फोल्डर में Pull करें — कोई install.php या cPanel npm build की जरूरत नहीं।'
+                    : 'Pull directly from GitHub into public_html or your subdomain folder in cPanel — no install.php page and no npm build on cPanel required.'}
+                </li>
+                <li>
+                  {lang === 'hi'
+                    ? 'पहली रिक्वेस्ट पर api/index.php अपने आप data/printflow.sqlite (या store.json) और uploads/ बना देता है; भविष्य में स्क्रिप्ट/ऐप अपडेट करने पर आपका डेटा व लॉगिन सुरक्षित रहता है।'
+                    : 'On first visit, api/index.php auto-creates data/printflow.sqlite (or store.json) & uploads/. Future GitHub updates never wipe your data or admin login.'}
+                </li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

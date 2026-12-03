@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var p = window.location.pathname || '/';
+          if (/\/admin\/$/i.test(p)) {
+            var fixedPath = p.replace(/\/+$/, '');
+            var targetUrl = fixedPath + window.location.search + window.location.hash;
+            if (!window.sessionStorage.getItem('pf_admin_slash_fixed')) {
+              window.sessionStorage.setItem('pf_admin_slash_fixed', '1');
+              window.location.replace(targetUrl);
+              return;
+            }
+            window.history.replaceState(null, '', targetUrl);
+          } else {
+            window.sessionStorage.removeItem('pf_admin_slash_fixed');
+          }
+        } catch (_) {}
+
+        try {
+          var d = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (d && d.get && !d.set && d.configurable) {
+            var currentFetch = d.get.call(window);
+            Object.defineProperty(window, 'fetch', {
+              configurable: true,
+              enumerable: d.enumerable,
+              get: function () { return currentFetch; },
+              set: function (fn) { if (typeof fn === 'function') currentFetch = fn; }
+            });
+          }
+        } catch (_) {}
+
+        function isExtensionError(ev) {
+          if (!ev) return false;
+          var msg = String(ev.message || (ev.reason && ev.reason.message) || '');
+          var src = String(ev.filename || (ev.error && ev.error.stack) || (ev.reason && ev.reason.stack) || '');
+          var isExtSrc = src.indexOf('chrome-extension://') !== -1 || src.indexOf('moz-extension://') !== -1 || src.indexOf('safari-extension://') !== -1;
+          var isFetchSetter = msg.indexOf('Cannot set property fetch') !== -1;
+          return isExtSrc || (isFetchSetter && src === '');
+        }
+
+        window.addEventListener('error', function (ev) {
+          if (isExtensionError(ev)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (isExtensionError(ev)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>PrintFlow AutoPrint — Smart QR & WhatsApp Print Service</title>
+    <meta
+      name="description"
+      content="Automated multi-format print shop web and mobile app with QR scan-to-pay, instant auto-print queue, WhatsApp printing, and full admin control."
+    />
+    <meta property="og:title" content="PrintFlow AutoPrint — Smart QR & WhatsApp Print Service" />
+    <meta
+      property="og:description"
+      content="Automated multi-format print shop web and mobile app with QR scan-to-pay, instant auto-print queue, WhatsApp printing, and full admin control."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#1D4ED8" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="PrintFlow" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-blue-600 selection:text-white">
+    <div id="root">
+      <div id="pf-boot-splash" style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;">
+        <div style="max-width:480px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;text-align:center;">
+          <div style="font-size:16px;font-weight:700;">PrintFlow AutoPrint</div>
+          <p id="pf-boot-status" style="font-size:13px;color:#475569;margin:8px 0 0;">Loading application...</p>
+          <div id="pf-boot-help" style="display:none;margin-top:16px;padding-top:16px;border-top:1px solid #e2e8f0;text-align:left;font-size:12px;color:#334155;line-height:1.6;"></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var bootErrors = [];
+        window.addEventListener('error', function (ev) {
+          var src = String(ev.filename || (ev.target && ev.target.src) || '');
+          if (src.indexOf('chrome-extension://') !== -1 || src.indexOf('moz-extension://') !== -1) return;
+          if (ev.message) bootErrors.push(ev.message);
+          else if (src) bootErrors.push('Failed to load script: ' + src);
+        }, true);
+
+        setTimeout(function () {
+          var splash = document.getElementById('pf-boot-splash');
+          if (!splash) return;
+          var hasRawTsx = !!document.querySelector('script[src*="/src/main.tsx"]');
+          var statusEl = document.getElementById('pf-boot-status');
+          var helpEl = document.getElementById('pf-boot-help');
+          if (!statusEl || !helpEl) return;
+
+          if (hasRawTsx && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1' && location.port !== '3000') {
+            statusEl.textContent = 'Checking Node.js server status...';
+            statusEl.style.color = '#b91c1c';
+            helpEl.style.display = 'block';
+            var renderRawHelp = function (nodeAlive, detail) {
+              if (nodeAlive) {
+                statusEl.textContent = 'Node.js server is running, but Apache/LiteSpeed served raw index.html.';
+                helpEl.innerHTML =
+                  '<strong>Diagnosis:</strong> <code>/api/health</code> responded OK (<code>app.cjs</code> is running), but Apache/LiteSpeed served the raw repo <code>index.html</code> instead of letting Node.js serve <code>dist/</code>.<br/><br/>' +
+                  '<strong>Exact Fix on cPanel:</strong><br/>' +
+                  '1) In cPanel Terminal (inside your app folder), run:<br/><code>bash scripts/sync-cpanel-htaccess.sh .htaccess && touch tmp/restart.txt</code><br/>' +
+                  '2) If your domain DocumentRoot is <code>public_html</code> while your Node.js App is in another folder, make sure <code>public_html</code> does not hold a duplicate raw <code>index.html</code> (point DocumentRoot or run Setup Node.js App in the same folder).';
+              } else {
+                statusEl.textContent = 'Node.js app (app.cjs) is not serving this domain yet.';
+                helpEl.innerHTML =
+                  '<strong>Diagnosis:</strong> Apache/LiteSpeed served raw <code>index.html</code> (<code>/src/main.tsx</code>) and <code>/api/health</code> is not reachable (' + detail + ').<br/><br/>' +
+                  '<strong>Exact Fix on cPanel:</strong><br/>' +
+                  '1) Open <strong>cPanel &rarr; Setup Node.js App</strong> and create/open your app.<br/>' +
+                  '2) Set <strong>Application root</strong> to this folder, <strong>Application URL</strong> to this domain, and <strong>Startup File</strong> to <code>app.cjs</code>.<br/>' +
+                  '3) Click <strong>Run NPM Install</strong> (first time only) &rarr; <strong>Start / Restart App</strong>.<br/>' +
+                  '4) Run <code>bash scripts/sync-cpanel-htaccess.sh .htaccess</code> so Apache does not serve raw <code>index.html</code>.';
+              }
+            };
+            fetch('./api/health', { cache: 'no-store' })
+              .then(function (r) {
+                var ct = r.headers.get('content-type') || '';
+                if (r.ok && ct.indexOf('application/json') !== -1) {
+                  renderRawHelp(true, 'OK');
+                } else {
+                  renderRawHelp(false, 'HTTP ' + r.status);
+                }
+              })
+              .catch(function () {
+                renderRawHelp(false, 'No Node.js response');
+              });
+            return;
+          }
+
+          if (bootErrors.length > 0) {
+            var baseRoot = (location.pathname || '/').replace(/\/admin\/?$/i, '/');
+            if (!baseRoot.endsWith('/')) baseRoot += '/';
+
+            // Auto-clear stale Workbox Service Worker cache once if an old bundle hash failed to load
+            try {
+              if ('serviceWorker' in navigator && !sessionStorage.getItem('pf_sw_recovered')) {
+                sessionStorage.setItem('pf_sw_recovered', '1');
+                Promise.all([
+                  navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  }),
+                  window.caches ? caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                  }) : Promise.resolve()
+                ]).then(function () {
+                  location.replace(location.pathname.replace(/\/admin\/$/i, '/admin') + location.search + location.hash);
+                });
+              }
+            } catch (_) {}
+
+            statusEl.textContent = 'Application bundle failed to load.';
+            statusEl.style.color = '#b91c1c';
+            helpEl.style.display = 'block';
+            helpEl.innerHTML =
+              '<strong>Details:</strong> ' + bootErrors[0].replace(/[<>&]/g, '') +
+              '<br/><br/><a href="' + baseRoot + '" style="color:#1d4ed8;font-weight:600;">Open App Root</a> &middot; ' +
+              '<button type="button" id="pf-clear-cache-btn" style="background:none;border:0;padding:0;color:#1d4ed8;font-weight:600;cursor:pointer;text-decoration:underline;">Clear Cache &amp; Reload</button>';
+            var clearBtn = document.getElementById('pf-clear-cache-btn');
+            if (clearBtn) {
+              clearBtn.onclick = function () {
+                var cleanUrl = location.pathname.replace(/\/admin\/$/i, '/admin') + location.search + location.hash;
+                if ('serviceWorker' in navigator) {
+                  navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  }).finally(function () {
+                    if (window.caches) {
+                      caches.keys().then(function (keys) {
+                        return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                      }).finally(function () { location.replace(cleanUrl); });
+                    } else {
+                      location.replace(cleanUrl);
+                    }
+                  });
+                } else {
+                  location.replace(cleanUrl);
+                }
+              };
+            }
+          }
+        }, 3500);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

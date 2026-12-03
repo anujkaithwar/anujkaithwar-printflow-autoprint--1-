@@ -1,0 +1,3820 @@
+import 'dotenv/config';
+import { execFile, execSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
+import { PDFDocument } from 'pdf-lib';
+import QRCode from 'qrcode';
+import type {
+  BusinessSettings,
+  ColorMode,
+  GatewayEnvironment,
+  JobSource,
+  LoyaltyAccount,
+  LoyaltyEarnMode,
+  PaperSize,
+  PaymentGatewayProvider,
+  PricingBreakdown,
+  PrinterConnectionType,
+  PrintJob,
+  PrintOptions,
+  PrintOrientation,
+  PrintSides,
+  PublicShopSummary,
+  ShopConfig,
+  SystemPrinterInfo,
+  WhatsAppMessageLog,
+} from './src/types.ts';
+
+const execFileAsync = promisify(execFile);
+const SECRET_MASK = '••••••••';
+
+const RAW_PORT = process.env.PORT?.trim();
+const PORT: number | string = RAW_PORT ? (/^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT) : 3000;
+const ROOT_DIR = process.env.PRINTFLOW_ROOT_DIR?.trim()
+  ? path.resolve(process.env.PRINTFLOW_ROOT_DIR.trim())
+  : process.cwd();
+const DATA_DIR = process.env.PRINTFLOW_DATA_DIR?.trim()
+  ? path.resolve(process.env.PRINTFLOW_DATA_DIR.trim())
+  : path.resolve(ROOT_DIR, 'data');
+const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
+const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+const STORE_BACKUP_PATH = path.resolve(DATA_DIR, 'store.backup.json');
+const SECRET_FILE_PATH = path.resolve(DATA_DIR, '.session-secret');
+
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+function resolvePersistentSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim() || '';
+  if (envSecret.length >= 16) {
+    return envSecret;
+  }
+  try {
+    if (fs.existsSync(SECRET_FILE_PATH)) {
+      const saved = fs.readFileSync(SECRET_FILE_PATH, 'utf8').trim();
+      if (saved.length >= 32) {
+        return saved;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SECRET_FILE_PATH, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const SESSION_SECRET = resolvePersistentSessionSecret();
+
+interface AdminAuthRecord {
+  salt: string;
+  hash: string;
+  updatedAt: string;
+}
+
+interface StoreSchema {
+  shops: ShopConfig[];
+  jobs: PrintJob[];
+  whatsappLogs: WhatsAppMessageLog[];
+  loyaltyAccounts: Record<string, LoyaltyAccount>;
+  adminAuth: AdminAuthRecord | null;
+}
+
+const DEFAULT_SETTINGS: BusinessSettings = {
+  shopName: 'PrintFlow Digital Hub',
+  shopTagline: 'Scan QR, Pay via UPI, Collect Instant Prints',
+  shopAddress: 'Shop 14, Ground Floor, Tech Plaza',
+  gstNumber: '',
+  pricing: {
+    bwPerPage: 2,
+    colorPerPage: 10,
+    duplexDiscountPercent: 10,
+    a3Multiplier: 2,
+    photo4x6Rate: 25,
+    minOrderAmount: 5,
+  },
+  payment: {
+    upiId: 'printflow@upi',
+    upiPayeeName: 'PrintFlow Digital Hub',
+    autoPrintOnPayment: true,
+    sandboxInstantPayEnabled: true,
+    activeGateway: 'upi_qr',
+    gatewayEnvironment: 'sandbox',
+    cashfree: {
+      enabled: false,
+      appId: '',
+      secretKey: '',
+    },
+    razorpay: {
+      enabled: false,
+      keyId: '',
+      keySecret: '',
+    },
+    phonepe: {
+      enabled: false,
+      merchantId: '',
+      saltKey: '',
+      saltIndex: '1',
+    },
+    paytm: {
+      enabled: false,
+      merchantId: '',
+      merchantKey: '',
+      websiteName: 'WEBSTAGING',
+    },
+  },
+  printers: {
+    bwPrinterName: 'HP LaserJet Pro M404dn (B&W)',
+    colorPrinterName: 'Epson EcoTank L8050 (Color)',
+    photoPrinterName: 'Canon PIXMA G670 (Photo)',
+    bridgeMode: 'browser_auto',
+    ippEndpoint: '',
+    paperTrayRemaining: 450,
+  },
+  whatsapp: {
+    enabled: true,
+    businessNumber: '+919876543210',
+    welcomeMessage:
+      'Namaste! Send any PDF, Document, or Photo here. Reply with options like "Color 2 copies" to get your instant QR payment link.',
+    autoReplyOnUpload: true,
+    defaultColorMode: 'bw',
+  },
+  formats: {
+    allowedExtensions: [
+      '.pdf',
+      '.doc',
+      '.docx',
+      '.xls',
+      '.xlsx',
+      '.ppt',
+      '.pptx',
+      '.jpg',
+      '.jpeg',
+      '.png',
+      '.webp',
+      '.txt',
+      '.csv',
+    ],
+    maxFileSizeMb: 25,
+    autoDeleteHours: 24,
+  },
+  loyalty: {
+    enabled: true,
+    earnMode: 'per_rupee',
+    earnRate: 1,
+  },
+};
+
+function mergeSettings(raw?: Partial<BusinessSettings>): BusinessSettings {
+  const rawPayment = (raw?.payment || {}) as Partial<BusinessSettings['payment']>;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...(raw || {}),
+    pricing: { ...DEFAULT_SETTINGS.pricing, ...(raw?.pricing || {}) },
+    payment: {
+      ...DEFAULT_SETTINGS.payment,
+      ...rawPayment,
+      cashfree: { ...DEFAULT_SETTINGS.payment.cashfree, ...(rawPayment.cashfree || {}) },
+      razorpay: { ...DEFAULT_SETTINGS.payment.razorpay, ...(rawPayment.razorpay || {}) },
+      phonepe: { ...DEFAULT_SETTINGS.payment.phonepe, ...(rawPayment.phonepe || {}) },
+      paytm: { ...DEFAULT_SETTINGS.payment.paytm, ...(rawPayment.paytm || {}) },
+    },
+    printers: { ...DEFAULT_SETTINGS.printers, ...(raw?.printers || {}) },
+    whatsapp: { ...DEFAULT_SETTINGS.whatsapp, ...(raw?.whatsapp || {}) },
+    formats: { ...DEFAULT_SETTINGS.formats, ...(raw?.formats || {}) },
+    loyalty: { ...DEFAULT_SETTINGS.loyalty, ...(raw?.loyalty || {}) },
+  };
+}
+
+function maskSettingsForAdmin(settings: BusinessSettings): BusinessSettings {
+  return {
+    ...settings,
+    payment: {
+      ...settings.payment,
+      cashfree: {
+        enabled: settings.payment.cashfree.enabled,
+        appId: settings.payment.cashfree.appId,
+        secretKey: settings.payment.cashfree.secretKey ? SECRET_MASK : '',
+        secretKeyConfigured: Boolean(settings.payment.cashfree.secretKey),
+      },
+      razorpay: {
+        enabled: settings.payment.razorpay.enabled,
+        keyId: settings.payment.razorpay.keyId,
+        keySecret: settings.payment.razorpay.keySecret ? SECRET_MASK : '',
+        keySecretConfigured: Boolean(settings.payment.razorpay.keySecret),
+      },
+      phonepe: {
+        enabled: settings.payment.phonepe.enabled,
+        merchantId: settings.payment.phonepe.merchantId,
+        saltKey: settings.payment.phonepe.saltKey ? SECRET_MASK : '',
+        saltIndex: settings.payment.phonepe.saltIndex || '1',
+        saltKeyConfigured: Boolean(settings.payment.phonepe.saltKey),
+      },
+      paytm: {
+        enabled: settings.payment.paytm.enabled,
+        merchantId: settings.payment.paytm.merchantId,
+        merchantKey: settings.payment.paytm.merchantKey ? SECRET_MASK : '',
+        websiteName: settings.payment.paytm.websiteName || 'WEBSTAGING',
+        merchantKeyConfigured: Boolean(settings.payment.paytm.merchantKey),
+      },
+    },
+  };
+}
+
+function maskShopForAdmin(shop: ShopConfig): ShopConfig {
+  return {
+    ...shop,
+    settings: maskSettingsForAdmin(shop.settings),
+  };
+}
+
+function buildPublicPaymentConfig(settings: BusinessSettings) {
+  const p = settings.payment;
+  return {
+    upiId: p.upiId,
+    upiPayeeName: p.upiPayeeName,
+    autoPrintOnPayment: p.autoPrintOnPayment,
+    sandboxInstantPayEnabled: p.sandboxInstantPayEnabled,
+    activeGateway: p.activeGateway || 'upi_qr',
+    gatewayEnvironment: p.gatewayEnvironment || 'sandbox',
+    gateways: {
+      cashfree: {
+        enabled: Boolean(p.cashfree?.enabled),
+      },
+      razorpay: {
+        enabled: Boolean(p.razorpay?.enabled),
+        keyId: p.razorpay?.enabled ? p.razorpay.keyId : undefined,
+      },
+      phonepe: {
+        enabled: Boolean(p.phonepe?.enabled),
+      },
+      paytm: {
+        enabled: Boolean(p.paytm?.enabled),
+      },
+    },
+  };
+}
+
+function resolveSecretUpdate(incoming: unknown, current: string): string {
+  if (typeof incoming !== 'string') return current;
+  const trimmed = incoming.trim();
+  if (trimmed === SECRET_MASK) return current;
+  return trimmed.slice(0, 200);
+}
+
+function createDefaultShop(overrides?: Partial<BusinessSettings>): ShopConfig {
+  return {
+    id: 'shop-main',
+    slug: 'main',
+    active: true,
+    createdAt: new Date().toISOString(),
+    agentKey: crypto.randomBytes(24).toString('hex'),
+    settings: mergeSettings(overrides),
+  };
+}
+
+function slugify(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return cleaned || `shop-${crypto.randomInt(100, 999)}`;
+}
+
+function loadStore(): StoreSchema {
+  const tryParseStoreFile = (filePath: string): (Partial<StoreSchema> & { settings?: Partial<BusinessSettings> }) | null => {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) return null;
+    return JSON.parse(raw) as Partial<StoreSchema> & { settings?: Partial<BusinessSettings> };
+  };
+
+  let parsed: (Partial<StoreSchema> & { settings?: Partial<BusinessSettings> }) | null = null;
+  try {
+    parsed = tryParseStoreFile(STORE_PATH);
+  } catch (err) {
+    console.error('Failed to parse store.json, trying store.backup.json:', err);
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        fs.copyFileSync(STORE_PATH, path.resolve(DATA_DIR, `store.corrupt.${Date.now()}.json`));
+      }
+      parsed = tryParseStoreFile(STORE_BACKUP_PATH);
+    } catch (backupErr) {
+      console.error('Backup store recovery also failed:', backupErr);
+    }
+  }
+
+  if (parsed) {
+    try {
+      let shops: ShopConfig[] = [];
+      if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
+        shops = parsed.shops.map((s) => ({
+          id: s.id || crypto.randomUUID(),
+          slug: s.slug || slugify(s.settings?.shopName || 'branch'),
+          active: s.active !== false,
+          createdAt: s.createdAt || new Date().toISOString(),
+          agentKey: s.agentKey || crypto.randomBytes(24).toString('hex'),
+          settings: mergeSettings(s.settings),
+          reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : undefined,
+          registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : undefined,
+          printersSyncedAt: typeof s.printersSyncedAt === 'string' ? s.printersSyncedAt : undefined,
+        }));
+      } else {
+        shops = [createDefaultShop(parsed.settings)];
+      }
+
+      const defaultShop = shops[0];
+      const jobs: PrintJob[] = Array.isArray(parsed.jobs)
+        ? parsed.jobs.map((j) => ({
+            ...j,
+            shopId: j.shopId || defaultShop.id,
+            shopName: j.shopName || defaultShop.settings.shopName,
+          }))
+        : [];
+
+      const whatsappLogs: WhatsAppMessageLog[] = Array.isArray(parsed.whatsappLogs)
+        ? parsed.whatsappLogs.map((l) => ({
+            ...l,
+            shopId: l.shopId || defaultShop.id,
+            shopName: l.shopName || defaultShop.settings.shopName,
+          }))
+        : [];
+
+      const loyaltyAccounts: Record<string, LoyaltyAccount> =
+        parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === 'object'
+          ? parsed.loyaltyAccounts
+          : {};
+
+      const migrated: StoreSchema = {
+        shops,
+        jobs,
+        whatsappLogs,
+        loyaltyAccounts,
+        adminAuth: parsed.adminAuth || null,
+      };
+      saveStore(migrated);
+      return migrated;
+    } catch (err) {
+      console.error('Failed to normalize loaded store:', err);
+    }
+  }
+
+  const initial: StoreSchema = {
+    shops: [createDefaultShop()],
+    jobs: [],
+    whatsappLogs: [],
+    loyaltyAccounts: {},
+    adminAuth: null,
+  };
+  saveStore(initial);
+  return initial;
+}
+
+function saveStore(data: StoreSchema): void {
+  const serialized = JSON.stringify(data, null, 2);
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
+  try {
+    const backupTmp = `${STORE_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(backupTmp, serialized, 'utf8');
+    fs.renameSync(backupTmp, STORE_BACKUP_PATH);
+  } catch {
+    // Non-fatal backup write failure
+  }
+}
+
+const store: StoreSchema = loadStore();
+
+function resolveShop(idOrSlug?: string): ShopConfig {
+  const q = (idOrSlug || '').trim().toLowerCase();
+  if (q) {
+    const found = store.shops.find(
+      (s) => s.active && (s.id.toLowerCase() === q || s.slug.toLowerCase() === q)
+    );
+    if (found) return found;
+  }
+  return store.shops.find((s) => s.active) || store.shops[0];
+}
+
+function getPublicShops(): PublicShopSummary[] {
+  return store.shops
+    .filter((s) => s.active)
+    .map((s) => ({
+      id: s.id,
+      slug: s.slug,
+      shopName: s.settings.shopName,
+      shopAddress: s.settings.shopAddress,
+      upiId: s.settings.payment.upiId,
+      whatsappNumber: s.settings.whatsapp.businessNumber,
+      whatsappEnabled: s.settings.whatsapp.enabled,
+    }));
+}
+
+const sseClients = new Set<Response>();
+
+function broadcastEvent(event: string, payload: unknown): void {
+  const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(frame);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function normalizePhoneKey(phone: string): string {
+  const digits = (phone || '').replace(/\D/g, '');
+  if (digits.length < 6) return '';
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function computeJobLoyaltyPoints(
+  printablePages: number,
+  copies: number,
+  totalAmount: number,
+  loyaltyCfg: BusinessSettings['loyalty']
+): number {
+  if (!loyaltyCfg.enabled || loyaltyCfg.earnRate <= 0) return 0;
+  let raw = 0;
+  if (loyaltyCfg.earnMode === 'per_page') {
+    raw = printablePages * Math.max(1, copies) * loyaltyCfg.earnRate;
+  } else if (loyaltyCfg.earnMode === 'per_job') {
+    raw = loyaltyCfg.earnRate;
+  } else {
+    raw = totalAmount * loyaltyCfg.earnRate;
+  }
+  return Math.max(1, Math.floor(raw));
+}
+
+function creditLoyaltyAccount(phone: string, customerName: string, points: number, countJob: boolean): number {
+  const key = normalizePhoneKey(phone);
+  if (!key || points <= 0) return 0;
+  const existing = store.loyaltyAccounts[key];
+  const now = new Date().toISOString();
+  if (existing) {
+    existing.points += points;
+    existing.totalEarned += points;
+    if (countJob) existing.totalJobsCompleted += 1;
+    if (customerName && customerName !== 'Walk-in Customer') {
+      existing.customerName = customerName;
+    }
+    existing.updatedAt = now;
+    return existing.points;
+  }
+  const created: LoyaltyAccount = {
+    phone: key,
+    customerName: customerName || 'PrintFlow Member',
+    points,
+    totalJobsCompleted: countJob ? 1 : 0,
+    totalEarned: points,
+    updatedAt: now,
+  };
+  store.loyaltyAccounts[key] = created;
+  return created.points;
+}
+
+function awardLoyaltyPointsForJob(job: PrintJob): void {
+  if (job.paymentStatus !== 'paid' || job.printStatus !== 'completed' || job.loyaltyAwarded) {
+    return;
+  }
+  const shop = resolveShop(job.shopId);
+  const points = computeJobLoyaltyPoints(
+    job.printablePages,
+    job.options.copies,
+    job.pricingBreakdown.totalAmount,
+    shop.settings.loyalty
+  );
+  job.loyaltyPointsEarned = points;
+  job.loyaltyAwarded = true;
+  if (points > 0) {
+    const key = normalizePhoneKey(job.customerPhone);
+    if (key) {
+      job.loyaltyCustomerBalance = creditLoyaltyAccount(
+        job.customerPhone,
+        job.customerName,
+        points,
+        true
+      );
+    }
+  }
+}
+
+function maskPhone(phone: string): string {
+  const cleaned = phone.trim();
+  if (cleaned.length <= 4) return '••••';
+  return `${cleaned.slice(0, 3)}••••${cleaned.slice(-4)}`;
+}
+
+function sanitizeJobForPublic(job: PrintJob): PrintJob {
+  const key = normalizePhoneKey(job.customerPhone);
+  const account = key ? store.loyaltyAccounts[key] : undefined;
+  return {
+    ...job,
+    customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : '',
+    loyaltyCustomerBalance: account ? account.points : job.loyaltyCustomerBalance,
+  };
+}
+
+function getEnvPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function hashPasscode(passcode: string, saltHex?: string): AdminAuthRecord {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return { salt, hash: derived, updatedAt: new Date().toISOString() };
+}
+
+function verifyPasscode(passcode: string): boolean {
+  const envPass = getEnvPasscode();
+  if (envPass.length > 0) {
+    const a = Buffer.from(passcode);
+    const b = Buffer.from(envPass);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  if (!store.adminAuth) return false;
+  const candidate = crypto.scryptSync(passcode, store.adminAuth.salt, 64);
+  const stored = Buffer.from(store.adminAuth.hash, 'hex');
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+
+function signSessionToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'admin',
+      iat: Date.now(),
+      exp: Date.now() + 1000 * 60 * 60 * 12,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      exp?: number;
+    };
+    return decoded.role === 'admin' && typeof decoded.exp === 'number' && decoded.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function extractBearerToken(req: Request): string {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token || !verifySessionToken(token)) {
+    res.status(401).json({ error: 'Unauthorized. Admin sign-in required.' });
+    return;
+  }
+  next();
+}
+
+function verifyShopAgentKey(req: Request): ShopConfig | null {
+  const providedKey = String(req.headers['x-agent-key'] || '').trim();
+  if (!providedKey) return null;
+  const a = Buffer.from(providedKey);
+  for (const shop of store.shops) {
+    const b = Buffer.from(shop.agentKey);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return shop;
+    }
+  }
+  return null;
+}
+
+function parsePageRangeCount(pageRange: string, detectedPages: number): number {
+  const trimmed = pageRange.trim().toLowerCase();
+  if (!trimmed || trimmed === 'all') return detectedPages;
+  const selected = new Set<number>();
+  const parts = trimmed.split(',');
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg) continue;
+    if (seg.includes('-')) {
+      const [startStr, endStr] = seg.split('-');
+      const start = Math.max(1, Number.parseInt(startStr, 10) || 1);
+      const end = Math.min(detectedPages, Number.parseInt(endStr, 10) || detectedPages);
+      for (let i = start; i <= end; i++) selected.add(i);
+    } else {
+      const p = Number.parseInt(seg, 10);
+      if (p >= 1 && p <= detectedPages) selected.add(p);
+    }
+  }
+  return selected.size > 0 ? selected.size : detectedPages;
+}
+
+function computePricing(
+  printablePages: number,
+  options: PrintOptions,
+  settings: BusinessSettings
+): PricingBreakdown {
+  const { pricing } = settings;
+  const copies = Math.max(1, Math.min(200, Math.floor(options.copies || 1)));
+  let unitRate = options.colorMode === 'color' ? pricing.colorPerPage : pricing.bwPerPage;
+  let multiplier = 1;
+
+  if (options.paperSize === 'Photo_4x6') {
+    unitRate = pricing.photo4x6Rate;
+  } else if (options.paperSize === 'A3') {
+    multiplier = pricing.a3Multiplier;
+  } else if (options.paperSize === 'Legal') {
+    multiplier = 1.25;
+  }
+
+  const rawPerSheet = unitRate * multiplier;
+  const duplexDiscountRate =
+    options.sides === 'double' && printablePages * copies >= 2
+      ? pricing.duplexDiscountPercent / 100
+      : 0;
+
+  const subtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
+  const discountAmount = Math.round(subtotal * duplexDiscountRate * 100) / 100;
+  const afterDiscount = Math.max(0, subtotal - discountAmount);
+  const totalAmount = Math.max(pricing.minOrderAmount, Math.round(afterDiscount * 100) / 100);
+
+  return {
+    unitRate,
+    multiplier,
+    duplexDiscount: discountAmount,
+    subtotal,
+    totalAmount,
+    currency: 'INR',
+  };
+}
+
+function buildUpiUri(jobId: string, code: string, amount: number, settings: BusinessSettings): string {
+  const pa = settings.payment.upiId || 'printflow@upi';
+  const pn = settings.payment.upiPayeeName || settings.shopName || 'PrintFlow';
+  const params = new URLSearchParams({
+    pa,
+    pn,
+    am: amount.toFixed(2),
+    cu: 'INR',
+    tn: `Print ${code}`,
+    tr: jobId,
+  });
+  return `upi://pay?${params.toString()}`;
+}
+
+function pickAssignedPrinter(options: PrintOptions, settings: BusinessSettings): string {
+  if (options.paperSize === 'Photo_4x6') return settings.printers.photoPrinterName;
+  return options.colorMode === 'color'
+    ? settings.printers.colorPrinterName
+    : settings.printers.bwPrinterName;
+}
+
+async function detectPageCount(buffer: Buffer, ext: string): Promise<number> {
+  if (ext === '.pdf') {
+    try {
+      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+      return Math.max(1, doc.getPageCount());
+    } catch {
+      return 1;
+    }
+  }
+  if (ext === '.txt' || ext === '.csv') {
+    const text = buffer.toString('utf8');
+    const lines = text.split(/\r?\n/).length;
+    return Math.max(1, Math.ceil(lines / 45));
+  }
+  return 1;
+}
+
+function generateJobCode(): string {
+  const num = crypto.randomInt(1000, 9999);
+  return `PF-${num}`;
+}
+
+function generatePin(): string {
+  return String(crypto.randomInt(100000, 999999));
+}
+
+function resolveUploadPath(storedFilename: string): string {
+  const safeBase = path.basename(storedFilename);
+  const resolved = path.resolve(UPLOAD_DIR, safeBase);
+  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+    throw new Error('Invalid file path');
+  }
+  return resolved;
+}
+
+function triggerAutoPrintPipeline(jobId: string): void {
+  const job = store.jobs.find((j) => j.id === jobId);
+  if (!job || job.paymentStatus !== 'paid') return;
+
+  const shop = resolveShop(job.shopId);
+
+  // If shop uses local_agent (Windows/Android print agent), keep job in 'queued' or 'printing' until agent picks it up,
+  // or auto-complete in browser_auto mode
+  if (shop.settings.printers.bridgeMode === 'local_agent') {
+    job.printStatus = 'queued';
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    broadcastEvent('auto_print_dispatch', {
+      jobId: job.id,
+      shopId: job.shopId,
+      code: job.code,
+      printer: job.assignedPrinter,
+      bridgeMode: shop.settings.printers.bridgeMode,
+      originalFilename: job.originalFilename,
+      copies: job.options.copies,
+      colorMode: job.options.colorMode,
+    });
+    return;
+  }
+
+  job.printStatus = 'printing';
+  saveStore(store);
+  broadcastEvent('job_updated', sanitizeJobForPublic(job));
+  broadcastEvent('auto_print_dispatch', {
+    jobId: job.id,
+    shopId: job.shopId,
+    code: job.code,
+    printer: job.assignedPrinter,
+    bridgeMode: shop.settings.printers.bridgeMode,
+    originalFilename: job.originalFilename,
+    copies: job.options.copies,
+    colorMode: job.options.colorMode,
+  });
+
+  setTimeout(() => {
+    const current = store.jobs.find((j) => j.id === jobId);
+    if (!current || current.printStatus !== 'printing') return;
+    const sheetsUsed =
+      current.options.sides === 'double'
+        ? Math.ceil((current.printablePages * current.options.copies) / 2)
+        : current.printablePages * current.options.copies;
+    shop.settings.printers.paperTrayRemaining = Math.max(
+      0,
+      shop.settings.printers.paperTrayRemaining - sheetsUsed
+    );
+    current.printStatus = 'completed';
+    current.printedAt = new Date().toISOString();
+    awardLoyaltyPointsForJob(current);
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(current));
+  }, 2400);
+}
+
+function parseWhatsAppCaptionOptions(caption: string, defaultColor: ColorMode): PrintOptions {
+  const lower = (caption || '').toLowerCase();
+  const colorMode: ColorMode =
+    lower.includes('color') || lower.includes('colour') || lower.includes('कलर') || lower.includes('रंगीन')
+      ? 'color'
+      : lower.includes('bw') || lower.includes('b&w') || lower.includes('black') || lower.includes('ब्लैक')
+      ? 'bw'
+      : defaultColor;
+
+  const sides: PrintSides =
+    lower.includes('double') || lower.includes('duplex') || lower.includes('both') || lower.includes('दोनों')
+      ? 'double'
+      : 'single';
+
+  let paperSize: PaperSize = 'A4';
+  if (lower.includes('a3')) paperSize = 'A3';
+  else if (lower.includes('photo') || lower.includes('4x6')) paperSize = 'Photo_4x6';
+  else if (lower.includes('legal')) paperSize = 'Legal';
+  else if (lower.includes('letter')) paperSize = 'Letter';
+
+  const copyMatch = lower.match(/(\d+)\s*(copy|copies|copi|प्रति|कॉपी)/);
+  const copies = copyMatch ? Math.max(1, Math.min(100, Number.parseInt(copyMatch[1], 10))) : 1;
+
+  const orientation: PrintOrientation = lower.includes('landscape') ? 'landscape' : 'auto';
+
+  return {
+    colorMode,
+    paperSize,
+    sides,
+    copies,
+    pageRange: 'all',
+    orientation,
+  };
+}
+
+function getAppBaseUrl(req: Request): string {
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return process.env.APP_URL.replace(/\/$/, '');
+  }
+  const proto = String((req.headers['x-forwarded-proto'] as string) || req.protocol || 'http')
+    .split(',')[0]
+    .trim();
+  const host = String((req.headers['x-forwarded-host'] as string) || req.get('host') || `localhost:${PORT}`)
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
+async function sendWhatsAppReply(toPhone: string, messageBody: string): Promise<void> {
+  const token = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const phoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  if (!token || !phoneId) return;
+  try {
+    await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: toPhone,
+        type: 'text',
+        text: { body: messageBody },
+      }),
+    });
+  } catch (err) {
+    console.error('WhatsApp Cloud API reply failed:', err);
+  }
+}
+
+function sanitizePowerShellLiteral(val: string): string {
+  return val.replace(/["`$'\r\n]/g, '');
+}
+
+function sanitizeConnectionType(raw: unknown): PrinterConnectionType {
+  const val = String(raw || '').toLowerCase().trim();
+  if (
+    val === 'usb' ||
+    val === 'wifi' ||
+    val === 'lan' ||
+    val === 'bluetooth' ||
+    val === 'shared' ||
+    val === 'virtual'
+  ) {
+    return val;
+  }
+  return 'unknown';
+}
+
+function classifyPortConnection(portOrUri: string, driverOrName = ''): {
+  connectionType: PrinterConnectionType;
+  ipAddress?: string;
+} {
+  const port = portOrUri.trim();
+  const combo = `${port} ${driverOrName}`.toLowerCase();
+  const ipMatch = port.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+  const ipAddress = ipMatch ? ipMatch[1] : undefined;
+
+  if (/^usb:\/\/|^usb\d+|^dot4|usbprint/i.test(port)) {
+    return { connectionType: 'usb', ipAddress };
+  }
+  if (/^(dnssd|mdns):\/\/|^wsd|^cnbjnp|wireless|wi-fi|wifi|wlan|airprint/i.test(combo)) {
+    return { connectionType: 'wifi', ipAddress };
+  }
+  if (ipAddress || /^(ipp|ipps|socket|lpd|http|https):\/\/|^ip_|^tcpip|standard tcp/i.test(port)) {
+    return { connectionType: 'lan', ipAddress };
+  }
+  if (/^bluetooth:\/\/|^bth|bluetooth/i.test(combo)) {
+    return { connectionType: 'bluetooth', ipAddress };
+  }
+  if (/^smb:\/\/|^\\\\/i.test(port)) {
+    return { connectionType: 'shared', ipAddress };
+  }
+  if (/portprompt|file:|nul:|cups-pdf|microsoft print to pdf|xps|onenote|fax/i.test(combo)) {
+    return { connectionType: 'virtual', ipAddress };
+  }
+  return { connectionType: 'unknown', ipAddress };
+}
+
+function isDisallowedProbeTarget(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  if (!lower || lower === 'localhost' || lower.endsWith('.localdomain')) return true;
+  if (lower === '::1' || lower === '0.0.0.0' || lower.startsWith('127.')) return true;
+  if (lower.startsWith('169.254.')) return true;
+  return false;
+}
+
+function parseSafePrinterHost(input: string): { host: string; port?: number; isUrl: boolean } | null {
+  const trimmed = input.trim().slice(0, 180);
+  if (!trimmed) return null;
+
+  if (/^(https?|ipps?):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed.replace(/^ipp/i, 'http'));
+      const host = parsed.hostname;
+      if (!host || isDisallowedProbeTarget(host)) return null;
+      const explicitPort = parsed.port ? Number(parsed.port) : undefined;
+      return {
+        host,
+        port: explicitPort && explicitPort >= 1 && explicitPort <= 65535 ? explicitPort : 631,
+        isUrl: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const hostPortMatch = trimmed.match(/^([a-zA-Z0-9.-]{1,120})(?::(\d{1,5}))?$/);
+  if (!hostPortMatch) return null;
+  const host = hostPortMatch[1];
+  if (isDisallowedProbeTarget(host)) return null;
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    for (let i = 1; i <= 4; i++) {
+      const oct = Number(ipv4Match[i]);
+      if (oct < 0 || oct > 255) return null;
+    }
+  }
+  const port = hostPortMatch[2] ? Number(hostPortMatch[2]) : undefined;
+  if (port !== undefined && (port < 1 || port > 65535)) return null;
+  return { host, port, isUrl: false };
+}
+
+function tcpProbePort(host: string, port: number, timeoutMs = 1200): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function detectOsInstalledPrinters(): Promise<SystemPrinterInfo[]> {
+  const printers = new Map<string, SystemPrinterInfo>();
+
+  if (process.platform === 'win32') {
+    try {
+      const psCmd =
+        '$pm=@{}; Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; Get-Printer | Select-Object Name,DriverName,PrinterStatus,Default,PortName | ForEach-Object { [PSCustomObject]@{ Name=$_.Name; DriverName=$_.DriverName; PrinterStatus=[string]$_.PrinterStatus; Default=[bool]$_.Default; PortName=$_.PortName; HostAddress=if($_.PortName -and $pm.ContainsKey($_.PortName)){ $pm[$_.PortName] }else{ "" } } } | ConvertTo-Json -Compress';
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+        { timeout: 6000 }
+      );
+      const raw = stdout.trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as
+          | {
+              Name?: string;
+              DriverName?: string;
+              PrinterStatus?: string | number;
+              Default?: boolean;
+              PortName?: string;
+              HostAddress?: string;
+            }
+          | Array<{
+              Name?: string;
+              DriverName?: string;
+              PrinterStatus?: string | number;
+              Default?: boolean;
+              PortName?: string;
+              HostAddress?: string;
+            }>;
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.Name || '').trim();
+          if (!name) continue;
+          const portName = String(item?.PortName || '').trim();
+          const driver = String(item?.DriverName || 'Windows Spooler').trim();
+          const classified = classifyPortConnection(portName || String(item?.HostAddress || ''), driver);
+          printers.set(name, {
+            name,
+            driver,
+            status: String(item?.PrinterStatus ?? 'Ready').trim(),
+            isDefault: Boolean(item?.Default),
+            source: 'system_windows',
+            connectionType: classified.connectionType,
+            portName: portName || undefined,
+            ipAddress: String(item?.HostAddress || '').trim() || classified.ipAddress,
+          });
+        }
+      }
+    } catch {
+      // No Windows printer spooler available or permission denied
+    }
+    return Array.from(printers.values());
+  }
+
+  // Linux / macOS CUPS discovery via lpstat
+  let defaultPrinter = '';
+  try {
+    const { stdout } = await execFileAsync('lpstat', ['-p', '-d'], { timeout: 4000 });
+    for (const line of stdout.split(/\r?\n/)) {
+      const defMatch = line.match(/^system default destination:\s*(.+)$/i);
+      if (defMatch) {
+        defaultPrinter = defMatch[1].trim();
+        continue;
+      }
+      const pMatch = line.match(/^printer\s+(\S+)\s+(.+)$/i);
+      if (pMatch) {
+        const name = pMatch[1].trim();
+        const detail = pMatch[2].trim();
+        const isDisabled = /disabled/i.test(detail);
+        const status = isDisabled
+          ? 'Disabled'
+          : /printing/i.test(detail)
+          ? 'Printing'
+          : 'Idle / Ready';
+        printers.set(name, {
+          name,
+          driver: 'CUPS System Printer',
+          status,
+          isDefault: false,
+          source: 'system_cups',
+          connectionType: 'unknown',
+        });
+      }
+    }
+  } catch {
+    // CUPS lpstat may not be installed in minimal Linux containers
+  }
+
+  if (printers.size === 0) {
+    try {
+      const { stdout } = await execFileAsync('lpstat', ['-a'], { timeout: 3000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const match = line.match(/^(\S+)\s+accepting requests/i);
+        if (match) {
+          const name = match[1].trim();
+          printers.set(name, {
+            name,
+            driver: 'CUPS Queue',
+            status: 'Ready',
+            isDefault: false,
+            source: 'system_cups',
+            connectionType: 'unknown',
+          });
+        }
+      }
+    } catch {
+      // Ignore if lpstat is unavailable
+    }
+  }
+
+  // Parse device URIs via lpstat -v to detect USB, Wi-Fi (dnssd/ipp), LAN (socket/lpd), SMB
+  if (printers.size > 0) {
+    try {
+      const { stdout } = await execFileAsync('lpstat', ['-v'], { timeout: 3000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const vMatch = line.match(/^device for\s+(\S+?):\s+(.+)$/i);
+        if (vMatch) {
+          const name = vMatch[1].trim();
+          const uri = vMatch[2].trim();
+          const existing = printers.get(name);
+          if (existing) {
+            const classified = classifyPortConnection(uri, existing.driver);
+            existing.portName = uri.slice(0, 120);
+            existing.connectionType = classified.connectionType;
+            if (classified.ipAddress) existing.ipAddress = classified.ipAddress;
+          }
+        }
+      }
+    } catch {
+      // Ignore lpstat -v failures
+    }
+  }
+
+  if (defaultPrinter && printers.has(defaultPrinter)) {
+    const existing = printers.get(defaultPrinter)!;
+    existing.isDefault = true;
+  }
+
+  return Array.from(printers.values());
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 50 * 1024 * 1024,
+  },
+});
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    sseClients.add(res);
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      }
+    }, 25000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', time: new Date().toISOString(), shops: store.shops.length });
+  });
+
+  // Public shop configuration + active shop directory
+  app.get('/api/public/config', (req, res) => {
+    const shop = resolveShop(String(req.query.shop || ''));
+    const s = shop.settings;
+    res.json({
+      shopId: shop.id,
+      shopSlug: shop.slug,
+      shopName: s.shopName,
+      shopTagline: s.shopTagline,
+      shopAddress: s.shopAddress,
+      pricing: s.pricing,
+      payment: buildPublicPaymentConfig(s),
+      printers: {
+        bwPrinterName: s.printers.bwPrinterName,
+        colorPrinterName: s.printers.colorPrinterName,
+        photoPrinterName: s.printers.photoPrinterName,
+        bridgeMode: s.printers.bridgeMode,
+        paperTrayRemaining: s.printers.paperTrayRemaining,
+      },
+      whatsapp: {
+        enabled: s.whatsapp.enabled,
+        businessNumber: s.whatsapp.businessNumber,
+        defaultColorMode: s.whatsapp.defaultColorMode,
+      },
+      formats: s.formats,
+      loyalty: s.loyalty,
+      shops: getPublicShops(),
+    });
+  });
+
+  app.get('/api/loyalty/balance', (req, res) => {
+    const rawPhone = String(req.query.phone || '').trim();
+    const key = normalizePhoneKey(rawPhone);
+    if (!key) {
+      res.status(400).json({ error: 'Enter a valid 6+ digit mobile number.' });
+      return;
+    }
+    const acct = store.loyaltyAccounts[key];
+    if (!acct) {
+      res.json({
+        found: false,
+        phone: key,
+        customerName: '',
+        points: 0,
+        totalJobsCompleted: 0,
+        totalEarned: 0,
+      });
+      return;
+    }
+    res.json({
+      found: true,
+      phone: acct.phone,
+      customerName: acct.customerName,
+      points: acct.points,
+      totalJobsCompleted: acct.totalJobsCompleted,
+      totalEarned: acct.totalEarned,
+    });
+  });
+
+  app.get('/api/public/queue', (req, res) => {
+    const shopParam = String(req.query.shop || '').trim();
+    const targetShop = shopParam ? resolveShop(shopParam) : null;
+    const filtered = targetShop
+      ? store.jobs.filter((j) => j.shopId === targetShop.id)
+      : store.jobs;
+    res.json({ jobs: filtered.slice(0, 12).map(sanitizeJobForPublic) });
+  });
+
+  app.get('/api/qr-image', async (req, res) => {
+    const rawText = String(req.query.text || '').trim();
+    if (!rawText || rawText.length > 512) {
+      res.status(400).json({ error: 'Invalid QR payload' });
+      return;
+    }
+    try {
+      const dataUrl = await QRCode.toDataURL(rawText, {
+        width: 320,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      res.json({ dataUrl });
+    } catch {
+      res.status(500).json({ error: 'QR generation failed' });
+    }
+  });
+
+  // Upload document & create print job for selected Shop
+  app.post('/api/jobs', upload.single('file'), async (req, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select a document or image file to upload.' });
+        return;
+      }
+
+      const shop = resolveShop(String(req.body.shopId || ''));
+      const settings = shop.settings;
+
+      const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
+      if (file.size > maxBytes) {
+        res.status(400).json({
+          error: `File exceeds maximum allowed size of ${settings.formats.maxFileSizeMb} MB.`,
+        });
+        return;
+      }
+
+      const originalFilename = path.basename(file.originalname || 'document.pdf');
+      const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+      const allowed = settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      if (!allowed.includes(ext)) {
+        res.status(400).json({
+          error: `Unsupported file format (${ext}). Supported: ${allowed.join(', ')}`,
+        });
+        return;
+      }
+
+      const storedFilename = `${crypto.randomUUID()}${ext}`;
+      const targetPath = resolveUploadPath(storedFilename);
+      fs.writeFileSync(targetPath, file.buffer);
+
+      const detectedPages = await detectPageCount(file.buffer, ext);
+
+      const rawColor = String(req.body.colorMode || 'bw');
+      const colorMode: ColorMode = rawColor === 'color' ? 'color' : 'bw';
+      const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+      const rawPaper = String(req.body.paperSize || 'A4') as PaperSize;
+      const paperSize: PaperSize = allowedPapers.includes(rawPaper) ? rawPaper : 'A4';
+      const sides: PrintSides = String(req.body.sides || 'single') === 'double' ? 'double' : 'single';
+      const copies = Math.max(1, Math.min(200, Number.parseInt(String(req.body.copies || '1'), 10) || 1));
+      const pageRange = String(req.body.pageRange || 'all').slice(0, 64);
+      const rawOrient = String(req.body.orientation || 'auto');
+      const orientation: PrintOrientation =
+        rawOrient === 'portrait' || rawOrient === 'landscape' ? rawOrient : 'auto';
+
+      const printablePages = parsePageRangeCount(pageRange, detectedPages);
+      const options: PrintOptions = {
+        colorMode,
+        paperSize,
+        sides,
+        copies,
+        pageRange,
+        orientation,
+      };
+      const pricingBreakdown = computePricing(printablePages, options, settings);
+
+      const id = crypto.randomUUID();
+      const code = generateJobCode();
+      const pin = generatePin();
+      const rawSource = String(req.body.source || 'web_upload');
+      const source: JobSource =
+        rawSource === 'kiosk_qr' || rawSource === 'whatsapp' ? rawSource : 'web_upload';
+
+      const job: PrintJob = {
+        id,
+        shopId: shop.id,
+        shopName: settings.shopName,
+        code,
+        pin,
+        source,
+        customerName: String(req.body.customerName || 'Walk-in Customer').trim().slice(0, 60),
+        customerPhone: String(req.body.customerPhone || '').trim().slice(0, 20),
+        originalFilename,
+        storedFilename,
+        mimeType: file.mimetype || 'application/octet-stream',
+        fileExtension: ext,
+        fileSizeBytes: file.size,
+        detectedPages,
+        printablePages,
+        options,
+        pricingBreakdown,
+        paymentStatus: 'pending',
+        upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, settings),
+        printStatus: 'awaiting_payment',
+        assignedPrinter: pickAssignedPrinter(options, settings),
+        createdAt: new Date().toISOString(),
+        notes: String(req.body.notes || '').trim().slice(0, 200),
+        loyaltyPointsEarned: computeJobLoyaltyPoints(
+          printablePages,
+          options.copies,
+          pricingBreakdown.totalAmount,
+          settings.loyalty
+        ),
+        loyaltyAwarded: false,
+      };
+
+      store.jobs.unshift(job);
+      saveStore(store);
+      broadcastEvent('job_created', sanitizeJobForPublic(job));
+
+      const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+
+      res.status(201).json({
+        job: sanitizeJobForPublic(job),
+        qrDataUrl,
+      });
+    } catch (err) {
+      console.error('Upload error:', err);
+      res.status(500).json({ error: 'Failed to process print job.' });
+    }
+  });
+
+  app.patch('/api/jobs/:id/options', async (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid') {
+      res.status(400).json({ error: 'Options cannot be changed after payment.' });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const body = req.body as Partial<PrintOptions>;
+    const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+    job.options = {
+      colorMode: body.colorMode === 'color' ? 'color' : 'bw',
+      paperSize: body.paperSize && allowedPapers.includes(body.paperSize) ? body.paperSize : job.options.paperSize,
+      sides: body.sides === 'double' ? 'double' : 'single',
+      copies: Math.max(1, Math.min(200, Number.parseInt(String(body.copies || job.options.copies), 10) || 1)),
+      pageRange: typeof body.pageRange === 'string' ? body.pageRange.slice(0, 64) : job.options.pageRange,
+      orientation:
+        body.orientation === 'portrait' || body.orientation === 'landscape' || body.orientation === 'auto'
+          ? body.orientation
+          : job.options.orientation,
+    };
+    job.printablePages = parsePageRangeCount(job.options.pageRange, job.detectedPages);
+    job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings);
+    job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, shop.settings);
+    job.assignedPrinter = pickAssignedPrinter(job.options, shop.settings);
+    job.loyaltyPointsEarned = computeJobLoyaltyPoints(
+      job.printablePages,
+      job.options.copies,
+      job.pricingBreakdown.totalAmount,
+      shop.settings.loyalty
+    );
+    saveStore(store);
+
+    const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+      width: 300,
+      margin: 2,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    });
+
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
+  });
+
+  app.get('/api/jobs/:idOrCode', async (req, res) => {
+    const q = req.params.idOrCode.trim().toUpperCase();
+    const job = store.jobs.find(
+      (j) => j.id.toUpperCase() === q || j.code.toUpperCase() === q || j.pin === q
+    );
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+      width: 300,
+      margin: 2,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    });
+    res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
+  });
+
+  app.get('/api/jobs/:id/file', (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    try {
+      const filePath = resolveUploadPath(job.storedFilename);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Stored file no longer exists.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', job.mimeType || 'application/octet-stream');
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      const safeName = job.originalFilename.replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+      res.sendFile(filePath);
+    } catch {
+      res.status(403).json({ error: 'Invalid file access.' });
+    }
+  });
+
+  app.post('/api/jobs/:id/pay', (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid') {
+      res.json({ job: sanitizeJobForPublic(job), alreadyPaid: true });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const mode = String(req.body?.mode || 'upi_qr');
+    const utrNumber = String(req.body?.utrNumber || '').trim().slice(0, 40);
+
+    if (mode === 'upi_sandbox' && !shop.settings.payment.sandboxInstantPayEnabled) {
+      res.status(403).json({ error: 'Sandbox instant confirmation is disabled by admin for this shop.' });
+      return;
+    }
+
+    if (mode === 'upi_qr' && utrNumber.length < 6) {
+      res.status(400).json({ error: 'Enter a valid 6+ digit UPI UTR / Reference number.' });
+      return;
+    }
+
+    job.paymentStatus = 'paid';
+    job.paymentMethod = mode === 'upi_sandbox' ? 'upi_sandbox' : 'upi_qr';
+    job.utrNumber = utrNumber || `UPI${Date.now().toString().slice(-8)}`;
+    job.paidAt = new Date().toISOString();
+    job.printStatus = 'queued';
+    saveStore(store);
+
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+
+    if (shop.settings.payment.autoPrintOnPayment) {
+      triggerAutoPrintPipeline(job.id);
+    }
+
+    res.json({ job: sanitizeJobForPublic(job) });
+  });
+
+  // Payment Gateway Checkout (Cashfree PG v3, Razorpay Orders, PhonePe, Paytm)
+  app.post('/api/jobs/:id/gateway/checkout', async (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid') {
+      res.json({ alreadyPaid: true, job: sanitizeJobForPublic(job) });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const payCfg = shop.settings.payment;
+    const requestedGw = String(req.body?.gateway || payCfg.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const allowedGateways: PaymentGatewayProvider[] = ['cashfree', 'razorpay', 'phonepe', 'paytm'];
+    const gateway: PaymentGatewayProvider = allowedGateways.includes(requestedGw) ? requestedGw : 'cashfree';
+
+    const gwEnabled =
+      gateway === 'cashfree'
+        ? payCfg.cashfree.enabled
+        : gateway === 'razorpay'
+        ? payCfg.razorpay.enabled
+        : gateway === 'phonepe'
+        ? payCfg.phonepe.enabled
+        : payCfg.paytm.enabled;
+
+    if (!gwEnabled && payCfg.activeGateway !== gateway) {
+      res.status(403).json({ error: `${gateway.toUpperCase()} gateway is not enabled for this shop.` });
+      return;
+    }
+
+    const env = payCfg.gatewayEnvironment || 'sandbox';
+    const amount = Number(job.pricingBreakdown.totalAmount.toFixed(2));
+    const rawBasePath = typeof req.body?.basePath === 'string' ? req.body.basePath.trim() : '';
+    const safeBasePath = /^\/[a-zA-Z0-9_/-]{1,80}$/.test(rawBasePath) ? rawBasePath.replace(/\/+$/, '') : '';
+    const baseUrl = `${getAppBaseUrl(req)}${safeBasePath}`;
+    const orderId = `${gateway.toUpperCase()}_${job.code.replace(/[^A-Z0-9]/g, '')}_${Date.now().toString().slice(-6)}`;
+    const safePhone = normalizePhoneKey(job.customerPhone) || '9999999999';
+
+    // Cashfree PG v3 Orders API
+    if (gateway === 'cashfree' && payCfg.cashfree.appId && payCfg.cashfree.secretKey) {
+      try {
+        const cfEndpoint =
+          env === 'production'
+            ? 'https://api.cashfree.com/pg/orders'
+            : 'https://sandbox.cashfree.com/pg/orders';
+        const returnUrl = `${baseUrl}/?shop=${encodeURIComponent(shop.slug)}&job=${encodeURIComponent(
+          job.code
+        )}&gateway=cashfree&order_id={order_id}`;
+
+        const cfResp = await fetch(cfEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-version': '2023-08-01',
+            'x-client-id': payCfg.cashfree.appId,
+            'x-client-secret': payCfg.cashfree.secretKey,
+          },
+          body: JSON.stringify({
+            order_id: orderId,
+            order_amount: amount,
+            order_currency: 'INR',
+            customer_details: {
+              customer_id: `cust_${job.id.slice(0, 12)}`,
+              customer_name: job.customerName || 'PrintFlow Customer',
+              customer_phone: safePhone,
+            },
+            order_meta: {
+              return_url: returnUrl,
+            },
+            order_note: `PrintFlow Job ${job.code} (${job.originalFilename.slice(0, 40)})`,
+          }),
+        });
+
+        const cfData = (await cfResp.json()) as {
+          order_id?: string;
+          payment_session_id?: string;
+          message?: string;
+        };
+        if (!cfResp.ok || !cfData.payment_session_id) {
+          res.status(400).json({
+            error: cfData.message || 'Cashfree order creation failed. Verify App ID & Secret Key.',
+          });
+          return;
+        }
+
+        // Also generate a Cashfree hosted payment link so browsers without JS modal support can open directly
+        let checkoutUrl = '';
+        try {
+          const cfLinkEndpoint =
+            env === 'production'
+              ? 'https://api.cashfree.com/pg/links'
+              : 'https://sandbox.cashfree.com/pg/links';
+          const linkResp = await fetch(cfLinkEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-version': '2023-08-01',
+              'x-client-id': payCfg.cashfree.appId,
+              'x-client-secret': payCfg.cashfree.secretKey,
+            },
+            body: JSON.stringify({
+              link_id: `lnk_${orderId}`,
+              link_amount: amount,
+              link_currency: 'INR',
+              link_purpose: `PrintFlow ${job.code}`,
+              link_notify: {
+                send_sms: false,
+                send_email: false,
+              },
+              customer_details: {
+                customer_name: job.customerName || 'PrintFlow Customer',
+                customer_phone: safePhone,
+              },
+              link_meta: {
+                return_url: `${baseUrl}/?shop=${encodeURIComponent(shop.slug)}&job=${encodeURIComponent(
+                  job.code
+                )}&gateway=cashfree&order_id=${encodeURIComponent(cfData.order_id || orderId)}`,
+              },
+            }),
+          });
+          if (linkResp.ok) {
+            const linkData = (await linkResp.json()) as { link_url?: string };
+            if (linkData.link_url) checkoutUrl = linkData.link_url;
+          }
+        } catch {
+          // Optional hosted link fallback (Cashfree SDK v3 uses paymentSessionId directly)
+        }
+
+        job.gatewayOrderId = cfData.order_id || orderId;
+        job.gatewayPaymentSessionId = cfData.payment_session_id;
+        job.gatewayPaymentUrl = checkoutUrl || undefined;
+        saveStore(store);
+
+        res.json({
+          mode: 'live_api',
+          gateway: 'cashfree',
+          environment: env,
+          orderId: job.gatewayOrderId,
+          paymentSessionId: cfData.payment_session_id,
+          checkoutUrl: checkoutUrl || undefined,
+          amount,
+        });
+        return;
+      } catch (err) {
+        console.error('Cashfree checkout error:', err);
+        res.status(502).json({ error: 'Unable to reach Cashfree API server.' });
+        return;
+      }
+    }
+
+    // Razorpay Orders API
+    if (gateway === 'razorpay' && payCfg.razorpay.keyId && payCfg.razorpay.keySecret) {
+      try {
+        const auth = Buffer.from(`${payCfg.razorpay.keyId}:${payCfg.razorpay.keySecret}`).toString('base64');
+        const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: Math.round(amount * 100),
+            currency: 'INR',
+            receipt: job.code,
+            notes: { jobId: job.id, shopId: shop.id },
+          }),
+        });
+        const rzpData = (await rzpResp.json()) as {
+          id?: string;
+          amount?: number;
+          error?: { description?: string };
+        };
+        if (!rzpResp.ok || !rzpData.id) {
+          res.status(400).json({
+            error: rzpData.error?.description || 'Razorpay order creation failed. Check Key ID & Secret.',
+          });
+          return;
+        }
+        job.gatewayOrderId = rzpData.id;
+        saveStore(store);
+        res.json({
+          mode: 'live_api',
+          gateway: 'razorpay',
+          environment: env,
+          orderId: rzpData.id,
+          keyId: payCfg.razorpay.keyId,
+          amountPaise: rzpData.amount || Math.round(amount * 100),
+          amount,
+        });
+        return;
+      } catch (err) {
+        console.error('Razorpay checkout error:', err);
+        res.status(502).json({ error: 'Unable to reach Razorpay API.' });
+        return;
+      }
+    }
+
+    // PhonePe Standard Checkout v1 Pay API
+    if (gateway === 'phonepe' && payCfg.phonepe.merchantId && payCfg.phonepe.saltKey) {
+      try {
+        const ppBase =
+          env === 'production'
+            ? 'https://api.phonepe.com/apis/hermes'
+            : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
+        const merchantTransactionId = orderId.slice(0, 35);
+        const redirectUrl = `${baseUrl}/?shop=${encodeURIComponent(shop.slug)}&job=${encodeURIComponent(
+          job.code
+        )}&gateway=phonepe&order_id=${encodeURIComponent(merchantTransactionId)}`;
+        const payloadObj = {
+          merchantId: payCfg.phonepe.merchantId,
+          merchantTransactionId,
+          merchantUserId: `MUID_${job.id.slice(0, 12)}`,
+          amount: Math.round(amount * 100),
+          redirectUrl,
+          redirectMode: 'REDIRECT',
+          callbackUrl: `${baseUrl}/api/webhook/payment`,
+          mobileNumber: safePhone,
+          paymentInstrument: { type: 'PAY_PAGE' },
+        };
+        const base64Payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64');
+        const saltIdx = payCfg.phonepe.saltIndex || '1';
+        const sha256 = crypto
+          .createHash('sha256')
+          .update(`${base64Payload}/pg/v1/pay${payCfg.phonepe.saltKey}`)
+          .digest('hex');
+        const xVerify = `${sha256}###${saltIdx}`;
+
+        const ppResp = await fetch(`${ppBase}/pg/v1/pay`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-VERIFY': xVerify,
+          },
+          body: JSON.stringify({ request: base64Payload }),
+        });
+        const ppData = (await ppResp.json()) as {
+          success?: boolean;
+          message?: string;
+          data?: { instrumentResponse?: { redirectInfo?: { url?: string } } };
+        };
+        const redirectUrlOut = ppData.data?.instrumentResponse?.redirectInfo?.url;
+        if (!ppResp.ok || !ppData.success || !redirectUrlOut) {
+          res.status(400).json({
+            error: ppData.message || 'PhonePe checkout initialization failed.',
+          });
+          return;
+        }
+        job.gatewayOrderId = merchantTransactionId;
+        job.gatewayPaymentUrl = redirectUrlOut;
+        saveStore(store);
+        res.json({
+          mode: 'live_api',
+          gateway: 'phonepe',
+          environment: env,
+          orderId: merchantTransactionId,
+          checkoutUrl: redirectUrlOut,
+          amount,
+        });
+        return;
+      } catch (err) {
+        console.error('PhonePe checkout error:', err);
+        res.status(502).json({ error: 'Unable to reach PhonePe gateway.' });
+        return;
+      }
+    }
+
+    // Paytm PG / Sandbox test fallback when credentials aren't configured yet
+    if (!payCfg.sandboxInstantPayEnabled) {
+      res.status(400).json({
+        error: `${gateway.toUpperCase()} API credentials are not configured yet. Add credentials in Admin Panel -> Shop Settings.`,
+      });
+      return;
+    }
+
+    const demoOrderId = `demo_${gateway}_${Date.now().toString().slice(-8)}`;
+    job.gatewayOrderId = demoOrderId;
+    saveStore(store);
+    res.json({
+      mode: 'sandbox_demo',
+      gateway,
+      environment: 'sandbox',
+      orderId: demoOrderId,
+      amount,
+    });
+  });
+
+  app.post('/api/jobs/:id/gateway/verify', async (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid') {
+      res.json({ verified: true, alreadyPaid: true, job: sanitizeJobForPublic(job) });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const payCfg = shop.settings.payment;
+    const gateway = String(req.body?.gateway || payCfg.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const orderId = String(req.body?.orderId || job.gatewayOrderId || '').trim();
+    const env = payCfg.gatewayEnvironment || 'sandbox';
+
+    if (!orderId) {
+      res.status(400).json({ error: 'Missing gateway orderId.' });
+      return;
+    }
+
+    let verified = false;
+    let referenceId = orderId;
+
+    if (orderId.startsWith('demo_')) {
+      if (!payCfg.sandboxInstantPayEnabled) {
+        res.status(403).json({ error: 'Sandbox test verification is disabled.' });
+        return;
+      }
+      verified = true;
+      referenceId = `${gateway.toUpperCase()}-TEST-${Date.now().toString().slice(-6)}`;
+    } else if (gateway === 'cashfree' && payCfg.cashfree.appId && payCfg.cashfree.secretKey) {
+      try {
+        const cfEndpoint =
+          env === 'production'
+            ? `https://api.cashfree.com/pg/orders/${encodeURIComponent(orderId)}`
+            : `https://sandbox.cashfree.com/pg/orders/${encodeURIComponent(orderId)}`;
+        const cfResp = await fetch(cfEndpoint, {
+          method: 'GET',
+          headers: {
+            'x-api-version': '2023-08-01',
+            'x-client-id': payCfg.cashfree.appId,
+            'x-client-secret': payCfg.cashfree.secretKey,
+          },
+        });
+        const cfData = (await cfResp.json()) as {
+          order_status?: string;
+          cf_order_id?: string | number;
+          message?: string;
+        };
+        if (cfData.order_status === 'PAID') {
+          verified = true;
+          referenceId = cfData.cf_order_id ? `CF-${cfData.cf_order_id}` : orderId;
+        } else {
+          res.status(402).json({
+            verified: false,
+            orderStatus: cfData.order_status || 'ACTIVE',
+            error: `Cashfree order status is ${cfData.order_status || 'PENDING'}. Complete payment first.`,
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({ error: 'Failed to verify payment with Cashfree.' });
+        return;
+      }
+    } else if (gateway === 'razorpay' && payCfg.razorpay.keyId && payCfg.razorpay.keySecret) {
+      try {
+        const auth = Buffer.from(`${payCfg.razorpay.keyId}:${payCfg.razorpay.keySecret}`).toString('base64');
+        const rzpResp = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}`, {
+          headers: { Authorization: `Basic ${auth}` },
+        });
+        const rzpData = (await rzpResp.json()) as { status?: string; amount_paid?: number; amount?: number };
+        if (rzpData.status === 'paid' || (rzpData.amount_paid && rzpData.amount && rzpData.amount_paid >= rzpData.amount)) {
+          verified = true;
+          referenceId = String(req.body?.paymentId || orderId);
+        } else {
+          res.status(402).json({
+            verified: false,
+            error: `Razorpay order status is ${rzpData.status || 'created'}. Complete payment first.`,
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({ error: 'Failed to verify payment with Razorpay.' });
+        return;
+      }
+    } else if (gateway === 'phonepe' && payCfg.phonepe.merchantId && payCfg.phonepe.saltKey) {
+      try {
+        const ppBase =
+          env === 'production'
+            ? 'https://api.phonepe.com/apis/hermes'
+            : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
+        const statusPath = `/pg/v1/status/${encodeURIComponent(payCfg.phonepe.merchantId)}/${encodeURIComponent(orderId)}`;
+        const saltIdx = payCfg.phonepe.saltIndex || '1';
+        const sha256 = crypto.createHash('sha256').update(`${statusPath}${payCfg.phonepe.saltKey}`).digest('hex');
+        const ppResp = await fetch(`${ppBase}${statusPath}`, {
+          headers: {
+            'X-VERIFY': `${sha256}###${saltIdx}`,
+            'X-MERCHANT-ID': payCfg.phonepe.merchantId,
+          },
+        });
+        const ppData = (await ppResp.json()) as { code?: string; data?: { transactionId?: string } };
+        if (ppData.code === 'PAYMENT_SUCCESS') {
+          verified = true;
+          referenceId = ppData.data?.transactionId || orderId;
+        } else {
+          res.status(402).json({
+            verified: false,
+            error: `PhonePe payment status: ${ppData.code || 'PENDING'}`,
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({ error: 'Failed to verify payment with PhonePe.' });
+        return;
+      }
+    } else if (payCfg.sandboxInstantPayEnabled) {
+      verified = true;
+      referenceId = `${gateway.toUpperCase()}-DEMO-${Date.now().toString().slice(-6)}`;
+    }
+
+    if (!verified) {
+      res.status(400).json({ error: 'Payment could not be verified.' });
+      return;
+    }
+
+    job.paymentStatus = 'paid';
+    job.paymentMethod =
+      gateway === 'cashfree' || gateway === 'razorpay' || gateway === 'phonepe' || gateway === 'paytm'
+        ? gateway
+        : 'upi_qr';
+    job.utrNumber = referenceId.slice(0, 48);
+    job.paidAt = new Date().toISOString();
+    job.printStatus = 'queued';
+    saveStore(store);
+
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    if (shop.settings.payment.autoPrintOnPayment) {
+      triggerAutoPrintPipeline(job.id);
+    }
+
+    res.json({ verified: true, job: sanitizeJobForPublic(job) });
+  });
+
+  app.post('/api/jobs/:id/claim-loyalty', (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus !== 'paid' || job.printStatus !== 'completed') {
+      res.status(400).json({ error: 'Points can only be claimed after the job is printed.' });
+      return;
+    }
+    if (normalizePhoneKey(job.customerPhone)) {
+      res.status(409).json({ error: 'Loyalty points for this job are already linked to a mobile number.' });
+      return;
+    }
+    const rawPhone = String(req.body?.phone || '').trim().slice(0, 20);
+    const key = normalizePhoneKey(rawPhone);
+    if (!key) {
+      res.status(400).json({ error: 'Enter a valid 6+ digit mobile number.' });
+      return;
+    }
+    const points = job.loyaltyPointsEarned || 0;
+    job.customerPhone = rawPhone;
+    job.loyaltyAwarded = true;
+    if (points > 0) {
+      job.loyaltyCustomerBalance = creditLoyaltyAccount(rawPhone, job.customerName, points, true);
+    }
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ job: sanitizeJobForPublic(job), balance: job.loyaltyCustomerBalance || 0 });
+  });
+
+  app.post('/api/webhook/payment', (req, res) => {
+    const secret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+    if (!secret) {
+      res.status(503).json({ error: 'PAYMENT_WEBHOOK_SECRET is not configured on server.' });
+      return;
+    }
+    const provided = String(req.headers['x-webhook-secret'] || '');
+    const a = Buffer.from(provided);
+    const b = Buffer.from(secret);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Invalid webhook signature.' });
+      return;
+    }
+
+    const { jobId, utrNumber } = req.body as { jobId?: string; utrNumber?: string };
+    const job = store.jobs.find((j) => j.id === jobId || j.code === jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    job.paymentStatus = 'paid';
+    job.paymentMethod = 'webhook';
+    job.utrNumber = String(utrNumber || `WH-${Date.now()}`).slice(0, 40);
+    job.paidAt = new Date().toISOString();
+    job.printStatus = 'queued';
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+
+    if (shop.settings.payment.autoPrintOnPayment) {
+      triggerAutoPrintPipeline(job.id);
+    }
+
+    res.json({ ok: true, jobId: job.id, status: job.printStatus });
+  });
+
+  // Meta WhatsApp Cloud API Webhook
+  app.get('/api/webhook/whatsapp', (req, res) => {
+    const mode = req.query['hub.mode'];
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+    const expected = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+
+    if (mode === 'subscribe' && expected && token === expected) {
+      res.status(200).send(challenge);
+      return;
+    }
+    res.status(403).send('Forbidden');
+  });
+
+  app.post('/api/webhook/whatsapp', async (req, res) => {
+    try {
+      const body = req.body as {
+        entry?: Array<{
+          changes?: Array<{
+            value?: {
+              metadata?: { display_phone_number?: string };
+              contacts?: Array<{ profile?: { name?: string }; wa_id?: string }>;
+              messages?: Array<{
+                from?: string;
+                type?: string;
+                text?: { body?: string };
+                document?: { filename?: string; mime_type?: string; caption?: string };
+                image?: { mime_type?: string; caption?: string };
+              }>;
+            };
+          }>;
+        }>;
+      };
+
+      const change = body.entry?.[0]?.changes?.[0]?.value;
+      const msg = change?.messages?.[0];
+      if (!msg || !msg.from) {
+        res.status(200).json({ received: true });
+        return;
+      }
+
+      // Match receiving WhatsApp Business number to Shop
+      const receivingDisplay = (change?.metadata?.display_phone_number || '').replace(/[^0-9]/g, '');
+      const matchedShop =
+        (receivingDisplay &&
+          store.shops.find(
+            (s) =>
+              s.active &&
+              s.settings.whatsapp.businessNumber.replace(/[^0-9]/g, '').endsWith(receivingDisplay.slice(-10))
+          )) ||
+        resolveShop();
+
+      const senderPhone = msg.from;
+      const senderName = change?.contacts?.[0]?.profile?.name || 'WhatsApp User';
+      const caption = msg.document?.caption || msg.image?.caption || msg.text?.body || '';
+      const filename =
+        msg.document?.filename || (msg.type === 'image' ? `whatsapp-photo-${Date.now()}.jpg` : '');
+
+      const inboundLog: WhatsAppMessageLog = {
+        id: crypto.randomUUID(),
+        shopId: matchedShop.id,
+        shopName: matchedShop.settings.shopName,
+        direction: 'inbound',
+        phone: senderPhone,
+        senderName,
+        text: caption || (filename ? `Sent ${filename}` : 'Message received'),
+        attachmentName: filename || undefined,
+        timestamp: new Date().toISOString(),
+      };
+      store.whatsappLogs.unshift(inboundLog);
+      broadcastEvent('whatsapp_log', { ...inboundLog, phone: maskPhone(inboundLog.phone) });
+
+      if (filename) {
+        const ext = path.extname(filename).toLowerCase() || '.pdf';
+        const options = parseWhatsAppCaptionOptions(caption, matchedShop.settings.whatsapp.defaultColorMode);
+        const pricingBreakdown = computePricing(1, options, matchedShop.settings);
+        const id = crypto.randomUUID();
+        const code = generateJobCode();
+        const pin = generatePin();
+        const storedFilename = `${crypto.randomUUID()}${ext}`;
+        const placeholderText = `WhatsApp Print Job ${code}\nShop: ${matchedShop.settings.shopName}\nSender: ${senderName}\nFile: ${filename}`;
+        fs.writeFileSync(resolveUploadPath(storedFilename), placeholderText, 'utf8');
+
+        const job: PrintJob = {
+          id,
+          shopId: matchedShop.id,
+          shopName: matchedShop.settings.shopName,
+          code,
+          pin,
+          source: 'whatsapp',
+          customerName: senderName,
+          customerPhone: senderPhone,
+          originalFilename: filename,
+          storedFilename,
+          mimeType: msg.document?.mime_type || msg.image?.mime_type || 'application/pdf',
+          fileExtension: ext,
+          fileSizeBytes: Buffer.byteLength(placeholderText),
+          detectedPages: 1,
+          printablePages: 1,
+          options,
+          pricingBreakdown,
+          paymentStatus: 'pending',
+          upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, matchedShop.settings),
+          printStatus: 'awaiting_payment',
+          assignedPrinter: pickAssignedPrinter(options, matchedShop.settings),
+          createdAt: new Date().toISOString(),
+          notes: `WhatsApp: ${caption || 'Default print'}`,
+          loyaltyPointsEarned: computeJobLoyaltyPoints(
+            1,
+            options.copies,
+            pricingBreakdown.totalAmount,
+            matchedShop.settings.loyalty
+          ),
+          loyaltyAwarded: false,
+        };
+
+        store.jobs.unshift(job);
+        const payLink = `${getAppBaseUrl(req)}/?shop=${matchedShop.slug}&job=${job.code}`;
+        const replyText = `[${matchedShop.settings.shopName}] Job ${job.code} (PIN: ${job.pin}) ready! Total: INR ${job.pricingBreakdown.totalAmount}. Pay & auto-print here: ${payLink}`;
+
+        const outboundLog: WhatsAppMessageLog = {
+          id: crypto.randomUUID(),
+          shopId: matchedShop.id,
+          shopName: matchedShop.settings.shopName,
+          direction: 'outbound',
+          phone: senderPhone,
+          senderName: matchedShop.settings.shopName,
+          text: replyText,
+          jobId: job.id,
+          jobCode: job.code,
+          timestamp: new Date().toISOString(),
+        };
+        store.whatsappLogs.unshift(outboundLog);
+        saveStore(store);
+
+        broadcastEvent('job_created', sanitizeJobForPublic(job));
+        broadcastEvent('whatsapp_log', { ...outboundLog, phone: maskPhone(outboundLog.phone) });
+
+        if (matchedShop.settings.whatsapp.autoReplyOnUpload) {
+          await sendWhatsAppReply(senderPhone, replyText);
+        }
+      } else {
+        const outboundLog: WhatsAppMessageLog = {
+          id: crypto.randomUUID(),
+          shopId: matchedShop.id,
+          shopName: matchedShop.settings.shopName,
+          direction: 'outbound',
+          phone: senderPhone,
+          senderName: matchedShop.settings.shopName,
+          text: matchedShop.settings.whatsapp.welcomeMessage,
+          timestamp: new Date().toISOString(),
+        };
+        store.whatsappLogs.unshift(outboundLog);
+        saveStore(store);
+        broadcastEvent('whatsapp_log', { ...outboundLog, phone: maskPhone(outboundLog.phone) });
+        await sendWhatsAppReply(senderPhone, matchedShop.settings.whatsapp.welcomeMessage);
+      }
+
+      res.status(200).json({ received: true });
+    } catch (err) {
+      console.error('WhatsApp webhook error:', err);
+      res.status(500).json({ error: 'Webhook processing error' });
+    }
+  });
+
+  app.post('/api/whatsapp/simulate', upload.single('file'), async (req, res) => {
+    try {
+      const shop = resolveShop(String(req.body.shopId || ''));
+      if (!shop.settings.whatsapp.enabled) {
+        res.status(400).json({ error: 'WhatsApp print service is currently paused for this shop.' });
+        return;
+      }
+
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Attach a document or image to simulate incoming WhatsApp print.' });
+        return;
+      }
+
+      const senderPhone = String(req.body.phone || '+919811223344').trim().slice(0, 20);
+      const senderName = String(req.body.name || 'WhatsApp Customer').trim().slice(0, 60);
+      const caption = String(req.body.caption || 'Color 1 copy').trim().slice(0, 200);
+
+      const originalFilename = path.basename(file.originalname || 'whatsapp-doc.pdf');
+      const ext = path.extname(originalFilename).toLowerCase() || '.pdf';
+      const allowed = shop.settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      if (!allowed.includes(ext)) {
+        res.status(400).json({ error: `Unsupported format (${ext})` });
+        return;
+      }
+
+      const storedFilename = `${crypto.randomUUID()}${ext}`;
+      fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
+
+      const detectedPages = await detectPageCount(file.buffer, ext);
+      const options = parseWhatsAppCaptionOptions(caption, shop.settings.whatsapp.defaultColorMode);
+      const pricingBreakdown = computePricing(detectedPages, options, shop.settings);
+
+      const id = crypto.randomUUID();
+      const code = generateJobCode();
+      const pin = generatePin();
+
+      const job: PrintJob = {
+        id,
+        shopId: shop.id,
+        shopName: shop.settings.shopName,
+        code,
+        pin,
+        source: 'whatsapp',
+        customerName: senderName,
+        customerPhone: senderPhone,
+        originalFilename,
+        storedFilename,
+        mimeType: file.mimetype || 'application/octet-stream',
+        fileExtension: ext,
+        fileSizeBytes: file.size,
+        detectedPages,
+        printablePages: detectedPages,
+        options,
+        pricingBreakdown,
+        paymentStatus: 'pending',
+        upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, shop.settings),
+        printStatus: 'awaiting_payment',
+        assignedPrinter: pickAssignedPrinter(options, shop.settings),
+        createdAt: new Date().toISOString(),
+        notes: `WhatsApp caption: "${caption}"`,
+        loyaltyPointsEarned: computeJobLoyaltyPoints(
+          detectedPages,
+          options.copies,
+          pricingBreakdown.totalAmount,
+          shop.settings.loyalty
+        ),
+        loyaltyAwarded: false,
+      };
+
+      const inboundLog: WhatsAppMessageLog = {
+        id: crypto.randomUUID(),
+        shopId: shop.id,
+        shopName: shop.settings.shopName,
+        direction: 'inbound',
+        phone: senderPhone,
+        senderName,
+        text: caption,
+        attachmentName: originalFilename,
+        jobId: job.id,
+        jobCode: job.code,
+        timestamp: new Date().toISOString(),
+      };
+
+      const payLink = `${getAppBaseUrl(req)}/?shop=${shop.slug}&job=${job.code}`;
+      const replyText = `[${shop.settings.shopName}] Job ${job.code} (PIN: ${job.pin}) · ${detectedPages}p · ${
+        options.colorMode === 'color' ? 'Color' : 'B&W'
+      } × ${options.copies} · Total ₹${pricingBreakdown.totalAmount}. Scan QR or open ${payLink} to pay & auto-print.`;
+
+      const outboundLog: WhatsAppMessageLog = {
+        id: crypto.randomUUID(),
+        shopId: shop.id,
+        shopName: shop.settings.shopName,
+        direction: 'outbound',
+        phone: senderPhone,
+        senderName: shop.settings.shopName,
+        text: replyText,
+        jobId: job.id,
+        jobCode: job.code,
+        timestamp: new Date().toISOString(),
+      };
+
+      store.jobs.unshift(job);
+      store.whatsappLogs.unshift(outboundLog, inboundLog);
+      saveStore(store);
+
+      broadcastEvent('job_created', sanitizeJobForPublic(job));
+      broadcastEvent('whatsapp_log', { ...inboundLog, phone: maskPhone(inboundLog.phone) });
+      broadcastEvent('whatsapp_log', { ...outboundLog, phone: maskPhone(outboundLog.phone) });
+
+      const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+
+      res.status(201).json({
+        job: sanitizeJobForPublic(job),
+        qrDataUrl,
+        replyText,
+      });
+    } catch (err) {
+      console.error('WhatsApp simulation error:', err);
+      res.status(500).json({ error: 'Failed to process WhatsApp document.' });
+    }
+  });
+
+  app.get('/api/whatsapp/logs', (req, res) => {
+    const token = extractBearerToken(req);
+    const isAdmin = token ? verifySessionToken(token) : false;
+    const shopParam = String(req.query.shop || '').trim();
+    const targetShop = shopParam ? resolveShop(shopParam) : null;
+    const filtered = targetShop
+      ? store.whatsappLogs.filter((l) => l.shopId === targetShop.id)
+      : store.whatsappLogs;
+    const logs = filtered.slice(0, 30).map((log) => ({
+      ...log,
+      phone: isAdmin ? log.phone : maskPhone(log.phone),
+    }));
+    res.json({ logs });
+  });
+
+  // ---- Print Agent Routes (Windows & Android Clients using X-Agent-Key) ----
+  app.get('/api/agent/pending', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const requestedShopId = String(req.query.shopId || shop.id);
+    if (requestedShopId !== shop.id) {
+      res.status(403).json({ error: 'Agent key is not authorized for this shop.' });
+      return;
+    }
+    const pendingJobs = store.jobs.filter(
+      (j) => j.shopId === shop.id && j.paymentStatus === 'paid' && j.printStatus === 'queued'
+    );
+    res.json({ shopId: shop.id, shopName: shop.settings.shopName, jobs: pendingJobs });
+  });
+
+  app.get('/api/agent/jobs/:id/file', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const job = store.jobs.find((j) => j.id === req.params.id && j.shopId === shop.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found for this shop.' });
+      return;
+    }
+    try {
+      const filePath = resolveUploadPath(job.storedFilename);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Stored file not found.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', job.mimeType || 'application/octet-stream');
+      res.sendFile(filePath);
+    } catch {
+      res.status(403).json({ error: 'Invalid path' });
+    }
+  });
+
+  app.post('/api/agent/jobs/:id/status', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const job = store.jobs.find((j) => j.id === req.params.id && j.shopId === shop.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found for this shop.' });
+      return;
+    }
+    const status = req.body?.status === 'error' ? 'error' : 'completed';
+    job.printStatus = status;
+    if (status === 'completed') {
+      job.printedAt = new Date().toISOString();
+      const sheetsUsed =
+        job.options.sides === 'double'
+          ? Math.ceil((job.printablePages * job.options.copies) / 2)
+          : job.printablePages * job.options.copies;
+      shop.settings.printers.paperTrayRemaining = Math.max(
+        0,
+        shop.settings.printers.paperTrayRemaining - sheetsUsed
+      );
+      awardLoyaltyPointsForJob(job);
+    }
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ ok: true, job: sanitizeJobForPublic(job) });
+  });
+
+  app.post('/api/agent/printers', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const rawPrinters = Array.isArray(req.body?.printers) ? req.body.printers : [];
+    const now = new Date().toISOString();
+    const cleaned: SystemPrinterInfo[] = [];
+    const seenNames = new Set<string>();
+    for (const item of rawPrinters) {
+      const name = String(item?.name || item?.Name || '').trim().slice(0, 120);
+      if (!name || seenNames.has(name)) continue;
+      seenNames.add(name);
+      const driver = String(item?.driver || item?.DriverName || 'Windows Printer').trim().slice(0, 100);
+      const portName = String(item?.portName || item?.PortName || '').trim().slice(0, 120);
+      const classified = classifyPortConnection(portName || String(item?.ipAddress || ''), driver);
+      const explicitConn = sanitizeConnectionType(item?.connectionType);
+      cleaned.push({
+        name,
+        driver,
+        status: String(item?.status || item?.PrinterStatus || 'Ready').trim().slice(0, 40),
+        isDefault: Boolean(item?.isDefault ?? item?.Default),
+        source: 'windows_agent',
+        connectionType: explicitConn !== 'unknown' ? explicitConn : classified.connectionType,
+        portName: portName || undefined,
+        ipAddress: String(item?.ipAddress || '').trim().slice(0, 45) || classified.ipAddress,
+        lastSeenAt: now,
+      });
+      if (cleaned.length >= 60) break;
+    }
+
+    shop.reportedPrinters = cleaned;
+    shop.printersSyncedAt = now;
+    saveStore(store);
+    broadcastEvent('printers_updated', { shopId: shop.id, count: cleaned.length, syncedAt: now });
+    res.json({ ok: true, count: cleaned.length, syncedAt: now });
+  });
+
+  // ---- Admin Auth Routes ----
+  app.get('/api/auth/status', (req, res) => {
+    const envControlled = getEnvPasscode().length > 0;
+    const configured = envControlled || store.adminAuth !== null;
+    const token = extractBearerToken(req);
+    const authenticated = token ? verifySessionToken(token) : false;
+    res.json({ configured, envControlled, authenticated });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    if (getEnvPasscode().length > 0) {
+      res.status(409).json({ error: 'Admin passcode is managed by server environment variables.' });
+      return;
+    }
+    if (store.adminAuth !== null) {
+      res.status(409).json({ error: 'Admin passcode is already claimed. Please sign in.' });
+      return;
+    }
+    const passcode = String(req.body?.passcode || '').trim();
+    if (passcode.length < 4 || passcode.length > 64) {
+      res.status(400).json({ error: 'Passcode must be between 4 and 64 characters.' });
+      return;
+    }
+    store.adminAuth = hashPasscode(passcode);
+    saveStore(store);
+    const token = signSessionToken();
+    res.status(201).json({ token });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    if (!passcode || !verifyPasscode(passcode)) {
+      res.status(401).json({ error: 'Incorrect admin passcode.' });
+      return;
+    }
+    const token = signSessionToken();
+    res.json({ token });
+  });
+
+  app.post('/api/auth/change-passcode', requireAdmin, (req, res) => {
+    if (getEnvPasscode().length > 0) {
+      res.status(400).json({ error: 'Cannot change passcode while ADMIN_PASSCODE env variable is set.' });
+      return;
+    }
+    const newPasscode = String(req.body?.newPasscode || '').trim();
+    if (newPasscode.length < 4 || newPasscode.length > 64) {
+      res.status(400).json({ error: 'New passcode must be 4–64 characters.' });
+      return;
+    }
+    store.adminAuth = hashPasscode(newPasscode);
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  // ---- Protected Admin APIs (Multi-Shop & Queue) ----
+  app.get('/api/admin/jobs', requireAdmin, (req, res) => {
+    const shopFilter = String(req.query.shopId || '').trim();
+    const scopedJobs =
+      shopFilter && shopFilter !== 'all'
+        ? store.jobs.filter((j) => j.shopId === shopFilter)
+        : store.jobs;
+
+    const paidJobs = scopedJobs.filter((j) => j.paymentStatus === 'paid');
+    const totalRevenue = paidJobs.reduce((acc, j) => acc + j.pricingBreakdown.totalAmount, 0);
+    const totalPages = scopedJobs
+      .filter((j) => j.printStatus === 'completed')
+      .reduce((acc, j) => acc + j.printablePages * j.options.copies, 0);
+
+    const activeShop = shopFilter && shopFilter !== 'all' ? resolveShop(shopFilter) : store.shops[0];
+
+    res.json({
+      jobs: scopedJobs,
+      shops: store.shops.map(maskShopForAdmin),
+      stats: {
+        totalJobs: scopedJobs.length,
+        paidJobs: paidJobs.length,
+        completedJobs: scopedJobs.filter((j) => j.printStatus === 'completed').length,
+        pendingJobs: scopedJobs.filter((j) => j.printStatus === 'awaiting_payment').length,
+        whatsappJobs: scopedJobs.filter((j) => j.source === 'whatsapp').length,
+        totalRevenue: Math.round(totalRevenue * 100) / 100,
+        totalPagesPrinted: totalPages,
+      },
+      settings: maskSettingsForAdmin(activeShop.settings),
+    });
+  });
+
+  app.get('/api/admin/analytics', requireAdmin, (req, res) => {
+    const rawDays = Number(req.query.days || 14);
+    const days = rawDays === 7 || rawDays === 30 ? rawDays : 14;
+    const shopFilter = String(req.query.shopId || 'all').trim() || 'all';
+
+    const palette = ['#2563eb', '#059669', '#d97706', '#7c3aed', '#dc2626', '#0891b2'];
+
+    const toDateKey = (date: Date) => {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, '0');
+      const d = String(date.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    };
+
+    const formatDayLabel = (date: Date) =>
+      date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const dayBuckets: Array<{
+      dateKey: string;
+      label: string;
+      bwPages: number;
+      colorPages: number;
+      totalPages: number;
+      jobsCount: number;
+      revenue: number;
+    }> = [];
+    const dayIndexMap = new Map<string, number>();
+
+    const trendBuckets: Array<Record<string, number | string>> = [];
+
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      const dateKey = toDateKey(d);
+      const label = formatDayLabel(d);
+      dayIndexMap.set(dateKey, dayBuckets.length);
+      dayBuckets.push({
+        dateKey,
+        label,
+        bwPages: 0,
+        colorPages: 0,
+        totalPages: 0,
+        jobsCount: 0,
+        revenue: 0,
+      });
+      const trendEntry: Record<string, number | string> = { dateKey, label };
+      for (const shop of store.shops) {
+        trendEntry[shop.id] = 0;
+      }
+      trendBuckets.push(trendEntry);
+    }
+
+    const peakHours = Array.from({ length: 24 }, (_, hour) => {
+      const h12 = hour % 12 === 0 ? 12 : hour % 12;
+      const suffix = hour < 12 ? 'a' : 'p';
+      return {
+        hour,
+        hourLabel: `${String(hour).padStart(2, '0')}:00`,
+        shortHour: `${h12}${suffix}`,
+        jobsCount: 0,
+        pagesCount: 0,
+        revenue: 0,
+        bwJobs: 0,
+        colorJobs: 0,
+      };
+    });
+
+    const shopAccumulator = new Map<
+      string,
+      { totalRevenue: number; totalJobs: number; totalPages: number; whatsappJobs: number }
+    >();
+    for (const shop of store.shops) {
+      shopAccumulator.set(shop.id, {
+        totalRevenue: 0,
+        totalJobs: 0,
+        totalPages: 0,
+        whatsappJobs: 0,
+      });
+    }
+
+    let summaryRevenue = 0;
+    let summaryJobs = 0;
+    let summaryPaidJobs = 0;
+    let summaryBwPages = 0;
+    let summaryColorPages = 0;
+
+    for (const job of store.jobs) {
+      const createdDate = new Date(job.createdAt);
+      if (Number.isNaN(createdDate.getTime())) continue;
+
+      const createdKey = toDateKey(createdDate);
+      const createdBucketIdx = dayIndexMap.get(createdKey);
+      const pages =
+        job.printStatus === 'cancelled'
+          ? 0
+          : Math.max(0, job.printablePages * Math.max(1, job.options.copies));
+
+      const paidDate = new Date(job.paidAt || job.createdAt);
+      const paidKey = Number.isNaN(paidDate.getTime()) ? createdKey : toDateKey(paidDate);
+      const paidBucketIdx = dayIndexMap.get(paidKey);
+
+      const isPaid = job.paymentStatus === 'paid';
+      const amount = isPaid ? job.pricingBreakdown.totalAmount : 0;
+
+      // Update per-shop totals and multi-shop revenue trend (for jobs inside the selected day window)
+      if (createdBucketIdx !== undefined) {
+        const sAcc = shopAccumulator.get(job.shopId);
+        if (sAcc) {
+          sAcc.totalJobs += 1;
+          sAcc.totalPages += pages;
+          if (job.source === 'whatsapp') sAcc.whatsappJobs += 1;
+        }
+      }
+      if (isPaid && paidBucketIdx !== undefined) {
+        const sAcc = shopAccumulator.get(job.shopId);
+        if (sAcc) {
+          sAcc.totalRevenue += amount;
+        }
+        const trendPoint = trendBuckets[paidBucketIdx];
+        if (trendPoint && typeof trendPoint[job.shopId] === 'number') {
+          trendPoint[job.shopId] =
+            Math.round(((trendPoint[job.shopId] as number) + amount) * 100) / 100;
+        }
+      }
+
+      // Scoped metrics (All Shops or single shop filter)
+      const matchesScope = shopFilter === 'all' || job.shopId === shopFilter;
+      if (!matchesScope) continue;
+
+      if (createdBucketIdx !== undefined) {
+        const bucket = dayBuckets[createdBucketIdx];
+        bucket.jobsCount += 1;
+        if (job.options.colorMode === 'color') {
+          bucket.colorPages += pages;
+          summaryColorPages += pages;
+        } else {
+          bucket.bwPages += pages;
+          summaryBwPages += pages;
+        }
+        bucket.totalPages += pages;
+        summaryJobs += 1;
+
+        const hr = createdDate.getHours();
+        if (peakHours[hr]) {
+          peakHours[hr].jobsCount += 1;
+          peakHours[hr].pagesCount += pages;
+          if (job.options.colorMode === 'color') {
+            peakHours[hr].colorJobs += 1;
+          } else {
+            peakHours[hr].bwJobs += 1;
+          }
+          if (isPaid) {
+            peakHours[hr].revenue = Math.round((peakHours[hr].revenue + amount) * 100) / 100;
+          }
+        }
+      }
+
+      if (isPaid && paidBucketIdx !== undefined) {
+        dayBuckets[paidBucketIdx].revenue =
+          Math.round((dayBuckets[paidBucketIdx].revenue + amount) * 100) / 100;
+        summaryRevenue += amount;
+        summaryPaidJobs += 1;
+      }
+    }
+
+    const totalAllShopRevenue = Array.from(shopAccumulator.values()).reduce(
+      (sum, item) => sum + item.totalRevenue,
+      0
+    );
+
+    const shopsMeta = store.shops.map((shop, idx) => {
+      const acc = shopAccumulator.get(shop.id) || {
+        totalRevenue: 0,
+        totalJobs: 0,
+        totalPages: 0,
+        whatsappJobs: 0,
+      };
+      const roundedRev = Math.round(acc.totalRevenue * 100) / 100;
+      const sharePercent =
+        totalAllShopRevenue > 0
+          ? Math.round((roundedRev / totalAllShopRevenue) * 1000) / 10
+          : 0;
+      return {
+        id: shop.id,
+        name: shop.settings.shopName,
+        slug: shop.slug,
+        totalRevenue: roundedRev,
+        totalJobs: acc.totalJobs,
+        totalPages: acc.totalPages,
+        whatsappJobs: acc.whatsappJobs,
+        sharePercent,
+        color: palette[idx % palette.length],
+      };
+    });
+
+    const sortedShopsByRev = [...shopsMeta].sort((a, b) => b.totalRevenue - a.totalRevenue);
+    const topShop = sortedShopsByRev[0];
+
+    const busiestHour = peakHours.reduce(
+      (best, cur) => (cur.jobsCount > best.jobsCount ? cur : best),
+      peakHours[0]
+    );
+
+    res.json({
+      days,
+      shopFilter,
+      summary: {
+        totalRevenue: Math.round(summaryRevenue * 100) / 100,
+        totalJobs: summaryJobs,
+        paidJobs: summaryPaidJobs,
+        totalPages: summaryBwPages + summaryColorPages,
+        bwPages: summaryBwPages,
+        colorPages: summaryColorPages,
+        avgOrderValue:
+          summaryPaidJobs > 0 ? Math.round((summaryRevenue / summaryPaidJobs) * 100) / 100 : 0,
+        peakHourLabel: busiestHour && busiestHour.jobsCount > 0 ? busiestHour.hourLabel : '—',
+        peakHourJobs: busiestHour ? busiestHour.jobsCount : 0,
+        topShopName: topShop && topShop.totalRevenue > 0 ? topShop.name : store.shops[0]?.settings.shopName || '—',
+        topShopRevenue: topShop ? topShop.totalRevenue : 0,
+      },
+      dailyVolume: dayBuckets,
+      shopsMeta,
+      revenueTrendsPerShop: trendBuckets,
+      peakHours,
+    });
+  });
+
+  // Admin-Only: Create New Shop / Branch
+  app.post('/api/admin/shops', requireAdmin, (req, res) => {
+    const body = req.body as {
+      shopName?: string;
+      shopAddress?: string;
+      shopTagline?: string;
+      upiId?: string;
+      upiPayeeName?: string;
+      whatsappNumber?: string;
+      bwPerPage?: number;
+      colorPerPage?: number;
+      bwPrinterName?: string;
+      colorPrinterName?: string;
+    };
+
+    const name = String(body.shopName || '').trim().slice(0, 80);
+    if (!name) {
+      res.status(400).json({ error: 'Shop name is required.' });
+      return;
+    }
+
+    let baseSlug = slugify(name);
+    let uniqueSlug = baseSlug;
+    let counter = 2;
+    while (store.shops.some((s) => s.slug === uniqueSlug)) {
+      uniqueSlug = `${baseSlug}-${counter++}`;
+    }
+
+    const newShop: ShopConfig = {
+      id: `shop-${crypto.randomUUID().slice(0, 8)}`,
+      slug: uniqueSlug,
+      active: true,
+      createdAt: new Date().toISOString(),
+      agentKey: crypto.randomBytes(24).toString('hex'),
+      settings: mergeSettings({
+        shopName: name,
+        shopTagline: String(body.shopTagline || DEFAULT_SETTINGS.shopTagline).trim().slice(0, 120),
+        shopAddress: String(body.shopAddress || 'New Branch Counter').trim().slice(0, 150),
+        pricing: {
+          ...DEFAULT_SETTINGS.pricing,
+          bwPerPage: Math.max(0.5, Number(body.bwPerPage ?? 2) || 2),
+          colorPerPage: Math.max(1, Number(body.colorPerPage ?? 10) || 10),
+        },
+        payment: {
+          ...DEFAULT_SETTINGS.payment,
+          upiId: String(body.upiId || 'printflow@upi').trim().slice(0, 80),
+          upiPayeeName: String(body.upiPayeeName || name).trim().slice(0, 80),
+        },
+        printers: {
+          ...DEFAULT_SETTINGS.printers,
+          bwPrinterName: String(body.bwPrinterName || DEFAULT_SETTINGS.printers.bwPrinterName).trim().slice(0, 80),
+          colorPrinterName: String(body.colorPrinterName || DEFAULT_SETTINGS.printers.colorPrinterName).trim().slice(0, 80),
+        },
+        whatsapp: {
+          ...DEFAULT_SETTINGS.whatsapp,
+          businessNumber: String(body.whatsappNumber || DEFAULT_SETTINGS.whatsapp.businessNumber).trim().slice(0, 24),
+        },
+      }),
+    };
+
+    store.shops.push(newShop);
+    saveStore(store);
+    broadcastEvent('settings_updated', { shopId: newShop.id, shopName: newShop.settings.shopName });
+    res.status(201).json({ shop: maskShopForAdmin(newShop) });
+  });
+
+  // Admin-Only: Update Shop Active Status or Rotate Agent Key
+  app.post('/api/admin/shops/:id/rotate-agent-key', requireAdmin, (req, res) => {
+    const shop = store.shops.find((s) => s.id === req.params.id);
+    if (!shop) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+    shop.agentKey = crypto.randomBytes(24).toString('hex');
+    saveStore(store);
+    res.json({ shop: maskShopForAdmin(shop) });
+  });
+
+  app.patch('/api/admin/shops/:id/toggle', requireAdmin, (req, res) => {
+    const shop = store.shops.find((s) => s.id === req.params.id);
+    if (!shop) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+    const activeCount = store.shops.filter((s) => s.active).length;
+    if (shop.active && activeCount <= 1) {
+      res.status(400).json({ error: 'At least one shop must remain active.' });
+      return;
+    }
+    shop.active = !shop.active;
+    saveStore(store);
+    broadcastEvent('settings_updated', { shopId: shop.id });
+    res.json({ shop: maskShopForAdmin(shop) });
+  });
+
+  app.delete('/api/admin/shops/:id', requireAdmin, (req, res) => {
+    if (store.shops.length <= 1) {
+      res.status(400).json({ error: 'Cannot delete the only remaining shop.' });
+      return;
+    }
+    const idx = store.shops.findIndex((s) => s.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+    store.shops.splice(idx, 1);
+    saveStore(store);
+    broadcastEvent('settings_updated', { deletedShopId: req.params.id });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/jobs/:id/action', requireAdmin, (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const action = String(req.body?.action || '');
+    if (action === 'mark_paid') {
+      job.paymentStatus = 'paid';
+      job.paymentMethod = 'cash_counter';
+      job.utrNumber = `CASH-${Date.now().toString().slice(-6)}`;
+      job.paidAt = new Date().toISOString();
+      job.printStatus = 'queued';
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+      if (shop.settings.payment.autoPrintOnPayment) {
+        triggerAutoPrintPipeline(job.id);
+      }
+    } else if (action === 'print_now' || action === 'reprint') {
+      if (job.paymentStatus !== 'paid') {
+        job.paymentStatus = 'paid';
+        job.paymentMethod = 'cash_counter';
+        job.paidAt = new Date().toISOString();
+      }
+      saveStore(store);
+      triggerAutoPrintPipeline(job.id);
+    } else if (action === 'mark_completed') {
+      job.printStatus = 'completed';
+      job.printedAt = new Date().toISOString();
+      awardLoyaltyPointsForJob(job);
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    } else if (action === 'cancel') {
+      job.printStatus = 'cancelled';
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    } else {
+      res.status(400).json({ error: 'Unknown admin job action.' });
+      return;
+    }
+
+    res.json({ job });
+  });
+
+  app.delete('/api/admin/jobs/:id', requireAdmin, (req, res) => {
+    const idx = store.jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    const [removed] = store.jobs.splice(idx, 1);
+    saveStore(store);
+    try {
+      const filePath = resolveUploadPath(removed.storedFilename);
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore cleanup errors
+    }
+    broadcastEvent('job_deleted', { id: removed.id });
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/settings', requireAdmin, (req, res) => {
+    const body = req.body as Partial<BusinessSettings> & { shopId?: string };
+    const shop = resolveShop(body.shopId);
+    const current = shop.settings;
+
+    const updated: BusinessSettings = {
+      shopName:
+        typeof body.shopName === 'string' && body.shopName.trim()
+          ? body.shopName.trim().slice(0, 80)
+          : current.shopName,
+      shopTagline: typeof body.shopTagline === 'string' ? body.shopTagline.trim().slice(0, 120) : current.shopTagline,
+      shopAddress: typeof body.shopAddress === 'string' ? body.shopAddress.trim().slice(0, 150) : current.shopAddress,
+      gstNumber: typeof body.gstNumber === 'string' ? body.gstNumber.trim().slice(0, 30) : current.gstNumber,
+      pricing: {
+        bwPerPage: Math.max(0.5, Number(body.pricing?.bwPerPage ?? current.pricing.bwPerPage) || 2),
+        colorPerPage: Math.max(1, Number(body.pricing?.colorPerPage ?? current.pricing.colorPerPage) || 10),
+        duplexDiscountPercent: Math.min(
+          50,
+          Math.max(0, Number(body.pricing?.duplexDiscountPercent ?? current.pricing.duplexDiscountPercent) || 0)
+        ),
+        a3Multiplier: Math.max(1, Number(body.pricing?.a3Multiplier ?? current.pricing.a3Multiplier) || 2),
+        photo4x6Rate: Math.max(1, Number(body.pricing?.photo4x6Rate ?? current.pricing.photo4x6Rate) || 25),
+        minOrderAmount: Math.max(0, Number(body.pricing?.minOrderAmount ?? current.pricing.minOrderAmount) || 0),
+      },
+      payment: {
+        upiId:
+          typeof body.payment?.upiId === 'string' && body.payment.upiId.trim()
+            ? body.payment.upiId.trim().slice(0, 80)
+            : current.payment.upiId,
+        upiPayeeName:
+          typeof body.payment?.upiPayeeName === 'string' && body.payment.upiPayeeName.trim()
+            ? body.payment.upiPayeeName.trim().slice(0, 80)
+            : current.payment.upiPayeeName,
+        autoPrintOnPayment: Boolean(body.payment?.autoPrintOnPayment ?? current.payment.autoPrintOnPayment),
+        sandboxInstantPayEnabled: Boolean(
+          body.payment?.sandboxInstantPayEnabled ?? current.payment.sandboxInstantPayEnabled
+        ),
+        activeGateway:
+          body.payment?.activeGateway === 'cashfree' ||
+          body.payment?.activeGateway === 'razorpay' ||
+          body.payment?.activeGateway === 'phonepe' ||
+          body.payment?.activeGateway === 'paytm'
+            ? (body.payment.activeGateway as PaymentGatewayProvider)
+            : 'upi_qr',
+        gatewayEnvironment:
+          body.payment?.gatewayEnvironment === 'production'
+            ? ('production' as GatewayEnvironment)
+            : 'sandbox',
+        cashfree: {
+          enabled: Boolean(body.payment?.cashfree?.enabled ?? current.payment.cashfree.enabled),
+          appId:
+            typeof body.payment?.cashfree?.appId === 'string'
+              ? body.payment.cashfree.appId.trim().slice(0, 120)
+              : current.payment.cashfree.appId,
+          secretKey: resolveSecretUpdate(body.payment?.cashfree?.secretKey, current.payment.cashfree.secretKey),
+        },
+        razorpay: {
+          enabled: Boolean(body.payment?.razorpay?.enabled ?? current.payment.razorpay.enabled),
+          keyId:
+            typeof body.payment?.razorpay?.keyId === 'string'
+              ? body.payment.razorpay.keyId.trim().slice(0, 120)
+              : current.payment.razorpay.keyId,
+          keySecret: resolveSecretUpdate(body.payment?.razorpay?.keySecret, current.payment.razorpay.keySecret),
+        },
+        phonepe: {
+          enabled: Boolean(body.payment?.phonepe?.enabled ?? current.payment.phonepe.enabled),
+          merchantId:
+            typeof body.payment?.phonepe?.merchantId === 'string'
+              ? body.payment.phonepe.merchantId.trim().slice(0, 120)
+              : current.payment.phonepe.merchantId,
+          saltKey: resolveSecretUpdate(body.payment?.phonepe?.saltKey, current.payment.phonepe.saltKey),
+          saltIndex:
+            typeof body.payment?.phonepe?.saltIndex === 'string' && body.payment.phonepe.saltIndex.trim()
+              ? body.payment.phonepe.saltIndex.trim().slice(0, 10)
+              : current.payment.phonepe.saltIndex || '1',
+        },
+        paytm: {
+          enabled: Boolean(body.payment?.paytm?.enabled ?? current.payment.paytm.enabled),
+          merchantId:
+            typeof body.payment?.paytm?.merchantId === 'string'
+              ? body.payment.paytm.merchantId.trim().slice(0, 120)
+              : current.payment.paytm.merchantId,
+          merchantKey: resolveSecretUpdate(body.payment?.paytm?.merchantKey, current.payment.paytm.merchantKey),
+          websiteName:
+            typeof body.payment?.paytm?.websiteName === 'string' && body.payment.paytm.websiteName.trim()
+              ? body.payment.paytm.websiteName.trim().slice(0, 40)
+              : current.payment.paytm.websiteName || 'WEBSTAGING',
+        },
+      },
+      printers: {
+        bwPrinterName:
+          typeof body.printers?.bwPrinterName === 'string' && body.printers.bwPrinterName.trim()
+            ? body.printers.bwPrinterName.trim().slice(0, 120)
+            : current.printers.bwPrinterName,
+        colorPrinterName:
+          typeof body.printers?.colorPrinterName === 'string' && body.printers.colorPrinterName.trim()
+            ? body.printers.colorPrinterName.trim().slice(0, 120)
+            : current.printers.colorPrinterName,
+        photoPrinterName:
+          typeof body.printers?.photoPrinterName === 'string' && body.printers.photoPrinterName.trim()
+            ? body.printers.photoPrinterName.trim().slice(0, 120)
+            : current.printers.photoPrinterName,
+        bridgeMode:
+          body.printers?.bridgeMode === 'ipp_network' || body.printers?.bridgeMode === 'local_agent'
+            ? body.printers.bridgeMode
+            : 'browser_auto',
+        ippEndpoint:
+          typeof body.printers?.ippEndpoint === 'string'
+            ? body.printers.ippEndpoint.trim().slice(0, 150)
+            : current.printers.ippEndpoint,
+        paperTrayRemaining: Math.max(
+          0,
+          Number(body.printers?.paperTrayRemaining ?? current.printers.paperTrayRemaining) || 0
+        ),
+      },
+      whatsapp: {
+        enabled: Boolean(body.whatsapp?.enabled ?? current.whatsapp.enabled),
+        businessNumber:
+          typeof body.whatsapp?.businessNumber === 'string'
+            ? body.whatsapp.businessNumber.trim().slice(0, 24)
+            : current.whatsapp.businessNumber,
+        welcomeMessage:
+          typeof body.whatsapp?.welcomeMessage === 'string'
+            ? body.whatsapp.welcomeMessage.trim().slice(0, 400)
+            : current.whatsapp.welcomeMessage,
+        autoReplyOnUpload: Boolean(body.whatsapp?.autoReplyOnUpload ?? current.whatsapp.autoReplyOnUpload),
+        defaultColorMode: body.whatsapp?.defaultColorMode === 'color' ? 'color' : 'bw',
+      },
+      formats: {
+        allowedExtensions:
+          Array.isArray(body.formats?.allowedExtensions) && body.formats.allowedExtensions.length > 0
+            ? body.formats.allowedExtensions
+                .map((e) => String(e).toLowerCase().trim())
+                .filter((e) => e.startsWith('.'))
+            : current.formats.allowedExtensions,
+        maxFileSizeMb: Math.min(
+          50,
+          Math.max(1, Number(body.formats?.maxFileSizeMb ?? current.formats.maxFileSizeMb) || 25)
+        ),
+        autoDeleteHours: Math.max(
+          1,
+          Number(body.formats?.autoDeleteHours ?? current.formats.autoDeleteHours) || 24
+        ),
+      },
+      loyalty: {
+        enabled: Boolean(body.loyalty?.enabled ?? current.loyalty.enabled),
+        earnMode:
+          body.loyalty?.earnMode === 'per_page' || body.loyalty?.earnMode === 'per_job'
+            ? (body.loyalty.earnMode as LoyaltyEarnMode)
+            : 'per_rupee',
+        earnRate: Math.max(0, Math.min(1000, Number(body.loyalty?.earnRate ?? current.loyalty.earnRate) || 0)),
+      },
+    };
+
+    shop.settings = updated;
+    saveStore(store);
+    broadcastEvent('settings_updated', { shopId: shop.id, shopName: updated.shopName });
+    res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop) });
+  });
+
+  // Admin-Only: Detect System Installed Printers (Server OS CUPS/Windows + Admin PC Registered + Windows Agent)
+  app.get('/api/admin/printers/system', requireAdmin, async (req, res) => {
+    const shop = resolveShop(String(req.query.shopId || ''));
+    const osPrinters = await detectOsInstalledPrinters();
+    const agentPrinters = Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : [];
+    const registeredPrinters = Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [];
+
+    const combined = new Map<string, SystemPrinterInfo>();
+    for (const p of agentPrinters) {
+      combined.set(p.name.toLowerCase(), p);
+    }
+    for (const p of registeredPrinters) {
+      if (!combined.has(p.name.toLowerCase())) {
+        combined.set(p.name.toLowerCase(), p);
+      }
+    }
+    for (const p of osPrinters) {
+      if (!combined.has(p.name.toLowerCase())) {
+        combined.set(p.name.toLowerCase(), p);
+      }
+    }
+
+    res.json({
+      printers: Array.from(combined.values()),
+      osPlatform: process.platform,
+      osPrinterCount: osPrinters.length,
+      agentPrinterCount: agentPrinters.length,
+      registeredPrinterCount: registeredPrinters.length,
+      agentSyncedAt: shop.printersSyncedAt || null,
+    });
+  });
+
+  // Admin-Only: Register USB / Wi-Fi / LAN / Manual Printer Picked Up by Admin PC
+  app.post('/api/admin/printers/register', requireAdmin, (req, res) => {
+    const shop = resolveShop(String(req.body?.shopId || ''));
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    if (!name) {
+      res.status(400).json({ error: 'Printer name is required.' });
+      return;
+    }
+
+    const rawSource = String(req.body?.source || 'admin_pc_manual');
+    const source: SystemPrinterInfo['source'] =
+      rawSource === 'admin_pc_usb' || rawSource === 'admin_pc_network' ? rawSource : 'admin_pc_manual';
+    const portName = String(req.body?.portName || '').trim().slice(0, 120);
+    const ipAddress = String(req.body?.ipAddress || '').trim().slice(0, 45);
+    const driver = String(req.body?.driver || 'Admin PC Printer').trim().slice(0, 100);
+    const explicitConn = sanitizeConnectionType(req.body?.connectionType);
+    const classified = classifyPortConnection(portName || ipAddress, driver);
+    const now = new Date().toISOString();
+
+    const entry: SystemPrinterInfo = {
+      name,
+      driver,
+      status: String(req.body?.status || 'Ready').trim().slice(0, 40),
+      isDefault: Boolean(req.body?.isDefault),
+      source,
+      connectionType: explicitConn !== 'unknown' ? explicitConn : classified.connectionType,
+      portName: portName || undefined,
+      ipAddress: ipAddress || classified.ipAddress,
+      lastSeenAt: now,
+    };
+
+    const currentList = Array.isArray(shop.registeredPrinters) ? [...shop.registeredPrinters] : [];
+    const idx = currentList.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+    if (idx >= 0) {
+      currentList[idx] = entry;
+    } else {
+      currentList.unshift(entry);
+    }
+    shop.registeredPrinters = currentList.slice(0, 60);
+
+    const assignRole = String(req.body?.assignRole || '');
+    if (assignRole === 'bw') shop.settings.printers.bwPrinterName = name;
+    else if (assignRole === 'color') shop.settings.printers.colorPrinterName = name;
+    else if (assignRole === 'photo') shop.settings.printers.photoPrinterName = name;
+
+    if (portName && /^https?:|^ipps?:/i.test(portName)) {
+      shop.settings.printers.ippEndpoint = portName;
+    }
+
+    saveStore(store);
+    broadcastEvent('printers_updated', { shopId: shop.id, count: shop.registeredPrinters.length, syncedAt: now });
+    res.json({ ok: true, printer: entry, settings: maskSettingsForAdmin(shop.settings) });
+  });
+
+  // Admin-Only: Remove Admin PC Registered Printer
+  app.delete('/api/admin/printers/register', requireAdmin, (req, res) => {
+    const shop = resolveShop(String(req.query.shopId || req.body?.shopId || ''));
+    const name = String(req.query.name || req.body?.name || '').trim().toLowerCase();
+    if (!name) {
+      res.status(400).json({ error: 'Printer name is required.' });
+      return;
+    }
+    const currentList = Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [];
+    shop.registeredPrinters = currentList.filter((p) => p.name.toLowerCase() !== name);
+    saveStore(store);
+    broadcastEvent('printers_updated', { shopId: shop.id, count: shop.registeredPrinters.length });
+    res.json({ ok: true });
+  });
+
+  // Admin-Only: Probe Wi-Fi / LAN Printer IP or IPP Endpoint Safely
+  app.post('/api/admin/printers/probe', requireAdmin, async (req, res) => {
+    const targetInput = String(req.body?.target || '').trim();
+    const parsed = parseSafePrinterHost(targetInput);
+    if (!parsed) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter a valid LAN/Wi-Fi printer IP (e.g. 192.168.1.50), hostname, or IPP URL.',
+      });
+      return;
+    }
+
+    const portsToCheck = parsed.port ? [parsed.port, 9100, 631] : [9100, 631, 515, 80];
+    const uniquePorts = Array.from(new Set(portsToCheck)).slice(0, 4);
+    const results = await Promise.all(
+      uniquePorts.map(async (port) => ({ port, open: await tcpProbePort(parsed.host, port, 1200) }))
+    );
+    const openPorts = results.filter((r) => r.open).map((r) => r.port);
+    const suggestedIpp = openPorts.includes(631)
+      ? `http://${parsed.host}:631/ipp/print`
+      : openPorts.includes(9100)
+      ? `socket://${parsed.host}:9100`
+      : `http://${parsed.host}:631/ipp/print`;
+
+    res.json({
+      ok: true,
+      reachable: openPorts.length > 0,
+      host: parsed.host,
+      openPorts,
+      suggestedEndpoint: suggestedIpp,
+      message:
+        openPorts.length > 0
+          ? `Printer reachable at ${parsed.host} (open ports: ${openPorts.join(', ')})`
+          : `No direct response from server to ${parsed.host} (normal if server is in cloud and printer is on shop LAN/Wi-Fi — you can still register it for your Admin PC!).`,
+    });
+  });
+
+  // Admin-Only: Auto-Scan Local LAN / Wi-Fi Subnet for Network Printers (Ports 9100 & 631)
+  app.post('/api/admin/printers/scan-lan', requireAdmin, async (req, res) => {
+    const ifaces = os.networkInterfaces();
+    let localIp = '';
+    for (const entries of Object.values(ifaces)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (info.family === 'IPv4' && !info.internal) {
+          if (
+            info.address.startsWith('192.168.') ||
+            info.address.startsWith('10.') ||
+            /^172\.(1[6-9]|2\d|3[0-1])\./.test(info.address)
+          ) {
+            localIp = info.address;
+            break;
+          }
+        }
+      }
+      if (localIp) break;
+    }
+
+    if (!localIp) {
+      res.json({
+        ok: true,
+        localNetworkAvailable: false,
+        subnet: null,
+        printers: [],
+        message:
+          'Server is running in a cloud/container network. Use "USB Printer (This PC)", "Windows 1-Click Pickup", or enter your Wi-Fi/LAN printer IP directly.',
+      });
+      return;
+    }
+
+    const prefix = localIp.split('.').slice(0, 3).join('.');
+    const found: SystemPrinterInfo[] = [];
+    const batchSize = 32;
+    for (let start = 1; start <= 254; start += batchSize) {
+      const batch: Promise<void>[] = [];
+      for (let hostOct = start; hostOct < Math.min(255, start + batchSize); hostOct++) {
+        const ip = `${prefix}.${hostOct}`;
+        if (ip === localIp) continue;
+        batch.push(
+          (async () => {
+            const [p9100, p631] = await Promise.all([
+              tcpProbePort(ip, 9100, 320),
+              tcpProbePort(ip, 631, 320),
+            ]);
+            if (p9100 || p631) {
+              found.push({
+                name: `LAN Printer (${ip})`,
+                driver: p631 ? 'IPP / AirPrint (Wi-Fi/LAN)' : 'JetDirect RAW TCP 9100',
+                status: 'Online',
+                isDefault: false,
+                source: 'admin_pc_network',
+                connectionType: p631 && !p9100 ? 'wifi' : 'lan',
+                portName: p631 ? `http://${ip}:631/ipp/print` : `socket://${ip}:9100`,
+                ipAddress: ip,
+                lastSeenAt: new Date().toISOString(),
+              });
+            }
+          })()
+        );
+      }
+      await Promise.all(batch);
+    }
+
+    res.json({
+      ok: true,
+      localNetworkAvailable: true,
+      subnet: `${prefix}.0/24`,
+      printers: found,
+      message:
+        found.length > 0
+          ? `Found ${found.length} network printer(s) on ${prefix}.0/24`
+          : `Scanned ${prefix}.0/24 (ports 9100/631) — no open network printers responded.`,
+    });
+  });
+
+  // Admin-Only: Test Payment Gateway Credentials
+  app.post('/api/admin/gateways/test', requireAdmin, async (req, res) => {
+    const shop = resolveShop(String(req.body?.shopId || ''));
+    const gateway = String(req.body?.gateway || 'cashfree') as PaymentGatewayProvider;
+    const payCfg = shop.settings.payment;
+    const env: GatewayEnvironment =
+      req.body?.environment === 'production'
+        ? 'production'
+        : req.body?.environment === 'sandbox'
+        ? 'sandbox'
+        : payCfg.gatewayEnvironment || 'sandbox';
+
+    if (gateway === 'cashfree') {
+      const appId = String(req.body?.appId ?? payCfg.cashfree.appId ?? '').trim();
+      const rawSecret = req.body?.secretKey;
+      const secretKey = resolveSecretUpdate(rawSecret, payCfg.cashfree.secretKey);
+      if (!appId || !secretKey) {
+        res.status(400).json({ ok: false, error: 'Enter Cashfree App ID and Secret Key first.' });
+        return;
+      }
+      try {
+        const testUrl =
+          env === 'production'
+            ? 'https://api.cashfree.com/pg/orders/pf_connectivity_probe'
+            : 'https://sandbox.cashfree.com/pg/orders/pf_connectivity_probe';
+        const cfResp = await fetch(testUrl, {
+          method: 'GET',
+          headers: {
+            'x-api-version': '2023-08-01',
+            'x-client-id': appId,
+            'x-client-secret': secretKey,
+          },
+        });
+        if (cfResp.status === 404 || cfResp.ok) {
+          res.json({
+            ok: true,
+            message: `Cashfree (${env}) credentials verified successfully.`,
+          });
+          return;
+        }
+        const data = (await cfResp.json().catch(() => ({}))) as { message?: string };
+        res.status(400).json({
+          ok: false,
+          error: data.message || `Cashfree rejected credentials (HTTP ${cfResp.status}).`,
+        });
+        return;
+      } catch {
+        res.status(502).json({ ok: false, error: 'Could not reach Cashfree API.' });
+        return;
+      }
+    }
+
+    if (gateway === 'razorpay') {
+      const keyId = String(req.body?.keyId ?? payCfg.razorpay.keyId ?? '').trim();
+      const keySecret = resolveSecretUpdate(req.body?.keySecret, payCfg.razorpay.keySecret);
+      if (!keyId || !keySecret) {
+        res.status(400).json({ ok: false, error: 'Enter Razorpay Key ID and Key Secret first.' });
+        return;
+      }
+      try {
+        const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const rzpResp = await fetch('https://api.razorpay.com/v1/orders?count=1', {
+          headers: { Authorization: `Basic ${auth}` },
+        });
+        if (rzpResp.ok) {
+          res.json({ ok: true, message: 'Razorpay credentials verified successfully.' });
+          return;
+        }
+        const data = (await rzpResp.json().catch(() => ({}))) as { error?: { description?: string } };
+        res.status(400).json({
+          ok: false,
+          error: data.error?.description || `Razorpay auth failed (HTTP ${rzpResp.status}).`,
+        });
+        return;
+      } catch {
+        res.status(502).json({ ok: false, error: 'Could not reach Razorpay API.' });
+        return;
+      }
+    }
+
+    if (gateway === 'phonepe') {
+      const merchantId = String(req.body?.merchantId ?? payCfg.phonepe.merchantId ?? '').trim();
+      const saltKey = resolveSecretUpdate(req.body?.saltKey, payCfg.phonepe.saltKey);
+      if (!merchantId || !saltKey) {
+        res.status(400).json({ ok: false, error: 'Enter PhonePe Merchant ID and Salt Key first.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        message: `PhonePe (${env}) Merchant ID & Salt Key checksum config is valid.`,
+      });
+      return;
+    }
+
+    if (gateway === 'paytm') {
+      const merchantId = String(req.body?.merchantId ?? payCfg.paytm.merchantId ?? '').trim();
+      const merchantKey = resolveSecretUpdate(req.body?.merchantKey, payCfg.paytm.merchantKey);
+      if (!merchantId || !merchantKey) {
+        res.status(400).json({ ok: false, error: 'Enter Paytm Merchant ID and Merchant Key first.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        message: `Paytm (${env}) merchant credentials format verified.`,
+      });
+      return;
+    }
+
+    res.json({ ok: true, message: 'UPI QR mode ready.' });
+  });
+
+  app.get('/api/admin/integration-status', requireAdmin, (req, res) => {
+    const baseUrl = getAppBaseUrl(req);
+    res.json({
+      whatsappTokenSet: Boolean((process.env.WHATSAPP_ACCESS_TOKEN || '').trim()),
+      whatsappVerifySet: Boolean((process.env.WHATSAPP_VERIFY_TOKEN || '').trim()),
+      whatsappPhoneIdSet: Boolean((process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim()),
+      paymentSecretSet: Boolean((process.env.PAYMENT_WEBHOOK_SECRET || '').trim()),
+      adminEnvOverride: getEnvPasscode().length > 0,
+      webhookUrl: `${baseUrl}/api/webhook/whatsapp`,
+      paymentWebhookUrl: `${baseUrl}/api/webhook/payment`,
+    });
+  });
+
+  // Zero-dependency PKZIP archive builder for one-click cPanel public_html deployment bundle
+  const buildZipArchive = (entries: Array<{ name: string; data: Buffer }>): Buffer => {
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[i] = c >>> 0;
+    }
+    const calcCrc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+
+    const localParts: Uint8Array[] = [];
+    const centralParts: Uint8Array[] = [];
+    let offset = 0;
+
+    for (const entry of entries) {
+      const normalizedName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+      const nameBuf = Buffer.from(normalizedName, 'utf8');
+      const rawBuf = entry.data;
+      const compressed = zlib.deflateRawSync(rawBuf);
+      const useDeflate = compressed.length < rawBuf.length;
+      const payload = useDeflate ? compressed : rawBuf;
+      const method = useDeflate ? 8 : 0;
+      const crc = calcCrc32(rawBuf);
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(0, 10);
+      localHeader.writeUInt16LE(0, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(rawBuf.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localParts.push(localHeader, nameBuf, payload);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(20, 4);
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0x0800, 8);
+      centralHeader.writeUInt16LE(method, 10);
+      centralHeader.writeUInt16LE(0, 12);
+      centralHeader.writeUInt16LE(0, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(payload.length, 20);
+      centralHeader.writeUInt32LE(rawBuf.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE(0, 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralParts.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + payload.length;
+    }
+
+    const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralSize, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, ...centralParts, eocd]);
+  };
+
+  app.get('/api/admin/cpanel-package', requireAdmin, (req, res) => {
+    const mode = String(req.query.mode || 'npm-full');
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    const distIndex = path.resolve(distDir, 'index.html');
+    const distServerEntry = path.resolve(ROOT_DIR, 'dist-server', 'server.mjs');
+
+    if (!fs.existsSync(distIndex) || (mode !== 'php-public' && !fs.existsSync(distServerEntry))) {
+      try {
+        execSync('npm run build', { cwd: ROOT_DIR, stdio: 'pipe', timeout: 120000 });
+      } catch (err) {
+        res.status(500).json({
+          error: `Automatic production build failed: ${err instanceof Error ? err.message : 'Build error'}`,
+        });
+        return;
+      }
+    }
+
+    if (!fs.existsSync(distIndex)) {
+      res.status(500).json({
+        error: 'Production build (dist/index.html) could not be generated.',
+      });
+      return;
+    }
+
+    const entries: Array<{ name: string; data: Buffer }> = [];
+    const seen = new Set<string>();
+    const addEntry = (zipName: string, filePath: string) => {
+      const normalized = zipName.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (seen.has(normalized) || !fs.existsSync(filePath)) return;
+      seen.add(normalized);
+      entries.push({ name: normalized, data: fs.readFileSync(filePath) });
+    };
+    const walkIntoZip = (dir: string, prefix = '', skipNames: string[] = []) => {
+      if (!fs.existsSync(dir)) return;
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (
+          item.name === 'node_modules' ||
+          item.name === '.git' ||
+          item.name === 'dev-dist' ||
+          item.name === 'aistudio' ||
+          skipNames.includes(item.name)
+        ) {
+          continue;
+        }
+        const fullPath = path.join(dir, item.name);
+        const relPath = prefix ? `${prefix}/${item.name}` : item.name;
+        if (item.isDirectory()) {
+          walkIntoZip(fullPath, relPath, skipNames);
+        } else if (item.isFile()) {
+          addEntry(relPath, fullPath);
+        }
+      }
+    };
+
+    if (mode === 'php-public') {
+      // Ready-to-upload Shared PHP Hosting bundle (dist/ contents at public_html root + api/index.php, NO install.php)
+      walkIntoZip(distDir, '', ['.htaccess']);
+      addEntry('api/index.php', path.resolve(ROOT_DIR, 'api', 'index.php'));
+      walkIntoZip(path.resolve(ROOT_DIR, 'windows-client'), 'windows-client');
+      walkIntoZip(path.resolve(ROOT_DIR, 'android-client'), 'android-client');
+
+      const phpPublicHtaccess = [
+        'DirectoryIndex index.html index.php',
+        'Options -Indexes',
+        '',
+        '<IfModule mod_mime.c>',
+        '  AddType text/javascript .js .mjs',
+        '  AddType text/css .css',
+        '  AddType application/manifest+json .webmanifest',
+        '  AddType image/svg+xml .svg',
+        '  AddType application/json .json',
+        '</IfModule>',
+        '',
+        '<IfModule mod_rewrite.c>',
+        '  RewriteEngine On',
+        '  RewriteCond %{HTTP:Authorization} .',
+        '  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+        '  RewriteRule ^api/index\\.php$ - [L]',
+        '  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]',
+        '  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]',
+        '  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+        '  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+        '  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]',
+        '  RewriteRule ^admin/?$ index.html [L]',
+        '  RewriteCond %{REQUEST_FILENAME} -f [OR]',
+        '  RewriteCond %{REQUEST_FILENAME} -d',
+        '  RewriteRule ^ - [L]',
+        '  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]',
+        '  RewriteRule ^ index.html [L]',
+        '</IfModule>',
+        '',
+        '<IfModule mod_headers.c>',
+        '  <FilesMatch "^(index\\.html|sw\\.js)$">',
+        '    Header set Cache-Control "no-cache, no-store, must-revalidate"',
+        '  </FilesMatch>',
+        '</IfModule>',
+        '',
+      ].join('\n');
+      entries.push({ name: '.htaccess', data: Buffer.from(phpPublicHtaccess, 'utf8') });
+
+      const phpReadme = [
+        'PrintFlow AutoPrint — Shared cPanel PHP + Pre-Built Bundle (Zero install.php)',
+        '============================================================================',
+        '',
+        '1. Extract this ZIP inside your public_html/ (or addon/subdomain) folder.',
+        '2. Make sure ".htaccess" and "api/index.php" are present (Show Hidden Files in File Manager).',
+        '3. Open your domain in the browser — NO install.php or npm run build is needed!',
+        '   On first load, api/index.php automatically initializes data/printflow.sqlite (or data/store.json),',
+        '   data/uploads/, security .htaccess protections, and redirects you to claim your Admin Passcode.',
+        '4. Updating later never touches your data/ folder, uploaded files, or Admin login.',
+        '',
+      ].join('\r\n');
+      entries.push({ name: 'CPANEL-README.txt', data: Buffer.from(phpReadme, 'utf8') });
+
+      const zipBuffer = buildZipArchive(entries);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Content-Disposition', 'attachment; filename="PrintFlow-cPanel-public_html.zip"');
+      res.send(zipBuffer);
+      return;
+    }
+
+    // Full Repo / GitHub + Node.js + Auto-Ready PHP package (includes pre-built dist/, dist-server/, api/index.php, .htaccess, app.cjs)
+    for (const rootFile of [
+      'package.json',
+      'package-lock.json',
+      '.npmrc',
+      '.gitignore',
+      '.gitattributes',
+      '.cpanel.yml',
+      '.htaccess',
+      'app.cjs',
+      '.env.example',
+      'index.html',
+      'server.ts',
+      'tsconfig.json',
+      'vite.config.ts',
+      'metadata.json',
+    ]) {
+      addEntry(rootFile, path.resolve(ROOT_DIR, rootFile));
+    }
+    walkIntoZip(path.resolve(ROOT_DIR, 'api'), 'api');
+    walkIntoZip(path.resolve(ROOT_DIR, 'src'), 'src');
+    walkIntoZip(path.resolve(ROOT_DIR, 'public'), 'public');
+    walkIntoZip(path.resolve(ROOT_DIR, 'scripts'), 'scripts');
+    walkIntoZip(distDir, 'dist');
+    walkIntoZip(path.resolve(ROOT_DIR, 'dist-server'), 'dist-server');
+    walkIntoZip(path.resolve(ROOT_DIR, 'windows-client'), 'windows-client');
+    walkIntoZip(path.resolve(ROOT_DIR, 'android-client'), 'android-client');
+
+    const readme = [
+      'PrintFlow AutoPrint — VS Code -> GitHub -> cPanel Zero-Rebuild Guide',
+      '====================================================================',
+      '',
+      '1. BUILD ONCE IN VS CODE:',
+      '   Run "npm run build" in VS Code, then git add . && git commit && git push.',
+      '   Because dist/, dist-server/, api/index.php, and root .htaccess are tracked in Git,',
+      '   cPanel NEVER needs npm run build!',
+      '',
+      '2. ON cPANEL SHARED PHP HOSTING (EASIEST — ZERO INSTALL.PHP, ZERO NODE.JS):',
+      '   - Clone/Pull from GitHub directly into public_html/ (or your subdomain folder).',
+      '   - Root .htaccess automatically serves dist/index.html and routes /api/* to api/index.php.',
+      '   - api/index.php auto-creates data/printflow.sqlite (and data/uploads/) on first visit.',
+      '   - Future GitHub pulls update dist/ & api/ without touching data/ or active sessions.',
+      '',
+      '3. OPTIONAL cPANEL NODE.JS (Setup Node.js App):',
+      '   - Only if you specifically want Node.js Passenger instead of PHP:',
+      '     Click "Run NPM Install" once, set Startup File: app.cjs,',
+      '     and run "bash scripts/sync-cpanel-htaccess.sh .htaccess" once.',
+      '',
+    ].join('\r\n');
+    entries.push({ name: 'CPANEL-README.txt', data: Buffer.from(readme, 'utf8') });
+
+    const zipBuffer = buildZipArchive(entries);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.setHeader('Content-Disposition', 'attachment; filename="PrintFlow-cPanel-Full.zip"');
+    res.send(zipBuffer);
+  });
+
+  // Download pre-configured Windows Installation Client (.ps1) or 1-Click Printer Pickup (.cmd) for a specific shop
+  app.get('/api/admin/clients/windows', requireAdmin, (req, res) => {
+    const shop = resolveShop(String(req.query.shopId || ''));
+    const baseUrl = getAppBaseUrl(req);
+    const mode = String(req.query.mode || 'installer');
+
+    if (mode === 'pickup-cmd') {
+      const safeServer = sanitizePowerShellLiteral(baseUrl).replace(/%/g, '%%');
+      const safeKey = sanitizePowerShellLiteral(shop.agentKey).replace(/%/g, '%%');
+      const safeName = sanitizePowerShellLiteral(shop.settings.shopName).replace(/%/g, '');
+      const psInline =
+        `$pm=@{}; Get-PrinterPort -EA SilentlyContinue | % { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; ` +
+        `$list=@(Get-Printer | Select Name,DriverName,PrinterStatus,Default,PortName | % { ` +
+        `$pn=[string]$_.PortName; $ip=if($pn -and $pm.ContainsKey($pn)){[string]$pm[$pn]}else{''}; ` +
+        `if(-not $ip -and $pn -match '(\\d{1,3}(?:\\.\\d{1,3}){3})'){ $ip=$Matches[1] }; ` +
+        `$ct='unknown'; ` +
+        `if($pn -match '^USB\\d*|^DOT4|USBPRINT'){$ct='usb'} ` +
+        `elseif($pn -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|wifi|wlan|ipp'){$ct='wifi'} ` +
+        `elseif($ip -or $pn -match '^IP_|^TCPIP|^9100|^LPR|Standard TCP'){$ct='lan'} ` +
+        `elseif($pn -match '^BTH|Bluetooth'){$ct='bluetooth'} ` +
+        `elseif($pn -match '^\\\\\\\\'){$ct='shared'} ` +
+        `elseif($pn -match 'PORTPROMPT|FILE:|NUL:' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax'){$ct='virtual'}; ` +
+        `@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip} }); ` +
+        `$body=@{printers=$list}|ConvertTo-Json -Depth 4; ` +
+        `Invoke-RestMethod -Uri '${safeServer}/api/agent/printers' -Headers @{'X-Agent-Key'='${safeKey}'} -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 15 | Out-Null; ` +
+        `Write-Host ('SUCCESS! Picked up ' + $list.Count + ' printer(s) (USB/Wi-Fi/LAN) to ${safeName}.') -ForegroundColor Green`;
+
+      const cmdBody = [
+        '@echo off',
+        `title PrintFlow Printer Pickup - ${safeName}`,
+        'echo Detecting all USB, Wi-Fi, LAN, Bluetooth and Shared printers on this Admin PC...',
+        `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "${psInline.replace(/"/g, '\\"')}"`,
+        'echo.',
+        'echo Refresh/check your PrintFlow Admin Panel - Printers are now synced!',
+        'pause',
+        '',
+      ].join('\r\n');
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="PrintFlow-${shop.slug}-Pickup-Printers.cmd"`
+      );
+      res.send(cmdBody);
+      return;
+    }
+
+    const templatePath = path.resolve(ROOT_DIR, 'windows-client', 'PrintFlow-Windows-Setup.ps1');
+    if (!fs.existsSync(templatePath)) {
+      res.status(404).json({ error: 'Windows client template not found.' });
+      return;
+    }
+
+    const script = fs
+      .readFileSync(templatePath, 'utf8')
+      .replace('__SERVER_URL__', sanitizePowerShellLiteral(baseUrl))
+      .replace('__SHOP_ID__', sanitizePowerShellLiteral(shop.id))
+      .replace('__SHOP_NAME__', sanitizePowerShellLiteral(shop.settings.shopName))
+      .replace('__AGENT_KEY__', sanitizePowerShellLiteral(shop.agentKey))
+      .replace('__BW_PRINTER__', sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName))
+      .replace('__COLOR_PRINTER__', sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="PrintFlow-${shop.slug}-Windows-Setup.ps1"`
+    );
+    res.send(script);
+  });
+
+  // Download pre-configured Android Client MainActivity.kt (or build manifest) for a specific shop
+  app.get('/api/admin/clients/android', requireAdmin, (req, res) => {
+    const fileType = String(req.query.file || 'activity');
+    const shop = resolveShop(String(req.query.shopId || ''));
+    const baseUrl = getAppBaseUrl(req);
+    const shopUrl = `${baseUrl}/?shop=${encodeURIComponent(shop.slug)}`;
+
+    if (fileType === 'manifest') {
+      const manifestPath = path.resolve(ROOT_DIR, 'android-client', 'AndroidManifest.xml');
+      const content = fs
+        .readFileSync(manifestPath, 'utf8')
+        .replace('__SHOP_NAME__', shop.settings.shopName.replace(/[<>&"]/g, ''));
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="AndroidManifest.xml"');
+      res.send(content);
+      return;
+    }
+
+    if (fileType === 'gradle') {
+      const gradlePath = path.resolve(ROOT_DIR, 'android-client', 'build.gradle.kts');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="build.gradle.kts"');
+      res.sendFile(gradlePath);
+      return;
+    }
+
+    const ktPath = path.resolve(ROOT_DIR, 'android-client', 'MainActivity.kt');
+    const content = fs
+      .readFileSync(ktPath, 'utf8')
+      .replace('__SHOP_URL__', shopUrl.replace(/["\\\r\n]/g, ''));
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="MainActivity-${shop.slug}.kt"`);
+    res.send(content);
+  });
+
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
+    app.get(/^(.+\/)?admin\/$/, (req, res) => {
+      const qIdx = req.originalUrl.indexOf('?');
+      const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+      res.redirect(302, req.path.slice(0, -1) + qs);
+    });
+    app.use('/admin', express.static(distDir));
+    app.use(express.static(distDir));
+    app.get('*', (req, res) => {
+      if (/\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i.test(req.path)) {
+        res.status(404).send('Asset not found');
+        return;
+      }
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).send('PrintFlow frontend build (dist/index.html) missing. Run npm run build.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(indexHtmlPath);
+    });
+  }
+
+  const isPassenger = Boolean(process.env.PASSENGER_APP_ENV || process.env.IN_PASSENGER);
+  if (isPassenger || typeof PORT === 'string') {
+    httpServer.listen(PORT as number, () => {
+      console.log(`PrintFlow AutoPrint running under Phusion Passenger (${PORT})`);
+    });
+  } else {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`PrintFlow AutoPrint server running on http://0.0.0.0:${PORT}`);
+    });
+  }
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

@@ -1,0 +1,6 @@
+---
+deployment:
+  tasks:
+    - /bin/mkdir -p data/uploads tmp
+    - /bin/chmod 755 api data data/uploads || true
+    - /bin/touch tmp/restart.txt
