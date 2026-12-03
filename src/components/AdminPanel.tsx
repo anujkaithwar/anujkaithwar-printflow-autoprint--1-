@@ -3524,18 +3524,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <ol className="text-xs text-slate-600 space-y-1.5 list-decimal list-inside">
                 <li>
                   {lang === 'hi'
-                    ? 'नीचे से "Admin PC Software (.cmd)" डाउनलोड करें।'
-                    : 'Download the 1-Click "Admin PC Software (.cmd)" installer below.'}
+                    ? 'नीचे से "Admin PC Software (.exe)" डाउनलोड करें।'
+                    : 'Download the "Admin PC Software (.exe)" Windows executable below.'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'अपने काउंटर Windows PC पर फ़ाइल पर Double-Click करें (यदि Windows SmartScreen पूछे तो More Info → Run Anyway दबाएं)।'
-                    : 'Double-click the .cmd file on your Windows Counter PC (if SmartScreen prompts, click More Info → Run Anyway).'}
+                    ? 'अपने काउंटर Windows PC पर `.exe` फ़ाइल पर Double-Click करें (यदि SmartScreen पूछे तो More Info → Run Anyway दबाएं)।'
+                    : 'Double-click the .exe file on your Windows Counter PC (if SmartScreen prompts, click More Info → Run Anyway).'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा।'
-                    : 'The desktop window & system tray icon will open, sync your printers, and start live auto-printing.'}
+                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा और Desktop .exe ऐप इंस्टॉल हो जाएगा।'
+                    : 'It compiles/launches the desktop app, syncs all local printers, creates Desktop .exe shortcuts, and starts live auto-printing.'}
                 </li>
               </ol>
 
@@ -3544,8 +3544,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="button"
                   onClick={() =>
                     void downloadProtectedFile(
-                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software`,
-                      `PrintFlow-${editingShop.slug}-Admin-PC-Software.cmd`
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=exe`,
+                      `PrintFlow-${editingShop.slug}-Admin-PC-Software.exe`
                     )
                   }
                   className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer"
@@ -3553,12 +3553,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <Download className="w-4 h-4" />
                   <span>
                     {lang === 'hi'
-                      ? `1-Click Admin PC Software (.cmd) डाउनलोड करें — ${editingShop.slug}`
-                      : `Download Admin PC Software (1-Click .cmd) — ${editingShop.slug}`}
+                      ? `Admin PC Software (.exe) डाउनलोड करें — ${editingShop.slug}`
+                      : `Download Admin PC Software (.exe) — ${editingShop.slug}`}
                   </span>
                 </button>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadProtectedFile(
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software`,
+                        `PrintFlow-${editingShop.slug}-Admin-PC-Software.cmd`
+                      )
+                    }
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{lang === 'hi' ? 'Installer (.cmd)' : '1-Click (.cmd)'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -3567,10 +3580,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         `PrintFlow-${editingShop.slug}-Admin-PC-Software.ps1`
                       )
                     }
-                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{lang === 'hi' ? 'GUI Setup (.ps1)' : 'GUI Installer (.ps1)'}</span>
+                    <span>{lang === 'hi' ? 'GUI (.ps1)' : 'GUI (.ps1)'}</span>
                   </button>
                   <button
                     type="button"
@@ -3583,7 +3596,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{lang === 'hi' ? 'CLI Agent (.ps1)' : 'Headless Agent (.ps1)'}</span>
+                    <span>{lang === 'hi' ? 'CLI Agent (.ps1)' : 'Agent (.ps1)'}</span>
                   </button>
                 </div>
 

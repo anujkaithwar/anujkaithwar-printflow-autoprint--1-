@@ -584,7 +584,56 @@ try { $psWorker.Stop(); $psWorker.Dispose(); $rs.Close(); $rs.Dispose() } catch 
 $AppScriptPath = Join-Path $InstallDir "PrintFlow-Admin-PC-App.ps1"
 $AppScript | Set-Content -Path $AppScriptPath -Encoding UTF8
 
-# Launcher .cmd (opens GUI cleanly without console window flash)
+# Compile native PrintFlowAdmin.exe using built-in Windows .NET csc.exe (zero console flash)
+$ExeOutPath = Join-Path $InstallDir "PrintFlowAdmin.exe"
+$CscExe = @(
+  "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+  "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+$ExeBuilt = $false
+if ($CscExe) {
+  try {
+    $CsSource = @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+static class Program {
+  [STAThread]
+  static void Main() {
+    bool createdNew;
+    using (var mutex = new Mutex(true, "Global\\PrintFlowAdminPC_$ShopId", out createdNew)) {
+      string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrintFlowAdminPC");
+      string ps1 = Path.Combine(dir, "PrintFlow-Admin-PC-App.ps1");
+      if (!File.Exists(ps1)) return;
+      var psi = new ProcessStartInfo {
+        FileName = "powershell.exe",
+        Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"",
+        WorkingDirectory = dir,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        WindowStyle = ProcessWindowStyle.Hidden
+      };
+      Process.Start(psi);
+    }
+  }
+}
+"@
+    $CsPath = Join-Path $InstallDir "PrintFlowAdmin.cs"
+    $CsSource | Set-Content -Path $CsPath -Encoding UTF8
+    $null = & $CscExe /nologo /target:winexe /out:"$ExeOutPath" "$CsPath" 2>&1
+    if (Test-Path $ExeOutPath) {
+      $ExeBuilt = $true
+      Write-Host "Built native Windows executable: $ExeOutPath" -ForegroundColor Green
+    }
+  } catch {
+    Write-Host "Note: Native .exe compile skipped ($($_.Exception.Message)); using PowerShell launcher." -ForegroundColor DarkYellow
+  }
+}
+
+# Launcher .cmd (fallback)
 $LauncherCmdPath = Join-Path $InstallDir "Launch-PrintFlow-Admin-PC.cmd"
 "@echo off`r`nstart `"`" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"`r`n" | Set-Content -Path $LauncherCmdPath -Encoding ASCII
 
@@ -594,9 +643,15 @@ $WshShell = New-Object -ComObject WScript.Shell
 
 $PcAppShortcutPath = Join-Path $DesktopPath "PrintFlow Admin PC Software ($ShopName).lnk"
 $Sc1 = $WshShell.CreateShortcut($PcAppShortcutPath)
-$Sc1.TargetPath = "powershell.exe"
-$Sc1.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`""
+if ($ExeBuilt) {
+  $Sc1.TargetPath = $ExeOutPath
+  $Sc1.Arguments = ""
+} else {
+  $Sc1.TargetPath = "powershell.exe"
+  $Sc1.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`""
+}
 $Sc1.WorkingDirectory = $InstallDir
+$Sc1.IconLocation = "$env:SystemRoot\System32\shell32.dll,16"
 $Sc1.Save()
 
 $AdminUrl = "$($ServerUrl.TrimEnd('/'))/admin?windows_app=1&shop=$([uri]::EscapeDataString($ShopId))"
@@ -621,7 +676,8 @@ $Sc2.Save()
 # Auto-register in Windows Startup for seamless counter operations
 try {
   $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-  Set-ItemProperty -Path $RegPath -Name "PrintFlowAdminPC_$ShopId" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`""
+  $StartupCmd = if ($ExeBuilt) { "`"$ExeOutPath`"" } else { "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"" }
+  Set-ItemProperty -Path $RegPath -Name "PrintFlowAdminPC_$ShopId" -Value $StartupCmd
   Write-Host "Registered PrintFlow Admin PC Software to start automatically with Windows." -ForegroundColor Green
 } catch {
   Write-Host "Note: Could not register auto-startup key ($($_.Exception.Message))." -ForegroundColor DarkYellow
@@ -629,9 +685,14 @@ try {
 
 Write-Host "`nInstalled PrintFlow Admin PC Software cleanly!" -ForegroundColor Green
 Write-Host "Install Folder      : $InstallDir"
+if ($ExeBuilt) { Write-Host "Executable App      : $ExeOutPath" }
 Write-Host "Desktop PC Software : $PcAppShortcutPath"
 Write-Host "Desktop Web Admin   : $WebShortcutPath"
 Write-Host "`nLaunching PrintFlow Admin PC Software window now..." -ForegroundColor Cyan
 
-Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"" -WorkingDirectory $InstallDir
+if ($ExeBuilt) {
+  Start-Process -FilePath $ExeOutPath -WorkingDirectory $InstallDir
+} else {
+  Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"" -WorkingDirectory $InstallDir
+}
 Start-Sleep -Seconds 2

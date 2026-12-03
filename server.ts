@@ -4206,7 +4206,7 @@ async function startServer() {
       return;
     }
 
-    if (mode === 'pc-software' || mode === 'pc-software-ps1') {
+    if (mode === 'exe' || mode === 'pc-software-exe' || mode === 'pc-software' || mode === 'pc-software-ps1') {
       const guiTemplatePath = path.resolve(
         ROOT_DIR,
         'windows-client',
@@ -4224,6 +4224,30 @@ async function startServer() {
         .replace('__AGENT_KEY__', () => sanitizePowerShellLiteral(shop.agentKey))
         .replace('__BW_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName))
         .replace('__COLOR_PRINTER__', () => sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
+
+      if (mode === 'exe' || mode === 'pc-software-exe') {
+        const stubExePath = path.resolve(
+          ROOT_DIR,
+          'windows-client',
+          'PrintFlow-Admin-Launcher.exe'
+        );
+        if (!fs.existsSync(stubExePath)) {
+          res.status(404).json({ error: 'Windows .exe stub binary not found.' });
+          return;
+        }
+        const stubBuf = fs.readFileSync(stubExePath);
+        const overlayBuf = Buffer.from(`\r\n#__PRINTFLOW_PS1_START__\r\n${guiScript}`, 'utf8');
+        const exeBuf = Buffer.concat([stubBuf, overlayBuf]);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'application/vnd.microsoft.portable-executable');
+        res.setHeader('Content-Length', String(exeBuf.length));
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="PrintFlow-${shop.slug}-Admin-PC-Software.exe"`
+        );
+        res.send(exeBuf);
+        return;
+      }
 
       if (mode === 'pc-software-ps1') {
         res.setHeader('X-Content-Type-Options', 'nosniff');

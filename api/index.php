@@ -3369,7 +3369,7 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
         exit;
     }
 
-    if ($mode === 'pc-software' || $mode === 'pc-software-ps1') {
+    if ($mode === 'exe' || $mode === 'pc-software-exe' || $mode === 'pc-software' || $mode === 'pc-software-ps1') {
         $guiTplPath = BASE_DIR . '/windows-client/PrintFlow-Admin-PC-Software.ps1';
         if (!file_exists($guiTplPath)) {
             sendJson(['error' => 'Admin PC Software template not found.'], 404);
@@ -3386,6 +3386,19 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
             ],
             (string) file_get_contents($guiTplPath)
         );
+        if ($mode === 'exe' || $mode === 'pc-software-exe') {
+            $stubExePath = BASE_DIR . '/windows-client/PrintFlow-Admin-Launcher.exe';
+            if (!file_exists($stubExePath)) {
+                sendJson(['error' => 'Windows .exe stub binary not found.'], 404);
+            }
+            $exeBytes = ((string) file_get_contents($stubExePath)) . "\r\n#__PRINTFLOW_PS1_START__\r\n" . $guiScript;
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Type: application/vnd.microsoft.portable-executable');
+            header('Content-Length: ' . strlen($exeBytes));
+            header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Admin-PC-Software.exe"');
+            echo $exeBytes;
+            exit;
+        }
         if ($mode === 'pc-software-ps1') {
             header('X-Content-Type-Options: nosniff');
             header('Content-Type: text/plain; charset=utf-8');
@@ -3409,7 +3422,7 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
             $guiScript,
         ]);
         header('X-Content-Type-Options: nosniff');
-        header('Content-Type', 'text/plain; charset=utf-8');
+        header('Content-Type: text/plain; charset=utf-8');
         header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Admin-PC-Software.cmd"');
         echo $cmdWrapper;
         exit;

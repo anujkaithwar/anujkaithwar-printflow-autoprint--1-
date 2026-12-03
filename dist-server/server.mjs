@@ -3497,7 +3497,7 @@ File: ${filename}`;
       res.send(cmdBody);
       return;
     }
-    if (mode === "pc-software" || mode === "pc-software-ps1") {
+    if (mode === "exe" || mode === "pc-software-exe" || mode === "pc-software" || mode === "pc-software-ps1") {
       const guiTemplatePath = path.resolve(
         ROOT_DIR,
         "windows-client",
@@ -3508,6 +3508,31 @@ File: ${filename}`;
         return;
       }
       const guiScript = fs.readFileSync(guiTemplatePath, "utf8").replace("__SERVER_URL__", () => sanitizePowerShellLiteral(baseUrl)).replace("__SHOP_ID__", () => sanitizePowerShellLiteral(shop.id)).replace("__SHOP_NAME__", () => sanitizePowerShellLiteral(shop.settings.shopName)).replace("__AGENT_KEY__", () => sanitizePowerShellLiteral(shop.agentKey)).replace("__BW_PRINTER__", () => sanitizePowerShellLiteral(shop.settings.printers.bwPrinterName)).replace("__COLOR_PRINTER__", () => sanitizePowerShellLiteral(shop.settings.printers.colorPrinterName));
+      if (mode === "exe" || mode === "pc-software-exe") {
+        const stubExePath = path.resolve(
+          ROOT_DIR,
+          "windows-client",
+          "PrintFlow-Admin-Launcher.exe"
+        );
+        if (!fs.existsSync(stubExePath)) {
+          res.status(404).json({ error: "Windows .exe stub binary not found." });
+          return;
+        }
+        const stubBuf = fs.readFileSync(stubExePath);
+        const overlayBuf = Buffer.from(`\r
+#__PRINTFLOW_PS1_START__\r
+${guiScript}`, "utf8");
+        const exeBuf = Buffer.concat([stubBuf, overlayBuf]);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Content-Type", "application/vnd.microsoft.portable-executable");
+        res.setHeader("Content-Length", String(exeBuf.length));
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="PrintFlow-${shop.slug}-Admin-PC-Software.exe"`
+        );
+        res.send(exeBuf);
+        return;
+      }
       if (mode === "pc-software-ps1") {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
