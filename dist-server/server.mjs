@@ -3386,7 +3386,7 @@ File: ${filename}`;
         "</IfModule>",
         "",
         "<IfModule mod_headers.c>",
-        '  <FilesMatch "^(index\\.html|sw\\.js)$">',
+        '  <FilesMatch "^(index\\.html|sw\\.js|registerSW\\.js)$">',
         '    Header set Cache-Control "no-cache, no-store, must-revalidate"',
         "  </FilesMatch>",
         "</IfModule>",
@@ -3626,8 +3626,15 @@ ${guiScript}`, "utf8");
       const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : "";
       res.redirect(302, req.path.slice(0, -1) + qs);
     });
-    app.use("/admin", express.static(distDir));
-    app.use(express.static(distDir));
+    const staticOpts = {
+      setHeaders: (res, filePath) => {
+        if (/(?:index\.html|sw\.js|registerSW\.js)$/i.test(filePath)) {
+          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        }
+      }
+    };
+    app.use("/admin", express.static(distDir, staticOpts));
+    app.use(express.static(distDir, staticOpts));
     app.get("*", (req, res) => {
       if (/\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i.test(req.path)) {
         res.status(404).send("Asset not found");

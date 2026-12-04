@@ -5,8 +5,28 @@ import App from './App.tsx';
 import './index.css';
 
 try {
+  if ('serviceWorker' in navigator) {
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (refreshing) return;
+      try {
+        if (sessionStorage.getItem('pf_sw_reloaded_v1') === '1') return;
+        sessionStorage.setItem('pf_sw_reloaded_v1', '1');
+      } catch {
+        // Ignore sessionStorage errors
+      }
+      refreshing = true;
+      window.location.reload();
+    });
+  }
+
   registerSW({
     immediate: true,
+    onRegisteredSW(_swUrl, registration) {
+      if (registration) {
+        registration.update().catch(() => {});
+      }
+    },
     onRegisterError() {
       // Ignore Service Worker failures on non-HTTPS or restricted cPanel environments
     },

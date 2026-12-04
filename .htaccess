@@ -53,7 +53,7 @@ Options -Indexes
 </IfModule>
 
 <IfModule mod_headers.c>
-  <FilesMatch "^(index\.html|sw\.js)$">
+  <FilesMatch "^(index\.html|sw\.js|registerSW\.js)$">
     Header set Cache-Control "no-cache, no-store, must-revalidate"
   </FilesMatch>
 </IfModule>
