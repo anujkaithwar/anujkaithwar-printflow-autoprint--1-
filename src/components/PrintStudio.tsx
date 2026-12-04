@@ -362,7 +362,6 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       try {
         frame.contentWindow?.focus();
         frame.contentWindow?.print();
-        void confirmBrowserPrinted(activeJob.id, 'printing', 'Opened browser print dialog automatically');
       } catch {
         // Ignore if popup/print blocked by mobile browser
       }
@@ -1000,26 +999,6 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
-  async function confirmBrowserPrinted(
-    jobId: string,
-    status: 'printing' | 'completed',
-    message?: string
-  ) {
-    try {
-      const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/browser-printed`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, message }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.job) setActiveJob(data.job);
-      }
-    } catch {
-      // Ignore confirmation error
-    }
-  }
-
   function handlePrintDocument() {
     if (!activeJob) return;
     const isImageOrPdf =
@@ -1028,18 +1007,12 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       try {
         printFrameRef.current.contentWindow.focus();
         printFrameRef.current.contentWindow.print();
-        if (activeJob.paymentStatus === 'paid') {
-          void confirmBrowserPrinted(activeJob.id, 'completed', 'Printed from device browser');
-        }
         return;
       } catch {
         // Fallback to standard page print
       }
     }
     window.print();
-    if (activeJob.paymentStatus === 'paid') {
-      void confirmBrowserPrinted(activeJob.id, 'completed', 'Printed from device browser');
-    }
   }
 
   async function handleDownloadReceiptPdf() {
@@ -2266,6 +2239,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   ippEndpointPreview={config.printers.ippEndpointPreview}
                   onStatusUpdate={(updatedJob) => setActiveJob(updatedJob)}
                 />
+
+                {activeJob.printStatus !== 'completed' && activeJob.printStatus !== 'cancelled' && (
+                  <p className="text-[11px] text-slate-500 text-center">
+                    {lang === 'hi'
+                      ? 'प्रिंट कतार की स्थिति केवल शॉप ओनर / एडमिन या काउंटर प्रिंटर द्वारा अपडेट की जाती है।'
+                      : 'Print status is updated exclusively by the Shop Owner / Admin or counter printer.'}
+                  </p>
+                )}
 
                 {activeJob.utrNumber && (
                   <p className="text-[11px] text-slate-500 font-mono text-center">

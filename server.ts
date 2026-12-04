@@ -2616,7 +2616,7 @@ async function startServer() {
     res.json({ verified: true, job: sanitizeJobForPublic(job) });
   });
 
-  app.post('/api/jobs/:id/browser-printed', (req, res) => {
+  app.post('/api/jobs/:id/browser-printed', requireAdmin, (req, res) => {
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Print job not found.' });
@@ -3678,8 +3678,9 @@ async function startServer() {
       triggerAutoPrintPipeline(job.id);
     } else if (action === 'mark_completed') {
       const stageRaw = String(req.body?.stage || '');
+      const wasCompleted = job.printStatus === 'completed';
       job.printStatus = 'completed';
-      job.printedAt = new Date().toISOString();
+      job.printedAt = job.printedAt || new Date().toISOString();
       job.dispatchStage = stageRaw === 'printed_by_browser' ? 'printed_by_browser' : 'printed_by_pc';
       job.dispatchMessage =
         String(req.body?.message || '').trim().slice(0, 220) ||
@@ -3687,11 +3688,69 @@ async function startServer() {
           ? 'Printed via Counter Browser Auto-Print'
           : 'Marked printed by Admin');
       job.lastPrinterError = undefined;
+      if (!wasCompleted) {
+        const sheetsUsed =
+          job.options.sides === 'double'
+            ? Math.ceil((job.printablePages * job.options.copies) / 2)
+            : job.printablePages * job.options.copies;
+        shop.settings.printers.paperTrayRemaining = Math.max(
+          0,
+          shop.settings.printers.paperTrayRemaining - sheetsUsed
+        );
+      }
       awardLoyaltyPointsForJob(job);
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    } else if (action === 'set_status') {
+      const nextStatus = String(req.body?.status || '').trim();
+      const allowedStatuses = ['queued', 'printing', 'completed', 'error', 'cancelled'];
+      if (!allowedStatuses.includes(nextStatus)) {
+        res.status(400).json({ error: 'Invalid target print status.' });
+        return;
+      }
+      const msgRaw = String(req.body?.message || '').trim().slice(0, 220);
+      const wasCompleted = job.printStatus === 'completed';
+      job.printStatus = nextStatus as PrintJob['printStatus'];
+      if (nextStatus === 'queued') {
+        const pcOnline = isShopPcAgentOnline(shop);
+        job.dispatchStage = pcOnline ? 'waiting_for_pc' : 'awaiting_payment';
+        if (job.paymentStatus === 'paid' && !pcOnline) {
+          job.dispatchStage = 'not_sent_pc_offline';
+        }
+        job.dispatchMessage = msgRaw || 'Moved to print queue by Admin / Shop Owner';
+        job.lastPrinterError = undefined;
+      } else if (nextStatus === 'printing') {
+        job.dispatchStage = 'sent_to_pc';
+        job.dispatchMessage = msgRaw || 'Marked as printing by Admin / Shop Owner';
+        job.lastPrinterError = undefined;
+      } else if (nextStatus === 'completed') {
+        job.printedAt = job.printedAt || new Date().toISOString();
+        job.dispatchStage = 'printed_by_pc';
+        job.dispatchMessage = msgRaw || 'Marked completed by Admin / Shop Owner';
+        job.lastPrinterError = undefined;
+        if (!wasCompleted) {
+          const sheetsUsed =
+            job.options.sides === 'double'
+              ? Math.ceil((job.printablePages * job.options.copies) / 2)
+              : job.printablePages * job.options.copies;
+          shop.settings.printers.paperTrayRemaining = Math.max(
+            0,
+            shop.settings.printers.paperTrayRemaining - sheetsUsed
+          );
+        }
+        awardLoyaltyPointsForJob(job);
+      } else if (nextStatus === 'error') {
+        job.dispatchStage = 'dispatch_failed';
+        job.dispatchMessage = msgRaw || 'Marked printer error by Admin / Shop Owner';
+        job.lastPrinterError = msgRaw || 'Marked failed by Admin / Shop Owner';
+      } else if (nextStatus === 'cancelled') {
+        job.dispatchMessage = msgRaw || 'Cancelled by Admin / Shop Owner';
+      }
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
     } else if (action === 'cancel') {
       job.printStatus = 'cancelled';
+      job.dispatchMessage = 'Cancelled by Admin / Shop Owner';
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
     } else {

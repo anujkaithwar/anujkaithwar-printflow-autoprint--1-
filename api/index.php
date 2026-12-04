@@ -2210,8 +2210,9 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     sendJson(['verified' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
 }
 
-// 12b. Browser Print Confirmation (PrintStudio / Kiosk / Counter Browser)
+// 12b. Browser Print Confirmation (Admin / Shop Owner Counter Browser only)
 if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method === 'POST') {
+    requireAdmin();
     $jobId = $m[1];
     $jobIdx = -1;
     foreach ($state['jobs'] as $idx => $j) {
@@ -3248,17 +3249,85 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         completeAutoPrintPhp($state, $jobIdx);
     } elseif ($action === 'mark_completed') {
         $stageRaw = (string) ($body['stage'] ?? '');
+        $wasCompleted = (($state['jobs'][$jobIdx]['printStatus'] ?? '') === 'completed');
         $state['jobs'][$jobIdx]['printStatus'] = 'completed';
-        $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+        if (empty($state['jobs'][$jobIdx]['printedAt'])) {
+            $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+        }
         $state['jobs'][$jobIdx]['dispatchStage'] = $stageRaw === 'printed_by_browser' ? 'printed_by_browser' : 'printed_by_pc';
         $msgRaw = trim((string) ($body['message'] ?? ''));
         $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== ''
             ? substr($msgRaw, 0, 220)
             : ($stageRaw === 'printed_by_browser' ? 'Printed via Counter Browser Auto-Print' : 'Marked printed by Admin');
         unset($state['jobs'][$jobIdx]['lastPrinterError']);
+        if (!$wasCompleted) {
+            $pages = (int) ($state['jobs'][$jobIdx]['printablePages'] ?? 1);
+            $copies = max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
+            $sheets = (($state['jobs'][$jobIdx]['options']['sides'] ?? 'single') === 'double')
+                ? (int) ceil(($pages * $copies) / 2)
+                : ($pages * $copies);
+            foreach ($state['shops'] as $sIdx => $sh) {
+                if (($sh['id'] ?? '') === ($state['jobs'][$jobIdx]['shopId'] ?? '')) {
+                    $curr = (int) ($sh['settings']['printers']['paperTrayRemaining'] ?? 0);
+                    $state['shops'][$sIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $curr - $sheets);
+                    break;
+                }
+            }
+        }
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+    } elseif ($action === 'set_status') {
+        $nextStatus = trim((string) ($body['status'] ?? ''));
+        $allowedStatuses = ['queued', 'printing', 'completed', 'error', 'cancelled'];
+        if (!in_array($nextStatus, $allowedStatuses, true)) {
+            sendJson(['error' => 'Invalid target print status.'], 400);
+        }
+        $msgRaw = substr(trim((string) ($body['message'] ?? '')), 0, 220);
+        $wasCompleted = (($state['jobs'][$jobIdx]['printStatus'] ?? '') === 'completed');
+        $state['jobs'][$jobIdx]['printStatus'] = $nextStatus;
+        if ($nextStatus === 'queued') {
+            $pcOnline = isPcAgentOnline($shop);
+            $paid = (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid');
+            $state['jobs'][$jobIdx]['dispatchStage'] = $pcOnline
+                ? 'waiting_for_pc'
+                : ($paid ? 'not_sent_pc_offline' : 'awaiting_payment');
+            $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Moved to print queue by Admin / Shop Owner';
+            unset($state['jobs'][$jobIdx]['lastPrinterError']);
+        } elseif ($nextStatus === 'printing') {
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'sent_to_pc';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Marked as printing by Admin / Shop Owner';
+            unset($state['jobs'][$jobIdx]['lastPrinterError']);
+        } elseif ($nextStatus === 'completed') {
+            if (empty($state['jobs'][$jobIdx]['printedAt'])) {
+                $state['jobs'][$jobIdx]['printedAt'] = gmdate('c');
+            }
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'printed_by_pc';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Marked completed by Admin / Shop Owner';
+            unset($state['jobs'][$jobIdx]['lastPrinterError']);
+            if (!$wasCompleted) {
+                $pages = (int) ($state['jobs'][$jobIdx]['printablePages'] ?? 1);
+                $copies = max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
+                $sheets = (($state['jobs'][$jobIdx]['options']['sides'] ?? 'single') === 'double')
+                    ? (int) ceil(($pages * $copies) / 2)
+                    : ($pages * $copies);
+                foreach ($state['shops'] as $sIdx => $sh) {
+                    if (($sh['id'] ?? '') === ($state['jobs'][$jobIdx]['shopId'] ?? '')) {
+                        $curr = (int) ($sh['settings']['printers']['paperTrayRemaining'] ?? 0);
+                        $state['shops'][$sIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $curr - $sheets);
+                        break;
+                    }
+                }
+            }
+            awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+        } elseif ($nextStatus === 'error') {
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Marked printer error by Admin / Shop Owner';
+            $state['jobs'][$jobIdx]['lastPrinterError'] = $msgRaw !== '' ? $msgRaw : 'Marked failed by Admin / Shop Owner';
+        } elseif ($nextStatus === 'cancelled') {
+            $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Cancelled by Admin / Shop Owner';
+        }
     } elseif ($action === 'cancel') {
         $state['jobs'][$jobIdx]['printStatus'] = 'cancelled';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'Cancelled by Admin / Shop Owner';
     } else {
         sendJson(['error' => 'Unknown admin job action.'], 400);
     }

@@ -97,14 +97,6 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
       try {
         frame.contentWindow?.focus();
         frame.contentWindow?.print();
-        void fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/browser-printed`), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: 'completed',
-            message: 'Printed via Counter Kiosk Auto-Print',
-          }),
-        });
       } catch {
         // Browser blocked silent print if unsupported for this MIME
       }
