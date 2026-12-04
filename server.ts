@@ -1112,6 +1112,20 @@ function getAppBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
+function resolveClientServerUrl(rawOverride: unknown, fallbackUrl: string): string {
+  const raw = typeof rawOverride === 'string' ? rawOverride.trim() : '';
+  if (!raw) return fallbackUrl;
+  const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallbackUrl;
+    const cleanPath = parsed.pathname.replace(/\/admin\/?$/i, '').replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return fallbackUrl;
+  }
+}
+
 async function sendWhatsAppReply(toPhone: string, messageBody: string): Promise<void> {
   const token = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
   const phoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
@@ -3982,7 +3996,30 @@ async function startServer() {
     const distIndex = path.resolve(distDir, 'index.html');
     const distServerEntry = path.resolve(ROOT_DIR, 'dist-server', 'server.mjs');
 
-    if (!fs.existsSync(distIndex) || (mode !== 'php-public' && !fs.existsSync(distServerEntry))) {
+    const getLatestMtimeMs = (targetPath: string): number => {
+      if (!fs.existsSync(targetPath)) return 0;
+      const st = fs.statSync(targetPath);
+      if (st.isFile()) return st.mtimeMs;
+      let latest = st.mtimeMs;
+      for (const item of fs.readdirSync(targetPath, { withFileTypes: true })) {
+        if (item.name === 'node_modules' || item.name === '.git' || item.name === 'aistudio') continue;
+        const m = getLatestMtimeMs(path.join(targetPath, item.name));
+        if (m > latest) latest = m;
+      }
+      return latest;
+    };
+    const distMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
+    const srcMtime = Math.max(
+      getLatestMtimeMs(path.resolve(ROOT_DIR, 'src')),
+      getLatestMtimeMs(path.resolve(ROOT_DIR, 'index.html')),
+      getLatestMtimeMs(path.resolve(ROOT_DIR, 'vite.config.ts'))
+    );
+    const serverOutMtime = fs.existsSync(distServerEntry) ? fs.statSync(distServerEntry).mtimeMs : 0;
+    const serverSrcMtime = getLatestMtimeMs(path.resolve(ROOT_DIR, 'server.ts'));
+    const needsClientBuild = !fs.existsSync(distIndex) || srcMtime > distMtime;
+    const needsServerBuild = mode !== 'php-public' && (!fs.existsSync(distServerEntry) || serverSrcMtime > serverOutMtime);
+
+    if (needsClientBuild || needsServerBuild) {
       try {
         execSync('npm run build', { cwd: ROOT_DIR, stdio: 'pipe', timeout: 120000 });
       } catch (err) {
@@ -4060,6 +4097,7 @@ async function startServer() {
         '  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
         '  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]',
         '  RewriteRule ^admin/?$ index.html [L]',
+        '  RewriteRule ^$ index.html [L]',
         '  RewriteCond %{REQUEST_FILENAME} -f [OR]',
         '  RewriteCond %{REQUEST_FILENAME} -d',
         '  RewriteRule ^ - [L]',
@@ -4161,7 +4199,7 @@ async function startServer() {
   // Download pre-configured Windows Installation Client (.ps1) or 1-Click Printer Pickup (.cmd) for a specific shop
   app.get('/api/admin/clients/windows', requireAdmin, (req, res) => {
     const shop = resolveShop(String(req.query.shopId || ''));
-    const baseUrl = getAppBaseUrl(req);
+    const baseUrl = resolveClientServerUrl(req.query.serverUrl, getAppBaseUrl(req));
     const mode = String(req.query.mode || 'installer');
 
     if (mode === 'pickup-cmd') {

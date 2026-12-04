@@ -22,7 +22,26 @@ Write-Host "==========================================================" -Foregro
 Write-Host "  PrintFlow Admin PC Software — Windows 10/11 Installer" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-if ($ServerUrl -like "__*") { $ServerUrl = Read-Host "Enter PrintFlow Server URL" }
+function Normalize-PrintFlowUrl([string]$raw) {
+  $u = ([string]$raw).Trim()
+  if (-not $u) { return "" }
+  if ($u -notmatch '^https?://') { $u = "https://$u" }
+  $u = $u.TrimEnd('/')
+  $u = $u -replace '/admin/?$', ''
+  return $u.TrimEnd('/')
+}
+
+if ($ServerUrl -like "__*") { $ServerUrl = Read-Host "Enter PrintFlow Website URL (e.g. https://autoprint.upgradenetwork.in)" }
+if ($ServerUrl -match '\.run\.app|ais-dev-|ais-pre-') {
+  Write-Host ""
+  Write-Host "[NOTICE] Embedded Server URL points to Google AI Studio Preview:" -ForegroundColor Yellow
+  Write-Host "         $ServerUrl" -ForegroundColor Yellow
+  $overrideUrl = Read-Host "Enter your live website URL (e.g. https://autoprint.upgradenetwork.in) or press Enter to keep"
+  if (-not [string]::IsNullOrWhiteSpace($overrideUrl)) {
+    $ServerUrl = $overrideUrl
+  }
+}
+$ServerUrl = Normalize-PrintFlowUrl $ServerUrl
 if ($ShopId -like "__*") { $ShopId = Read-Host "Enter Shop ID" }
 if ($AgentKey -like "__*") { $AgentKey = Read-Host "Enter Shop Agent Key" }
 if ($BwPrinter -like "__*") { $BwPrinter = "" }
@@ -35,7 +54,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 $ConfigObj = @{
-  serverUrl = $ServerUrl.TrimEnd('/')
+  serverUrl = $ServerUrl
   shopId = $ShopId
   shopName = $ShopName
   agentKey = $AgentKey
@@ -66,6 +85,9 @@ $shared = [hashtable]::Synchronized(@{
   Running = $true
   AutoPrint = if ($null -ne $cfg.autoPrintEnabled) { [bool]$cfg.autoPrintEnabled } else { $true }
   Connected = $false
+  ServerUrl = [string]$cfg.serverUrl
+  ShopId = [string]$cfg.shopId
+  AgentKey = [string]$cfg.agentKey
   LastSync = "Connecting..."
   PrinterCount = 0
   JobsPrinted = 0
@@ -309,18 +331,22 @@ $workerCode = {
   Push-Log "INFO" "Admin PC Software started on [$pcName] for [$($cfg.shopName)]"
 
   while ($shared.Running) {
+    $activeServer = ([string]$shared.ServerUrl).Trim().TrimEnd('/')
+    $activeShopId = [string]$shared.ShopId
+    $activeKey = [string]$shared.AgentKey
+    $headers = @{ "X-Agent-Key" = $activeKey; "X-PC-Name" = $pcName }
     try {
       if ($shared.SyncNow -or ($tick % 20 -eq 0)) {
         $shared.SyncNow = $false
         $printers = Get-PrinterList
         $shared.PrinterCount = $printers.Count
         $payload = @{ pcName = $pcName; printers = $printers } | ConvertTo-Json -Depth 4
-        Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
-        Push-Log "OK" "Synced $($printers.Count) Windows printer(s) to Admin Panel"
+        Invoke-RestMethod -Uri "$activeServer/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
+        Push-Log "OK" "Synced $($printers.Count) Windows printer(s) to $activeServer"
       }
 
       if ($shared.AutoPrint) {
-        $pendingUrl = "$($cfg.serverUrl)/api/agent/pending?shopId=$([uri]::EscapeDataString($cfg.shopId))&pcName=$([uri]::EscapeDataString($pcName))"
+        $pendingUrl = "$activeServer/api/agent/pending?shopId=$([uri]::EscapeDataString($activeShopId))&pcName=$([uri]::EscapeDataString($pcName))"
         $resp = Invoke-RestMethod -Uri $pendingUrl -Headers $headers -Method Get -TimeoutSec 12
         $shared.Connected = $true
         $shared.LastSync = (Get-Date -Format "HH:mm:ss")
@@ -333,15 +359,15 @@ $workerCode = {
           Push-Log "INFO" "Dispatching $($job.code) ($($job.originalFilename)) -> $targetPrinter"
           try {
             $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) — printing on $targetPrinter..." } | ConvertTo-Json
-            Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $pBody -TimeoutSec 10 | Out-Null
+            Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $pBody -TimeoutSec 10 | Out-Null
 
             $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
             $localFile = Join-Path $TempDir "$($job.id)$safeExt"
-            Invoke-WebRequest -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/file" -Headers $headers -OutFile $localFile -TimeoutSec 60
+            Invoke-WebRequest -Uri "$activeServer/api/agent/jobs/$($job.id)/file" -Headers $headers -OutFile $localFile -TimeoutSec 60
 
             $outcome = Print-JobFile $job $localFile $targetPrinter
             $doneBody = @{ status = "completed"; pcName = $pcName; printerName = $targetPrinter; message = "$outcome ($pcName)" } | ConvertTo-Json
-            Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $doneBody -TimeoutSec 10 | Out-Null
+            Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $doneBody -TimeoutSec 10 | Out-Null
 
             $shared.JobsPrinted = [int]$shared.JobsPrinted + 1
             Push-JobEvent $job.code $job.originalFilename $targetPrinter "Completed" $outcome
@@ -353,20 +379,20 @@ $workerCode = {
             Push-Log "ERR" "Failed $($job.code): $errMsg"
             try {
               $eBody = @{ status = "error"; pcName = $pcName; printerName = $targetPrinter; message = $errMsg } | ConvertTo-Json
-              Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $eBody -TimeoutSec 10 | Out-Null
+              Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $eBody -TimeoutSec 10 | Out-Null
             } catch { }
           }
         }
       } else {
         $hbBody = @{ pcName = $pcName } | ConvertTo-Json
-        Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/heartbeat" -Headers $headers -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 10 | Out-Null
+        Invoke-RestMethod -Uri "$activeServer/api/agent/heartbeat" -Headers $headers -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 10 | Out-Null
         $shared.Connected = $true
         $shared.LastSync = "$(Get-Date -Format 'HH:mm:ss') (Paused)"
       }
     } catch {
       $shared.Connected = $false
       $shared.LastError = [string]$_.Exception.Message
-      Push-Log "WARN" "Connection issue: $($shared.LastError)"
+      Push-Log "WARN" "Connection issue ($activeServer): $($shared.LastError)"
     }
     $tick++
     Start-Sleep -Seconds ([Math]::Max(2, [int]$cfg.pollSeconds))
@@ -458,20 +484,70 @@ $toolPanel.Controls.Add($btnSyncPrinters)
 
 $btnOpenWebAdmin = New-Object System.Windows.Forms.Button
 $btnOpenWebAdmin.Text = "Open Admin Web Console"
-$btnOpenWebAdmin.Size = New-Object System.Drawing.Size(172, 32)
+$btnOpenWebAdmin.Size = New-Object System.Drawing.Size(166, 32)
 $btnOpenWebAdmin.FlatStyle = "Flat"
 $btnOpenWebAdmin.BackColor = [System.Drawing.Color]::FromArgb(219, 234, 254)
 $btnOpenWebAdmin.ForeColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
 $btnOpenWebAdmin.Add_Click({
-  $adminUrl = "$($cfg.serverUrl)/admin?shop=$([uri]::EscapeDataString($cfg.shopId))"
+  $base = ([string]$shared.ServerUrl).Trim().TrimEnd('/')
+  $adminUrl = "$base/admin?shop=$([uri]::EscapeDataString([string]$shared.ShopId))"
   $browser = @("$env:ProgramFiles(x86)\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
   if ($browser) { Start-Process -FilePath $browser -ArgumentList "--app=`"$adminUrl`"" } else { Start-Process $adminUrl }
 })
 $toolPanel.Controls.Add($btnOpenWebAdmin)
 
+$btnServerCfg = New-Object System.Windows.Forms.Button
+$btnServerCfg.Text = "Website URL"
+$btnServerCfg.Size = New-Object System.Drawing.Size(108, 32)
+$btnServerCfg.FlatStyle = "Flat"
+$btnServerCfg.BackColor = [System.Drawing.Color]::FromArgb(254, 249, 195)
+$btnServerCfg.ForeColor = [System.Drawing.Color]::FromArgb(133, 77, 14)
+$btnServerCfg.Add_Click({
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = "PrintFlow Website / Server Settings"
+  $dlg.Size = New-Object System.Drawing.Size(480, 265)
+  $dlg.StartPosition = "CenterParent"
+  $dlg.FormBorderStyle = "FixedDialog"
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+
+  $l1 = New-Object System.Windows.Forms.Label; $l1.Text = "Website URL (e.g. https://autoprint.upgradenetwork.in):"; $l1.Location = New-Object System.Drawing.Point(16, 14); $l1.AutoSize = $true; $dlg.Controls.Add($l1)
+  $tUrl = New-Object System.Windows.Forms.TextBox; $tUrl.Text = [string]$shared.ServerUrl; $tUrl.Location = New-Object System.Drawing.Point(16, 36); $tUrl.Size = New-Object System.Drawing.Size(430, 24); $dlg.Controls.Add($tUrl)
+
+  $l2 = New-Object System.Windows.Forms.Label; $l2.Text = "Shop ID:"; $l2.Location = New-Object System.Drawing.Point(16, 70); $l2.AutoSize = $true; $dlg.Controls.Add($l2)
+  $tShop = New-Object System.Windows.Forms.TextBox; $tShop.Text = [string]$shared.ShopId; $tShop.Location = New-Object System.Drawing.Point(16, 92); $tShop.Size = New-Object System.Drawing.Size(430, 24); $dlg.Controls.Add($tShop)
+
+  $l3 = New-Object System.Windows.Forms.Label; $l3.Text = "Agent Key:"; $l3.Location = New-Object System.Drawing.Point(16, 126); $l3.AutoSize = $true; $dlg.Controls.Add($l3)
+  $tKey = New-Object System.Windows.Forms.TextBox; $tKey.Text = [string]$shared.AgentKey; $tKey.Location = New-Object System.Drawing.Point(16, 148); $tKey.Size = New-Object System.Drawing.Size(430, 24); $dlg.Controls.Add($tKey)
+
+  $btnSave = New-Object System.Windows.Forms.Button; $btnSave.Text = "Save & Reconnect"; $btnSave.Location = New-Object System.Drawing.Point(296, 186); $btnSave.Size = New-Object System.Drawing.Size(150, 30)
+  $btnSave.DialogResult = [System.Windows.Forms.DialogResult]::OK; $dlg.Controls.Add($btnSave)
+  $dlg.AcceptButton = $btnSave
+
+  if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+    $newUrl = ($tUrl.Text).Trim()
+    if ($newUrl -and $newUrl -notmatch '^https?://') { $newUrl = "https://$newUrl" }
+    $newUrl = ($newUrl.TrimEnd('/')) -replace '/admin/?$', ''
+    $newShop = ($tShop.Text).Trim()
+    $newKey = ($tKey.Text).Trim()
+    if ($newUrl) {
+      $shared.ServerUrl = $newUrl
+      if ($newShop) { $shared.ShopId = $newShop }
+      if ($newKey) { $shared.AgentKey = $newKey }
+      $cfg.serverUrl = $shared.ServerUrl
+      $cfg.shopId = $shared.ShopId
+      $cfg.agentKey = $shared.AgentKey
+      $cfg | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding UTF8
+      $shared.SyncNow = $true
+      Enqueue-Log "INFO" "Updated Server URL -> $($shared.ServerUrl)"
+    }
+  }
+})
+$toolPanel.Controls.Add($btnServerCfg)
+
 $btnHideTray = New-Object System.Windows.Forms.Button
 $btnHideTray.Text = "Minimize to Tray"
-$btnHideTray.Size = New-Object System.Drawing.Size(130, 32)
+$btnHideTray.Size = New-Object System.Drawing.Size(124, 32)
 $btnHideTray.FlatStyle = "Flat"
 $btnHideTray.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $btnHideTray.Add_Click({ $form.Hide() })
@@ -552,7 +628,7 @@ $uiTimer.Add_Tick({
     $lblStatusBadge.Text = "  OFFLINE / RETRYING  "
     $lblStatusBadge.BackColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
   }
-  $lblSub.Text = "PC: $pcName  |  Last Sync: $($shared.LastSync)  |  Printers: $($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)"
+  $lblSub.Text = "PC: $pcName  |  $($shared.ServerUrl)  |  Sync: $($shared.LastSync)  |  Printers: $($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)"
 
   $logEntry = $null
   while ($shared.Logs.TryDequeue([ref]$logEntry)) {

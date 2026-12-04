@@ -503,6 +503,28 @@ function getAppBaseUrl(): string
     return $scheme . '://' . $host . $baseSub;
 }
 
+function resolveClientServerUrl(string $rawOverride, string $fallbackUrl): string
+{
+    $raw = trim($rawOverride);
+    if ($raw === '') {
+        return $fallbackUrl;
+    }
+    if (!preg_match('#^https?://#i', $raw)) {
+        $raw = 'https://' . $raw;
+    }
+    $parts = parse_url($raw);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        return $fallbackUrl;
+    }
+    $scheme = strtolower((string) $parts['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        return $fallbackUrl;
+    }
+    $port = isset($parts['port']) ? (':' . (int) $parts['port']) : '';
+    $path = isset($parts['path']) ? preg_replace('#/admin/?$#i', '', rtrim((string) $parts['path'], '/')) : '';
+    return $scheme . '://' . $parts['host'] . $port . ($path ?: '');
+}
+
 function resolveSecretValue($incoming, string $current): string
 {
     if (!is_string($incoming)) {
@@ -3336,7 +3358,7 @@ if ($route === '/api/admin/integration-status' && $method === 'GET') {
 if ($route === '/api/admin/clients/windows' && $method === 'GET') {
     requireAdmin();
     $shop = resolveShop($state, (string) ($_GET['shopId'] ?? ''));
-    $baseUrl = getAppBaseUrl();
+    $baseUrl = resolveClientServerUrl((string) ($_GET['serverUrl'] ?? ''), getAppBaseUrl());
     $mode = (string) ($_GET['mode'] ?? 'installer');
 
     if ($mode === 'pickup-cmd') {
@@ -3523,7 +3545,7 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
     $zip->addFile(BASE_DIR . '/api/index.php', 'api/index.php');
     $addDir(BASE_DIR . '/windows-client', 'windows-client');
     $addDir(BASE_DIR . '/android-client', 'android-client');
-    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
+    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
     $zip->close();
     header('Content-Type: application/zip');
     header('Content-Length: ' . filesize($tmpZip));

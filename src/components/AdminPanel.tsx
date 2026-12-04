@@ -180,6 +180,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return window.localStorage.getItem('printflow_admin_browser_autoprint') === '1';
   });
   const autoPrintedJobsRef = useRef<Set<string>>(new Set());
+  const isPreviewDomain =
+    typeof window !== 'undefined' &&
+    /(?:\.run\.app|localhost|127\.0\.0\.1)/i.test(window.location.hostname);
+  const [targetWebsiteUrl, setTargetWebsiteUrl] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const saved = window.localStorage.getItem('pf_target_website_url') || '';
+    if (saved) return saved;
+    if (!/(?:\.run\.app|localhost|127\.0\.0\.1)/i.test(window.location.hostname)) {
+      return `${window.location.origin}${getAppBasePath()}`;
+    }
+    return '';
+  });
+  const effectiveClientServerUrl = (() => {
+    const raw = targetWebsiteUrl.trim();
+    if (!raw) {
+      return typeof window !== 'undefined' ? `${window.location.origin}${getAppBasePath()}` : '';
+    }
+    const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    return withProto.replace(/\/admin\/?$/i, '').replace(/\/+$/, '');
+  })();
 
   const fetchAuthStatus = useCallback(async (currentToken: string) => {
     try {
@@ -3469,24 +3489,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   : 'Complete Windows Desktop Software pre-configured for this shop. Double-click the 1-click .cmd installer to launch a live GUI window, system tray icon, auto-startup, and silent USB/Wi-Fi/LAN auto-printing.'}
               </p>
 
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5 text-xs">
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-700">
+                    {lang === 'hi'
+                      ? 'लाइव वेबसाइट / सर्वर URL (जिस पर .exe जुड़ेगा)'
+                      : 'Target Website / Server URL (embedded inside .exe)'}
+                  </label>
+                  <input
+                    type="url"
+                    value={targetWebsiteUrl}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTargetWebsiteUrl(val);
+                      try {
+                        window.localStorage.setItem('pf_target_website_url', val);
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    }}
+                    placeholder="https://autoprint.upgradenetwork.in"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  />
+                  {isPreviewDomain && !targetWebsiteUrl.trim() && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-relaxed">
+                      {lang === 'hi'
+                        ? 'आप अभी Google AI Studio प्रीव्यू पर हैं। .exe डाउनलोड करने से पहले ऊपर अपनी लाइव वेबसाइट (जैसे https://autoprint.upgradenetwork.in) लिखें—वरना .exe AI Studio को ही खोलेगा।'
+                        : 'You are currently on AI Studio preview. Enter your live domain (e.g. https://autoprint.upgradenetwork.in) above before downloading the .exe, otherwise it will point to AI Studio.'}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
                   <span className="text-slate-500">Admin URL</span>
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-[11px] text-blue-700 truncate max-w-[200px]">
-                      {`${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`}
+                      {`${effectiveClientServerUrl}/admin?shop=${encodeURIComponent(editingShop.slug)}`}
                     </span>
                     <button
                       type="button"
                       onClick={() =>
                         copyText(
-                          `${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`
+                          `${effectiveClientServerUrl}/admin?shop=${encodeURIComponent(editingShop.slug)}`
                         )
                       }
                       className="text-blue-700 font-semibold cursor-pointer"
                     >
                       {copiedUrl ===
-                      `${window.location.origin}${getAppBasePath()}/admin?shop=${encodeURIComponent(editingShop.slug)}`
+                      `${effectiveClientServerUrl}/admin?shop=${encodeURIComponent(editingShop.slug)}`
                         ? 'Copied'
                         : 'Copy'}
                     </button>
@@ -3534,8 +3584,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा और Desktop .exe ऐप इंस्टॉल हो जाएगा।'
-                    : 'It compiles/launches the desktop app, syncs all local printers, creates Desktop .exe shortcuts, and starts live auto-printing.'}
+                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा और ऐप में "Website URL" बटन से URL कभी भी बदला जा सकता है।'
+                    : 'It launches the desktop app, syncs all local printers, creates Desktop shortcuts, and lets you switch Website URL anytime via the top toolbar.'}
                 </li>
               </ol>
 
@@ -3544,7 +3594,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="button"
                   onClick={() =>
                     void downloadProtectedFile(
-                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=exe`,
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=exe&serverUrl=${encodeURIComponent(effectiveClientServerUrl)}`,
                       `PrintFlow-${editingShop.slug}-Admin-PC-Software.exe`
                     )
                   }
@@ -3563,7 +3613,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     type="button"
                     onClick={() =>
                       void downloadProtectedFile(
-                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software`,
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software&serverUrl=${encodeURIComponent(effectiveClientServerUrl)}`,
                         `PrintFlow-${editingShop.slug}-Admin-PC-Software.cmd`
                       )
                     }
@@ -3576,7 +3626,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     type="button"
                     onClick={() =>
                       void downloadProtectedFile(
-                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software-ps1`,
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pc-software-ps1&serverUrl=${encodeURIComponent(effectiveClientServerUrl)}`,
                         `PrintFlow-${editingShop.slug}-Admin-PC-Software.ps1`
                       )
                     }
@@ -3589,7 +3639,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     type="button"
                     onClick={() =>
                       void downloadProtectedFile(
-                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}`,
+                        `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&serverUrl=${encodeURIComponent(effectiveClientServerUrl)}`,
                         `PrintFlow-${editingShop.slug}-Windows-Setup.ps1`
                       )
                     }
@@ -3604,7 +3654,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="button"
                   onClick={() =>
                     void downloadProtectedFile(
-                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pickup-cmd`,
+                      `/api/admin/clients/windows?shopId=${encodeURIComponent(editingShop.id)}&mode=pickup-cmd&serverUrl=${encodeURIComponent(effectiveClientServerUrl)}`,
                       `PrintFlow-${editingShop.slug}-Pickup-Printers.cmd`
                     )
                   }
@@ -3879,27 +3929,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-1.5 text-xs text-slate-600">
-              <p className="font-semibold text-slate-900">
-                {lang === 'hi'
-                  ? 'VS Code → GitHub → cPanel (एक बार Build, बिना install.php)'
-                  : 'VS Code → GitHub → cPanel Shared PHP Zero-Rebuild Workflow'}
-              </p>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold text-slate-900">
+                  {lang === 'hi'
+                    ? 'cPanel अपलोड और अपडेट चेकलिस्ट (पुराना UI दिखे तो ध्यान दें)'
+                    : 'cPanel Update Checklist (if old UI still appears after upload)'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void (async () => {
+                      try {
+                        if ('serviceWorker' in navigator) {
+                          const regs = await navigator.serviceWorker.getRegistrations();
+                          await Promise.all(regs.map((r) => r.unregister()));
+                        }
+                        if ('caches' in window) {
+                          const keys = await caches.keys();
+                          await Promise.all(keys.map((k) => caches.delete(k)));
+                        }
+                      } catch {
+                        // Ignore cache errors
+                      }
+                      window.location.reload();
+                    })();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{lang === 'hi' ? 'कैश साफ़ करें व Reload करें' : 'Clear SW Cache & Reload'}</span>
+                </button>
+              </div>
               <ol className="list-decimal list-inside space-y-1 leading-relaxed">
                 <li>
                   {lang === 'hi'
-                    ? 'VS Code में एक बार npm run build करके GitHub पर Push करें (dist/, api/index.php और root .htaccess पहले से शामिल रहते हैं)।'
-                    : 'Run npm run build once in VS Code and push to GitHub (dist/, api/index.php, and root .htaccess are tracked automatically).'}
+                    ? 'हमेशा ऊपर से ताज़ा "Shared PHP public_html ZIP" डाउनलोड करें और cPanel File Manager में "Show Hidden Files" ऑन करके Extract करें ताकि नया .htaccess और index.html ओवरराइट हो सके।'
+                    : 'Download the fresh "Shared PHP public_html ZIP" above (from this workspace) and extract it in cPanel File Manager with "Show Hidden Files" enabled so .htaccess and index.html overwrite.'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'cPanel Git Version Control से सीधे public_html या सबडोमेन फोल्डर में Pull करें — कोई install.php या cPanel npm build की जरूरत नहीं।'
-                    : 'Pull directly from GitHub into public_html or your subdomain folder in cPanel — no install.php page and no npm build on cPanel required.'}
+                    ? 'यदि आपके public_html में पहले से पुराना "dist/" फोल्डर पड़ा है, तो public_html ZIP डालने के बाद पुराने "dist/" को हटा दें (अपना "data/" फोल्डर न हटाएं)।'
+                    : 'If an old "dist/" folder exists inside public_html from a previous Git deploy, remove that stale "dist/" folder after extracting the public_html ZIP (keep "data/" intact).'}
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'पहली रिक्वेस्ट पर api/index.php अपने आप data/printflow.sqlite (या store.json) और uploads/ बना देता है; भविष्य में स्क्रिप्ट/ऐप अपडेट करने पर आपका डेटा व लॉगिन सुरक्षित रहता है।'
-                    : 'On first visit, api/index.php auto-creates data/printflow.sqlite (or store.json) & uploads/. Future GitHub updates never wipe your data or admin login.'}
+                    ? 'VS Code → GitHub से Pull कर रहे हैं तो पुश करने से पहले हमेशा "npm run build" चलाएं।'
+                    : 'If deploying via VS Code → GitHub Pull, always run "npm run build" before pushing so dist/ updates.'}
                 </li>
               </ol>
             </div>
