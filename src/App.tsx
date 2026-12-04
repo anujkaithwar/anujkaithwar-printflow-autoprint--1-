@@ -140,15 +140,11 @@ export default function App() {
     } else {
       if (jobParam) {
         setInitialJobCode(jobParam);
-        setActiveTab('print');
       }
       if (kioskParam) {
         setSourceMode('kiosk_qr');
-        setActiveTab('print');
       }
-      if (tabParam === 'whatsapp' || tabParam === 'kiosk') {
-        setActiveTab(tabParam);
-      }
+      setActiveTab('print');
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -232,7 +228,7 @@ export default function App() {
   const scopedQueue = config ? queue.filter((j) => j.shopId === config.shopId) : queue;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 md:pb-10">
+    <div className={`min-h-screen bg-slate-50 text-slate-900 ${adminAccessAllowed ? 'pb-20 md:pb-10' : 'pb-10'}`}>
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md no-print">
         <div className="mx-auto flex h-[52px] md:h-16 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
@@ -258,29 +254,31 @@ export default function App() {
             {t.brand}
           </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            {(
-              [
-                { id: 'print', label: t.nav.print },
-                { id: 'whatsapp', label: t.nav.whatsapp },
-                { id: 'kiosk', label: t.nav.kiosk },
-                ...(adminAccessAllowed ? ([{ id: 'admin', label: t.nav.admin }] as const) : []),
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`py-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
-                  activeTab === item.id
-                    ? 'border-blue-600 text-slate-900 font-semibold'
-                    : 'border-transparent hover:text-slate-900'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
+          {adminAccessAllowed && (
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+              {(
+                [
+                  { id: 'print', label: t.nav.print },
+                  { id: 'whatsapp', label: t.nav.whatsapp },
+                  { id: 'kiosk', label: t.nav.kiosk },
+                  { id: 'admin', label: t.nav.admin },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`py-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                    activeTab === item.id
+                      ? 'border-blue-600 text-slate-900 font-semibold'
+                      : 'border-transparent hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </nav>
+          )}
 
           <div className="flex items-center shrink-0">
             <button
@@ -388,39 +386,37 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Thumb-Zone Navigation */}
-      <nav
-        aria-label="Mobile Navigation"
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 grid ${
-          adminAccessAllowed ? 'grid-cols-4' : 'grid-cols-3'
-        } h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md no-print`}
-      >
-        {(
-          [
-            { id: 'print', label: t.mobileNav.print, Icon: Printer },
-            { id: 'whatsapp', label: t.mobileNav.whatsapp, Icon: MessageSquare },
-            { id: 'kiosk', label: t.mobileNav.kiosk, Icon: QrCode },
-            ...(adminAccessAllowed
-              ? ([{ id: 'admin', label: t.mobileNav.admin, Icon: Settings }] as const)
-              : []),
-          ] as const
-        ).map(({ id, label, Icon }) => {
-          const isActive = activeTab === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setActiveTab(id)}
-              className={`flex flex-col items-center justify-center min-h-[44px] transition-colors cursor-pointer ${
-                isActive ? 'text-blue-600' : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              <Icon className="w-5 h-5" />
-              <span className="mt-1 text-[10px] font-semibold tracking-tight">{label}</span>
-            </button>
-          );
-        })}
-      </nav>
+      {/* Mobile Bottom Thumb-Zone Navigation (Admin View only — Public QR Scan shows single Print Studio page) */}
+      {adminAccessAllowed && (
+        <nav
+          aria-label="Mobile Navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid grid-cols-4 h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md no-print"
+        >
+          {(
+            [
+              { id: 'print', label: t.mobileNav.print, Icon: Printer },
+              { id: 'whatsapp', label: t.mobileNav.whatsapp, Icon: MessageSquare },
+              { id: 'kiosk', label: t.mobileNav.kiosk, Icon: QrCode },
+              { id: 'admin', label: t.mobileNav.admin, Icon: Settings },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const isActive = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`flex flex-col items-center justify-center min-h-[44px] transition-colors cursor-pointer ${
+                  isActive ? 'text-blue-600' : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="mt-1 text-[10px] font-semibold tracking-tight">{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       <OfflineIndicator lang={lang} />
     </div>

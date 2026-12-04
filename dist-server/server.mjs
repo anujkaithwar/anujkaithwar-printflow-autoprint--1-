@@ -125,6 +125,13 @@ var DEFAULT_SETTINGS = {
     enabled: true,
     earnMode: "per_rupee",
     earnRate: 1
+  },
+  adsense: {
+    enabled: false,
+    publisherId: "",
+    topBannerSlotId: "",
+    bottomBannerSlotId: "",
+    adFormat: "auto"
   }
 };
 function mergeSettings(raw) {
@@ -144,7 +151,8 @@ function mergeSettings(raw) {
     printers: { ...DEFAULT_SETTINGS.printers, ...raw?.printers || {} },
     whatsapp: { ...DEFAULT_SETTINGS.whatsapp, ...raw?.whatsapp || {} },
     formats: { ...DEFAULT_SETTINGS.formats, ...raw?.formats || {} },
-    loyalty: { ...DEFAULT_SETTINGS.loyalty, ...raw?.loyalty || {} }
+    loyalty: { ...DEFAULT_SETTINGS.loyalty, ...raw?.loyalty || {} },
+    adsense: { ...DEFAULT_SETTINGS.adsense, ...raw?.adsense || {} }
   };
 }
 function maskSettingsForAdmin(settings) {
@@ -293,11 +301,13 @@ function loadStore() {
         shopName: l.shopName || defaultShop.settings.shopName
       })) : [];
       const loyaltyAccounts = parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === "object" ? parsed.loyaltyAccounts : {};
+      const customerAccounts = parsed.customerAccounts && typeof parsed.customerAccounts === "object" ? parsed.customerAccounts : {};
       const migrated = {
         shops,
         jobs,
         whatsappLogs,
         loyaltyAccounts,
+        customerAccounts,
         adminAuth: parsed.adminAuth || null
       };
       saveStore(migrated);
@@ -311,6 +321,7 @@ function loadStore() {
     jobs: [],
     whatsappLogs: [],
     loyaltyAccounts: {},
+    customerAccounts: {},
     adminAuth: null
   };
   saveStore(initial);
@@ -506,6 +517,68 @@ function requireAdmin(req, res, next) {
     return;
   }
   next();
+}
+function normalizeTenDigitPhone(rawPhone) {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) return "";
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+function hashCustomerPin(pin) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(pin, salt, 64).toString("hex");
+  return { salt, hash };
+}
+function verifyCustomerPin(pin, acct) {
+  if (!acct.pinSalt || !acct.pinHash) return false;
+  const candidate = crypto.scryptSync(pin, acct.pinSalt, 64);
+  const stored = Buffer.from(acct.pinHash, "hex");
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+function signCustomerToken(phoneKey) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: "customer",
+      phone: phoneKey,
+      iat: Date.now(),
+      exp: Date.now() + 1e3 * 60 * 60 * 24 * 30
+    })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+function verifyCustomerToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (decoded.role === "customer" && typeof decoded.phone === "string" && decoded.phone.length >= 10 && typeof decoded.exp === "number" && decoded.exp > Date.now()) {
+      return decoded.phone;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function buildCustomerAuthPayload(phoneKey) {
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return null;
+  const loy = store.loyaltyAccounts[phoneKey];
+  const recentJobs = store.jobs.filter((j) => normalizePhoneKey(j.customerPhone) === phoneKey).slice(0, 15).map(sanitizeJobForPublic);
+  return {
+    customer: {
+      phone: acct.phone,
+      name: acct.name,
+      loyaltyPoints: loy?.points || 0,
+      totalJobsCompleted: loy?.totalJobsCompleted || 0,
+      createdAt: acct.createdAt
+    },
+    recentJobs
+  };
 }
 function verifyShopAgentKey(req) {
   const providedKey = String(req.headers["x-agent-key"] || "").trim();
@@ -1234,8 +1307,118 @@ data: ${JSON.stringify({ ok: true })}
       },
       formats: s.formats,
       loyalty: s.loyalty,
+      adsense: {
+        enabled: Boolean(s.adsense?.enabled && /^ca-pub-\d{10,20}$/i.test(s.adsense.publisherId || "")),
+        publisherId: s.adsense?.publisherId || "",
+        topBannerSlotId: s.adsense?.topBannerSlotId || "",
+        bottomBannerSlotId: s.adsense?.bottomBannerSlotId || "",
+        adFormat: s.adsense?.adFormat || "auto"
+      },
       shops: getPublicShops()
     });
+  });
+  const serveAdsTxt = (_req, res) => {
+    const lines = [];
+    const seenPubs = /* @__PURE__ */ new Set();
+    for (const sh of store.shops) {
+      if (!sh.active) continue;
+      const ad = sh.settings.adsense;
+      const m = ad?.enabled ? String(ad.publisherId || "").trim().match(/^ca-pub-(\d{10,20})$/i) : null;
+      if (m && !seenPubs.has(m[1])) {
+        seenPubs.add(m[1]);
+        lines.push(`google.com, pub-${m[1]}, DIRECT, f08c47fec0942fa0`);
+      }
+    }
+    if (lines.length === 0) {
+      res.status(404).type("text/plain").send("# Google AdSense not configured");
+      return;
+    }
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(lines.join("\n") + "\n");
+  };
+  app.get("/ads.txt", serveAdsTxt);
+  app.get("/api/ads.txt", serveAdsTxt);
+  app.post("/api/customer/register", (req, res) => {
+    const rawPhone = String(req.body?.phone || "").trim();
+    const phoneKey = normalizeTenDigitPhone(rawPhone);
+    const name = String(req.body?.name || "").trim().slice(0, 60);
+    const pin = String(req.body?.pin || "").trim();
+    if (!phoneKey) {
+      res.status(400).json({ error: "Please enter a valid 10-digit mobile number." });
+      return;
+    }
+    if (name.length < 2) {
+      res.status(400).json({ error: "Please enter your name (at least 2 characters)." });
+      return;
+    }
+    if (!/^\d{4,8}$/.test(pin)) {
+      res.status(400).json({ error: "Please choose a numeric PIN between 4 and 8 digits." });
+      return;
+    }
+    if (store.customerAccounts[phoneKey]) {
+      res.status(409).json({ error: "This mobile number is already registered. Please sign in with your PIN." });
+      return;
+    }
+    const { salt, hash } = hashCustomerPin(pin);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    store.customerAccounts[phoneKey] = {
+      phone: phoneKey,
+      name,
+      pinSalt: salt,
+      pinHash: hash,
+      createdAt: now,
+      lastLoginAt: now
+    };
+    if (store.loyaltyAccounts[phoneKey]) {
+      store.loyaltyAccounts[phoneKey].customerName = name;
+      store.loyaltyAccounts[phoneKey].updatedAt = now;
+    } else {
+      store.loyaltyAccounts[phoneKey] = {
+        phone: phoneKey,
+        customerName: name,
+        points: 0,
+        totalJobsCompleted: 0,
+        totalEarned: 0,
+        updatedAt: now
+      };
+    }
+    saveStore(store);
+    const token = signCustomerToken(phoneKey);
+    const payload = buildCustomerAuthPayload(phoneKey);
+    res.status(201).json({ token, ...payload });
+  });
+  app.post("/api/customer/login", (req, res) => {
+    const rawPhone = String(req.body?.phone || "").trim();
+    const phoneKey = normalizeTenDigitPhone(rawPhone);
+    const pin = String(req.body?.pin || "").trim();
+    if (!phoneKey || !pin) {
+      res.status(400).json({ error: "Mobile number and PIN are required." });
+      return;
+    }
+    const acct = store.customerAccounts[phoneKey];
+    if (!acct || !verifyCustomerPin(pin, acct)) {
+      res.status(401).json({ error: "Invalid mobile number or PIN." });
+      return;
+    }
+    acct.lastLoginAt = (/* @__PURE__ */ new Date()).toISOString();
+    saveStore(store);
+    const token = signCustomerToken(phoneKey);
+    const payload = buildCustomerAuthPayload(phoneKey);
+    res.json({ token, ...payload });
+  });
+  app.get("/api/customer/me", (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: "Customer session expired. Please sign in again." });
+      return;
+    }
+    const payload = buildCustomerAuthPayload(phoneKey);
+    if (!payload) {
+      res.status(401).json({ error: "Customer account not found." });
+      return;
+    }
+    res.json(payload);
   });
   app.get("/api/loyalty/balance", (req, res) => {
     const rawPhone = String(req.query.phone || "").trim();
@@ -1313,6 +1496,14 @@ data: ${JSON.stringify({ ok: true })}
         });
         return;
       }
+      const rawCustomerPhone = String(req.body.customerPhone || "").trim();
+      const phoneKey = normalizeTenDigitPhone(rawCustomerPhone);
+      if (!phoneKey) {
+        res.status(400).json({
+          error: "Valid 10-digit customer mobile number is required before uploading for print."
+        });
+        return;
+      }
       const storedFilename = `${crypto.randomUUID()}${ext}`;
       const targetPath = resolveUploadPath(storedFilename);
       fs.writeFileSync(targetPath, file.buffer);
@@ -1342,6 +1533,8 @@ data: ${JSON.stringify({ ok: true })}
       const pin = generatePin();
       const rawSource = String(req.body.source || "web_upload");
       const source = rawSource === "kiosk_qr" || rawSource === "whatsapp" ? rawSource : "web_upload";
+      const acctName = store.customerAccounts[phoneKey]?.name || "";
+      const customerName = String(req.body.customerName || "").trim().slice(0, 60) || acctName || "Walk-in Customer";
       const job = {
         id,
         shopId: shop.id,
@@ -1349,8 +1542,8 @@ data: ${JSON.stringify({ ok: true })}
         code,
         pin,
         source,
-        customerName: String(req.body.customerName || "Walk-in Customer").trim().slice(0, 60),
-        customerPhone: String(req.body.customerPhone || "").trim().slice(0, 20),
+        customerName,
+        customerPhone: rawCustomerPhone.slice(0, 20),
         originalFilename,
         storedFilename,
         mimeType: file.mimetype || "application/octet-stream",
@@ -3017,8 +3210,35 @@ File: ${filename}`;
         enabled: Boolean(body.loyalty?.enabled ?? current.loyalty.enabled),
         earnMode: body.loyalty?.earnMode === "per_page" || body.loyalty?.earnMode === "per_job" ? body.loyalty.earnMode : "per_rupee",
         earnRate: Math.max(0, Math.min(1e3, Number(body.loyalty?.earnRate ?? current.loyalty.earnRate) || 0))
-      }
+      },
+      adsense: (() => {
+        const rawAd = body.adsense || current.adsense;
+        const pubId = String(rawAd.publisherId ?? "").trim().slice(0, 32);
+        const topSlot = String(rawAd.topBannerSlotId ?? "").trim().slice(0, 24);
+        const bottomSlot = String(rawAd.bottomBannerSlotId ?? "").trim().slice(0, 24);
+        const enabled = Boolean(rawAd.enabled);
+        const fmt = rawAd.adFormat === "horizontal" || rawAd.adFormat === "rectangle" ? rawAd.adFormat : "auto";
+        return {
+          enabled,
+          publisherId: pubId,
+          topBannerSlotId: topSlot,
+          bottomBannerSlotId: bottomSlot,
+          adFormat: fmt
+        };
+      })()
     };
+    if (updated.adsense.publisherId && !/^ca-pub-\d{10,20}$/i.test(updated.adsense.publisherId)) {
+      res.status(400).json({ error: "Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX)." });
+      return;
+    }
+    if (updated.adsense.enabled && !updated.adsense.publisherId) {
+      res.status(400).json({ error: "Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense." });
+      return;
+    }
+    if (updated.adsense.topBannerSlotId && !/^\d{6,20}$/.test(updated.adsense.topBannerSlotId) || updated.adsense.bottomBannerSlotId && !/^\d{6,20}$/.test(updated.adsense.bottomBannerSlotId)) {
+      res.status(400).json({ error: "AdSense Slot IDs must contain digits only (6-20 digits)." });
+      return;
+    }
     shop.settings = updated;
     saveStore(store);
     broadcastEvent("settings_updated", { shopId: shop.id, shopName: updated.shopName });
@@ -3510,6 +3730,7 @@ File: ${filename}`;
         "  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]",
         "  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
         "  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
+        "  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]",
         "  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]",
         "  RewriteRule ^admin/?$ index.html [L]",
         "  RewriteRule ^$ index.html [L]",

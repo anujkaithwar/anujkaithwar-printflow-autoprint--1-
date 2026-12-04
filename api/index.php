@@ -323,6 +323,13 @@ function defaultSettings(): array
             'earnMode' => 'per_rupee',
             'earnRate' => 1,
         ],
+        'adsense' => [
+            'enabled' => false,
+            'publisherId' => '',
+            'topBannerSlotId' => '',
+            'bottomBannerSlotId' => '',
+            'adFormat' => 'auto',
+        ],
     ];
 }
 
@@ -355,6 +362,7 @@ function mergeSettings(?array $raw): array
         'whatsapp' => array_merge($def['whatsapp'], is_array($raw['whatsapp'] ?? null) ? $raw['whatsapp'] : []),
         'formats' => array_merge($def['formats'], is_array($raw['formats'] ?? null) ? $raw['formats'] : []),
         'loyalty' => array_merge($def['loyalty'], is_array($raw['loyalty'] ?? null) ? $raw['loyalty'] : []),
+        'adsense' => array_merge($def['adsense'], is_array($raw['adsense'] ?? null) ? $raw['adsense'] : []),
     ];
 }
 
@@ -392,6 +400,7 @@ function normalizeState(array $parsed): array
         'jobs' => is_array($parsed['jobs'] ?? null) ? array_values($parsed['jobs']) : [],
         'whatsappLogs' => is_array($parsed['whatsappLogs'] ?? null) ? array_values($parsed['whatsappLogs']) : [],
         'loyaltyAccounts' => is_array($parsed['loyaltyAccounts'] ?? null) ? $parsed['loyaltyAccounts'] : [],
+        'customerAccounts' => is_array($parsed['customerAccounts'] ?? null) ? $parsed['customerAccounts'] : [],
         'adminAuth' => is_array($parsed['adminAuth'] ?? null) ? $parsed['adminAuth'] : null,
     ];
 }
@@ -610,6 +619,96 @@ function normalizePhoneKey(string $phone): string
         return '';
     }
     return strlen($digits) > 10 ? substr($digits, -10) : $digits;
+}
+
+function normalizeTenDigitPhone(string $phone): string
+{
+    $digits = preg_replace('/\D+/', '', $phone) ?: '';
+    $len = strlen($digits);
+    if ($len < 10 || $len > 15) {
+        return '';
+    }
+    return $len > 10 ? substr($digits, -10) : $digits;
+}
+
+function hashCustomerPinPhp(string $pin): array
+{
+    $salt = bin2hex(random_bytes(16));
+    $hash = hash_pbkdf2('sha256', $pin, $salt, 100000, 64);
+    return ['salt' => $salt, 'hash' => $hash];
+}
+
+function verifyCustomerPinPhp(string $pin, array $acct): bool
+{
+    $salt = (string) ($acct['pinSalt'] ?? '');
+    $hash = (string) ($acct['pinHash'] ?? '');
+    if ($salt === '' || $hash === '') {
+        return false;
+    }
+    $calc = hash_pbkdf2('sha256', $pin, $salt, 100000, 64);
+    return hash_equals($hash, $calc);
+}
+
+function signCustomerTokenPhp(string $phoneKey): string
+{
+    $payload = base64UrlEncode((string) json_encode([
+        'role' => 'customer',
+        'phone' => $phoneKey,
+        'iat' => time(),
+        'exp' => time() + (60 * 60 * 24 * 30),
+    ]));
+    $sig = base64UrlEncode(hash_hmac('sha256', $payload, PF_SESSION_SECRET, true));
+    return $payload . '.' . $sig;
+}
+
+function verifyCustomerTokenPhp(string $token): ?string
+{
+    $parts = explode('.', $token);
+    if (count($parts) !== 2) {
+        return null;
+    }
+    [$payload, $sig] = $parts;
+    $expected = base64UrlEncode(hash_hmac('sha256', $payload, PF_SESSION_SECRET, true));
+    if (!hash_equals($expected, $sig)) {
+        return null;
+    }
+    $decoded = json_decode(base64UrlDecode($payload), true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+    $phone = (string) ($decoded['phone'] ?? '');
+    if (($decoded['role'] ?? '') === 'customer' && strlen($phone) >= 10 && ((int) ($decoded['exp'] ?? 0)) > time()) {
+        return $phone;
+    }
+    return null;
+}
+
+function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
+{
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct)) {
+        return null;
+    }
+    $loy = $state['loyaltyAccounts'][$phoneKey] ?? null;
+    $recent = [];
+    foreach ($state['jobs'] as $j) {
+        if (normalizePhoneKey((string) ($j['customerPhone'] ?? '')) === $phoneKey) {
+            $recent[] = sanitizeJobForPublic($j);
+            if (count($recent) >= 15) {
+                break;
+            }
+        }
+    }
+    return [
+        'customer' => [
+            'phone' => (string) $acct['phone'],
+            'name' => (string) $acct['name'],
+            'loyaltyPoints' => is_array($loy) ? (int) ($loy['points'] ?? 0) : 0,
+            'totalJobsCompleted' => is_array($loy) ? (int) ($loy['totalJobsCompleted'] ?? 0) : 0,
+            'createdAt' => (string) ($acct['createdAt'] ?? gmdate('c')),
+        ],
+        'recentJobs' => $recent,
+    ];
 }
 
 function computeJobLoyaltyPoints(int $pages, int $copies, float $amount, array $loyalty): int
@@ -1392,8 +1491,125 @@ if ($route === '/api/public/config' && $method === 'GET') {
         ],
         'formats' => $s['formats'],
         'loyalty' => $s['loyalty'],
+        'adsense' => [
+            'enabled' => !empty($s['adsense']['enabled']) && preg_match('/^ca-pub-\d{10,20}$/i', (string) ($s['adsense']['publisherId'] ?? '')),
+            'publisherId' => (string) ($s['adsense']['publisherId'] ?? ''),
+            'topBannerSlotId' => (string) ($s['adsense']['topBannerSlotId'] ?? ''),
+            'bottomBannerSlotId' => (string) ($s['adsense']['bottomBannerSlotId'] ?? ''),
+            'adFormat' => (string) ($s['adsense']['adFormat'] ?? 'auto'),
+        ],
         'shops' => $publicShops,
     ]);
+}
+
+// 3b. Dynamic ads.txt
+if (($route === '/api/ads.txt' || $route === '/ads.txt') && $method === 'GET') {
+    $lines = [];
+    $seenPubs = [];
+    foreach ($state['shops'] as $sh) {
+        if (empty($sh['active'])) {
+            continue;
+        }
+        $ad = $sh['settings']['adsense'] ?? [];
+        if (!empty($ad['enabled']) && preg_match('/^ca-pub-(\d{10,20})$/i', trim((string) ($ad['publisherId'] ?? '')), $pm)) {
+            if (!isset($seenPubs[$pm[1]])) {
+                $seenPubs[$pm[1]] = true;
+                $lines[] = 'google.com, pub-' . $pm[1] . ', DIRECT, f08c47fec0942fa0';
+            }
+        }
+    }
+    if (count($lines) === 0) {
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo "# Google AdSense not configured\n";
+        exit;
+    }
+    header('Content-Type: text/plain; charset=utf-8');
+    echo implode("\n", $lines) . "\n";
+    exit;
+}
+
+// 3c. Regular Customer Registration, Login & Profile
+if ($route === '/api/customer/register' && $method === 'POST') {
+    $body = getJsonBody();
+    $phoneKey = normalizeTenDigitPhone((string) ($body['phone'] ?? ''));
+    $name = substr(trim((string) ($body['name'] ?? '')), 0, 60);
+    $pin = trim((string) ($body['pin'] ?? ''));
+
+    if ($phoneKey === '') {
+        sendJson(['error' => 'Please enter a valid 10-digit mobile number.'], 400);
+    }
+    if (strlen($name) < 2) {
+        sendJson(['error' => 'Please enter your name (at least 2 characters).'], 400);
+    }
+    if (!preg_match('/^\d{4,8}$/', $pin)) {
+        sendJson(['error' => 'Please choose a numeric PIN between 4 and 8 digits.'], 400);
+    }
+    if (isset($state['customerAccounts'][$phoneKey])) {
+        sendJson(['error' => 'This mobile number is already registered. Please sign in with your PIN.'], 409);
+    }
+
+    $hashed = hashCustomerPinPhp($pin);
+    $now = gmdate('c');
+    $state['customerAccounts'][$phoneKey] = [
+        'phone' => $phoneKey,
+        'name' => $name,
+        'pinSalt' => $hashed['salt'],
+        'pinHash' => $hashed['hash'],
+        'createdAt' => $now,
+        'lastLoginAt' => $now,
+    ];
+    if (isset($state['loyaltyAccounts'][$phoneKey]) && is_array($state['loyaltyAccounts'][$phoneKey])) {
+        $state['loyaltyAccounts'][$phoneKey]['customerName'] = $name;
+        $state['loyaltyAccounts'][$phoneKey]['updatedAt'] = $now;
+    } else {
+        $state['loyaltyAccounts'][$phoneKey] = [
+            'phone' => $phoneKey,
+            'customerName' => $name,
+            'points' => 0,
+            'totalJobsCompleted' => 0,
+            'totalEarned' => 0,
+            'updatedAt' => $now,
+        ];
+    }
+    saveState($pdo, $state);
+
+    $token = signCustomerTokenPhp($phoneKey);
+    $payload = buildCustomerAuthPayloadPhp($state, $phoneKey);
+    sendJson(array_merge(['token' => $token], $payload ?: []), 201);
+}
+
+if ($route === '/api/customer/login' && $method === 'POST') {
+    $body = getJsonBody();
+    $phoneKey = normalizeTenDigitPhone((string) ($body['phone'] ?? ''));
+    $pin = trim((string) ($body['pin'] ?? ''));
+
+    if ($phoneKey === '' || $pin === '') {
+        sendJson(['error' => 'Mobile number and PIN are required.'], 400);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct) || !verifyCustomerPinPhp($pin, $acct)) {
+        sendJson(['error' => 'Invalid mobile number or PIN.'], 401);
+    }
+    $state['customerAccounts'][$phoneKey]['lastLoginAt'] = gmdate('c');
+    saveState($pdo, $state);
+
+    $token = signCustomerTokenPhp($phoneKey);
+    $payload = buildCustomerAuthPayloadPhp($state, $phoneKey);
+    sendJson(array_merge(['token' => $token], $payload ?: []));
+}
+
+if ($route === '/api/customer/me' && $method === 'GET') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Customer session expired. Please sign in again.'], 401);
+    }
+    $payload = buildCustomerAuthPayloadPhp($state, $phoneKey);
+    if ($payload === null) {
+        sendJson(['error' => 'Customer account not found.'], 401);
+    }
+    sendJson($payload);
 }
 
 // 4. Loyalty Balance
@@ -1462,6 +1678,12 @@ if ($route === '/api/jobs' && $method === 'POST') {
         sendJson(['error' => "Unsupported file format ({$ext})."], 400);
     }
 
+    $rawCustomerPhone = trim((string) ($_POST['customerPhone'] ?? ''));
+    $phoneKey = normalizeTenDigitPhone($rawCustomerPhone);
+    if ($phoneKey === '') {
+        sendJson(['error' => 'Valid 10-digit customer mobile number is required before uploading for print.'], 400);
+    }
+
     $storedName = uuidv4() . $ext;
     $destPath = resolveUploadFilePath($storedName);
     if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
@@ -1487,6 +1709,8 @@ if ($route === '/api/jobs' && $method === 'POST') {
     $pin = (string) random_int(100000, 999999);
     $rawSrc = (string) ($_POST['source'] ?? 'web_upload');
     $source = in_array($rawSrc, ['kiosk_qr', 'whatsapp'], true) ? $rawSrc : 'web_upload';
+    $acctName = (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '');
+    $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: ($acctName !== '' ? $acctName : 'Walk-in Customer');
 
     $job = [
         'id' => $id,
@@ -1495,8 +1719,8 @@ if ($route === '/api/jobs' && $method === 'POST') {
         'code' => $code,
         'pin' => $pin,
         'source' => $source,
-        'customerName' => substr(trim((string) ($_POST['customerName'] ?? 'Walk-in Customer')), 0, 60) ?: 'Walk-in Customer',
-        'customerPhone' => substr(trim((string) ($_POST['customerPhone'] ?? '')), 0, 20),
+        'customerName' => $custName,
+        'customerPhone' => substr($rawCustomerPhone, 0, 20),
         'originalFilename' => $originalName,
         'storedFilename' => $storedName,
         'mimeType' => (string) ($file['type'] ?: 'application/octet-stream'),
@@ -3148,6 +3372,32 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'earnMode' => in_array((string) ($bloy['earnMode'] ?? ''), ['per_page', 'per_job'], true) ? (string) $bloy['earnMode'] : 'per_rupee',
             'earnRate' => max(0, min(1000, (float) ($bloy['earnRate'] ?? $curr['loyalty']['earnRate']))),
         ],
+        'adsense' => (static function () use ($body, $curr): array {
+            $bad = is_array($body['adsense'] ?? null) ? $body['adsense'] : ($curr['adsense'] ?? []);
+            $pubId = substr(trim((string) ($bad['publisherId'] ?? '')), 0, 32);
+            $topSlot = substr(trim((string) ($bad['topBannerSlotId'] ?? '')), 0, 24);
+            $botSlot = substr(trim((string) ($bad['bottomBannerSlotId'] ?? '')), 0, 24);
+            $enabled = !empty($bad['enabled']);
+            $fmt = in_array((string) ($bad['adFormat'] ?? ''), ['horizontal', 'rectangle'], true)
+                ? (string) $bad['adFormat']
+                : 'auto';
+            if ($pubId !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $pubId)) {
+                sendJson(['error' => 'Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX).'], 400);
+            }
+            if ($enabled && $pubId === '') {
+                sendJson(['error' => 'Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense.'], 400);
+            }
+            if (($topSlot !== '' && !preg_match('/^\d{6,20}$/', $topSlot)) || ($botSlot !== '' && !preg_match('/^\d{6,20}$/', $botSlot))) {
+                sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
+            }
+            return [
+                'enabled' => $enabled,
+                'publisherId' => $pubId,
+                'topBannerSlotId' => $topSlot,
+                'bottomBannerSlotId' => $botSlot,
+                'adFormat' => $fmt,
+            ];
+        })(),
     ];
 
     foreach ($state['shops'] as $idx => $s) {
@@ -3649,7 +3899,7 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
     $zip->addFile(BASE_DIR . '/api/index.php', 'api/index.php');
     $addDir(BASE_DIR . '/windows-client', 'windows-client');
     $addDir(BASE_DIR . '/android-client', 'android-client');
-    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
+    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]\n  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
     $zip->close();
     header('Content-Type: application/zip');
     header('Content-Length: ' . filesize($tmpZip));

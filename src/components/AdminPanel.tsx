@@ -16,6 +16,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Megaphone,
   Monitor,
   Network,
   Plus,
@@ -3658,6 +3659,140 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* 8. Google AdSense Integration (Print Studio) */}
+            {(() => {
+              const adCfg = settings.adsense || {
+                enabled: false,
+                publisherId: '',
+                topBannerSlotId: '',
+                bottomBannerSlotId: '',
+                adFormat: 'auto' as const,
+              };
+              const cleanPub = adCfg.publisherId.trim();
+              const isValidPub = /^ca-pub-\d{10,20}$/i.test(cleanPub);
+              const updateAdCfg = (patch: Partial<typeof adCfg>) =>
+                setSettings({
+                  ...settings,
+                  adsense: { ...adCfg, ...patch },
+                });
+
+              return (
+                <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Megaphone className="w-5 h-5 text-blue-600" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          {lang === 'hi'
+                            ? '8. Google AdSense इंटीग्रेशन (Print Studio)'
+                            : '8. Google AdSense Integration (Print Studio)'}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {lang === 'hi'
+                            ? 'कस्टमर Print Studio पेज पर Google AdSense विज्ञापन व ads.txt स्वतः चालू करें।'
+                            : 'Configure your Google AdSense Publisher ID and Ad Slots shown on the customer Print Studio page.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={adCfg.enabled}
+                        onChange={(e) => updateAdCfg({ enabled: e.target.checked })}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                      />
+                      <span>
+                        {lang === 'hi' ? 'Print Studio पर AdSense चालू करें' : 'Enable Google AdSense'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publisher ID (ca-pub-...)
+                      </label>
+                      <input
+                        type="text"
+                        value={adCfg.publisherId}
+                        onChange={(e) => updateAdCfg({ publisherId: e.target.value.trim() })}
+                        placeholder="ca-pub-1234567890123456"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'Top Banner Slot ID (वैकल्पिक)' : 'Top Banner Slot ID (Optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={adCfg.topBannerSlotId}
+                        onChange={(e) =>
+                          updateAdCfg({ topBannerSlotId: e.target.value.replace(/\D/g, '') })
+                        }
+                        placeholder="1234567890"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi'
+                          ? 'Bottom Banner Slot ID (वैकल्पिक)'
+                          : 'Bottom Banner Slot ID (Optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={adCfg.bottomBannerSlotId}
+                        onChange={(e) =>
+                          updateAdCfg({ bottomBannerSlotId: e.target.value.replace(/\D/g, '') })
+                        }
+                        placeholder="0987654321"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'Ad Format' : 'Ad Format'}
+                      </label>
+                      <select
+                        value={adCfg.adFormat || 'auto'}
+                        onChange={(e) =>
+                          updateAdCfg({
+                            adFormat: e.target.value as 'auto' | 'horizontal' | 'rectangle',
+                          })
+                        }
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                      >
+                        <option value="auto">Auto (Responsive)</option>
+                        <option value="horizontal">Horizontal Banner</option>
+                        <option value="rectangle">Rectangle</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {isValidPub && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong>/ads.txt:</strong>{' '}
+                        <span className="font-mono">
+                          google.com, {cleanPub.replace(/^ca-/i, '')}, DIRECT, f08c47fec0942fa0
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-emerald-700 font-semibold">
+                        {lang === 'hi' ? 'ads.txt स्वतः सक्रिय' : 'Served automatically at /ads.txt'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-3">

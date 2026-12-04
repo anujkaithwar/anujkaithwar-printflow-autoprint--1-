@@ -8,17 +8,23 @@ import {
   FileKey2,
   FileText,
   Grid2x2,
+  History,
   IdCard,
   Image as ImageIcon,
   Loader2,
   Lock,
+  LogIn,
+  LogOut,
   Minus,
+  Phone,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
   Search,
   Upload,
+  User,
+  UserPlus,
   UserSquare2,
   Wifi,
   X,
@@ -27,7 +33,9 @@ import { copy, getStatusLabel } from '../i18n';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
 import { PrintStatus } from './PrintStatus';
 import type {
+  AdSenseSettings,
   ColorMode,
+  CustomerProfile,
   Language,
   PaperSize,
   PaymentGatewayProvider,
@@ -72,6 +80,7 @@ declare global {
       prefill?: { name?: string; contact?: string };
       handler: (response: { razorpay_payment_id?: string }) => void;
     }) => { open: () => void };
+    adsbygoogle?: Array<Record<string, unknown>>;
   }
 }
 
@@ -111,6 +120,97 @@ function loadExternalScript(src: string): Promise<void> {
   return promise;
 }
 
+function isValidTenDigitPhone(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15;
+}
+
+function isValidAdSensePublisher(pubId?: string): pubId is string {
+  return Boolean(pubId && /^ca-pub-\d{10,20}$/i.test(pubId.trim()));
+}
+
+function isValidAdSenseSlot(slotId?: string): slotId is string {
+  return Boolean(slotId && /^\d{6,20}$/.test(slotId.trim()));
+}
+
+const AdSenseScriptLoader: React.FC<{ adsense?: AdSenseSettings }> = ({ adsense }) => {
+  const pubId = adsense?.publisherId?.trim() || '';
+  const enabled = Boolean(adsense?.enabled && isValidAdSensePublisher(pubId));
+
+  useEffect(() => {
+    if (!enabled) return;
+
+    let meta = document.querySelector('meta[name="google-adsense-account"]') as HTMLMetaElement | null;
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'google-adsense-account';
+      document.head.appendChild(meta);
+    }
+    meta.content = pubId;
+
+    const src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(
+      pubId
+    )}`;
+    if (!document.querySelector(`script[src="${src}"]`)) {
+      const s = document.createElement('script');
+      s.async = true;
+      s.src = src;
+      s.crossOrigin = 'anonymous';
+      document.head.appendChild(s);
+    }
+  }, [enabled, pubId]);
+
+  return null;
+};
+
+const AdSenseSlotBanner: React.FC<{
+  adsense?: AdSenseSettings;
+  slotId?: string;
+}> = ({ adsense, slotId }) => {
+  const pushedKeyRef = useRef<string>('');
+  const pubId = adsense?.publisherId?.trim() || '';
+  const cleanSlot = slotId?.trim() || '';
+  const canRender = Boolean(
+    adsense?.enabled && isValidAdSensePublisher(pubId) && isValidAdSenseSlot(cleanSlot)
+  );
+
+  useEffect(() => {
+    if (!canRender) return;
+    const renderKey = `${pubId}:${cleanSlot}`;
+    if (pushedKeyRef.current === renderKey) return;
+    pushedKeyRef.current = renderKey;
+
+    const timer = window.setTimeout(() => {
+      try {
+        window.adsbygoogle = window.adsbygoogle || [];
+        window.adsbygoogle.push({});
+      } catch {
+        // Ignore ad blocker or duplicate slot push errors
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [canRender, pubId, cleanSlot]);
+
+  if (!canRender) return null;
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-3 text-center no-print overflow-hidden">
+      <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+        Sponsored
+      </p>
+      <ins
+        key={`${pubId}-${cleanSlot}`}
+        className="adsbygoogle block"
+        style={{ display: 'block' }}
+        data-ad-client={pubId}
+        data-ad-slot={cleanSlot}
+        data-ad-format={adsense?.adFormat || 'auto'}
+        data-full-width-responsive="true"
+      />
+    </div>
+  );
+};
+
 interface PrintStudioProps {
   lang: Language;
   config: PublicConfig;
@@ -128,6 +228,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 }) => {
   const t = copy[lang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const phoneInputRef = useRef<HTMLInputElement | null>(null);
   const printFrameRef = useRef<HTMLIFrameElement | null>(null);
 
   const [dragActive, setDragActive] = useState(false);
@@ -138,7 +239,25 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [phoneValidationError, setPhoneValidationError] = useState(false);
+  const [pendingEditedUpload, setPendingEditedUpload] = useState<{
+    file: File;
+    opts?: { colorMode?: ColorMode; paperSize?: PaperSize };
+  } | null>(null);
   const [lookupInput, setLookupInput] = useState(initialJobCode || '');
+
+  // Regular Customer Account state (kept strictly in React memory)
+  const [customerToken, setCustomerToken] = useState('');
+  const [customerProfile, setCustomerProfile] = useState<CustomerProfile | null>(null);
+  const [customerRecentJobs, setCustomerRecentJobs] = useState<PrintJob[]>([]);
+  const [showCustomerAuthModal, setShowCustomerAuthModal] = useState(false);
+  const [customerAuthMode, setCustomerAuthMode] = useState<'login' | 'register'>('login');
+  const [custAuthPhone, setCustAuthPhone] = useState('');
+  const [custAuthName, setCustAuthName] = useState('');
+  const [custAuthPin, setCustAuthPin] = useState('');
+  const [custAuthError, setCustAuthError] = useState('');
+  const [custAuthLoading, setCustAuthLoading] = useState(false);
+  const [showCustomerOrders, setShowCustomerOrders] = useState(false);
 
   const [activeJob, setActiveJob] = useState<PrintJob | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -271,6 +390,129 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
+  async function refreshCustomerSession(tokenToUse?: string) {
+    const activeToken = tokenToUse || customerToken;
+    if (!activeToken) return;
+    try {
+      const res = await fetch(apiUrl('/api/customer/me'), {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          setCustomerToken('');
+          setCustomerProfile(null);
+          setCustomerRecentJobs([]);
+        }
+        return;
+      }
+      const data = await res.json();
+      if (data.customer) {
+        setCustomerProfile(data.customer);
+        setCustomerRecentJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
+      }
+    } catch {
+      // Keep current session silently if offline
+    }
+  }
+
+  async function handleCustomerAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setCustAuthError('');
+    if (!isValidTenDigitPhone(custAuthPhone)) {
+      setCustAuthError(
+        lang === 'hi'
+          ? 'कृपया 10 अंकों का वैध मोबाइल नंबर दर्ज करें।'
+          : 'Please enter a valid 10-digit mobile number.'
+      );
+      return;
+    }
+    if (!/^\d{4,8}$/.test(custAuthPin.trim())) {
+      setCustAuthError(
+        lang === 'hi'
+          ? 'कृपया 4 से 8 अंकों का PIN दर्ज करें।'
+          : 'Please enter a 4 to 8 digit numeric PIN.'
+      );
+      return;
+    }
+    if (customerAuthMode === 'register' && custAuthName.trim().length < 2) {
+      setCustAuthError(
+        lang === 'hi'
+          ? 'कृपया कम से कम 2 अक्षरों का नाम दर्ज करें।'
+          : 'Please enter your name (at least 2 characters).'
+      );
+      return;
+    }
+
+    setCustAuthLoading(true);
+    try {
+      const endpoint =
+        customerAuthMode === 'register' ? '/api/customer/register' : '/api/customer/login';
+      const payload =
+        customerAuthMode === 'register'
+          ? {
+              name: custAuthName.trim(),
+              phone: custAuthPhone.trim(),
+              pin: custAuthPin.trim(),
+            }
+          : {
+              phone: custAuthPhone.trim(),
+              pin: custAuthPin.trim(),
+            };
+      const res = await fetch(apiUrl(endpoint), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCustAuthError(data.error || 'Authentication failed.');
+        return;
+      }
+      if (data.token && data.customer) {
+        setCustomerToken(data.token);
+        setCustomerProfile(data.customer);
+        setCustomerRecentJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
+        setCustomerName(data.customer.name || '');
+        setCustomerPhone(data.customer.phone || '');
+        setPhoneValidationError(false);
+        setErrorMsg('');
+        setCustAuthPin('');
+        setShowCustomerAuthModal(false);
+      }
+    } catch {
+      setCustAuthError(
+        lang === 'hi'
+          ? 'लॉगिन सर्वर से संपर्क नहीं हो सका।'
+          : 'Could not reach customer login service.'
+      );
+    } finally {
+      setCustAuthLoading(false);
+    }
+  }
+
+  function handleCustomerLogout() {
+    setCustomerToken('');
+    setCustomerProfile(null);
+    setCustomerRecentJobs([]);
+    setShowCustomerOrders(false);
+  }
+
+  function requireValidPhoneOrFocus(): boolean {
+    if (isValidTenDigitPhone(customerPhone)) {
+      setPhoneValidationError(false);
+      return true;
+    }
+    setPhoneValidationError(true);
+    setErrorMsg(
+      lang === 'hi'
+        ? 'प्रिंट करने के लिए कृपया 10 अंकों का मोबाइल नंबर दर्ज करें।'
+        : 'Please enter a valid 10-digit mobile number before uploading.'
+    );
+    phoneInputRef.current?.focus();
+    phoneInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return false;
+  }
+
   async function uploadFile(
     file: File,
     opts?: {
@@ -280,6 +522,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   ) {
     setErrorMsg('');
+    if (!requireValidPhoneOrFocus()) {
+      return;
+    }
 
     const isPdfFile = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
     if (isPdfFile && !opts?.skipPasswordCheck) {
@@ -310,18 +555,26 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       form.append('orientation', 'auto');
       form.append('source', sourceMode);
       if (customerName.trim()) form.append('customerName', customerName.trim());
-      if (customerPhone.trim()) form.append('customerPhone', customerPhone.trim());
+      form.append('customerPhone', customerPhone.trim());
 
       const res = await fetch(apiUrl('/api/jobs'), { method: 'POST', body: form });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 400 && /mobile|phone/i.test(String(data.error || ''))) {
+          setPhoneValidationError(true);
+          phoneInputRef.current?.focus();
+        }
         setErrorMsg(data.error || 'Upload failed');
         return;
       }
+      setPendingEditedUpload(null);
       setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
       setUtrInput('');
+      if (customerToken) {
+        void refreshCustomerSession(customerToken);
+      }
     } catch {
       setErrorMsg(lang === 'hi' ? 'फाइल अपलोड नहीं हो सकी।' : 'Could not upload file.');
     } finally {
@@ -436,8 +689,11 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }
 
   async function handleSampleTest() {
-    setUploading(true);
     setErrorMsg('');
+    if (!requireValidPhoneOrFocus()) {
+      return;
+    }
+    setUploading(true);
     try {
       const pdfFile = await createSamplePrintPdf(config.shopName);
       await uploadFile(pdfFile);
@@ -824,6 +1080,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
   return (
     <div className="space-y-6">
+      <AdSenseScriptLoader adsense={config.adsense} />
+
       {/* Header + Lookup Bar */}
       <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 pb-6">
         <div className="max-w-2xl">
@@ -864,9 +1122,199 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         </form>
       </section>
 
+      {/* Regular Customer Login & History Bar */}
+      <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:px-5 space-y-3">
+        {!customerProfile ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                <User className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-xs sm:text-sm font-semibold text-slate-900">
+                  {lang === 'hi'
+                    ? 'नियमित कस्टमर हैं? लॉगिन या रजिस्टर करें'
+                    : 'Regular Customer? Sign in or Create Account'}
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'hi'
+                    ? 'हर प्रिंट पर मोबाइल नंबर अपने-आप भरें, लॉयल्टी पॉइंट्स और पुराने ऑर्डर देखें।'
+                    : 'Auto-fill your mobile number, track print history & view loyalty points.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerAuthMode('login');
+                  setCustAuthPhone(customerPhone);
+                  setCustAuthError('');
+                  setShowCustomerAuthModal(true);
+                }}
+                className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{lang === 'hi' ? 'कस्टमर लॉगिन' : 'Customer Login'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerAuthMode('register');
+                  setCustAuthPhone(customerPhone);
+                  setCustAuthName(customerName);
+                  setCustAuthError('');
+                  setShowCustomerAuthModal(true);
+                }}
+                className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{lang === 'hi' ? 'नया अकाउंट' : 'Register'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    {lang === 'hi' ? 'स्वागत है,' : 'Welcome,'} {customerProfile.name}{' '}
+                    <span className="font-mono text-xs text-slate-500">
+                      ({customerProfile.phone})
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-amber-800 font-medium tabular-nums">
+                    {lang === 'hi' ? 'लॉयल्टी पॉइंट्स:' : 'Loyalty Points:'}{' '}
+                    <strong className="font-mono">{customerProfile.loyaltyPoints} pts</strong> ·{' '}
+                    {customerProfile.totalJobsCompleted}{' '}
+                    {lang === 'hi' ? 'पूर्ण प्रिंट' : 'completed prints'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCustomerOrders((v) => !v);
+                    void refreshCustomerSession();
+                  }}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <History className="w-3.5 h-3.5 text-blue-600" />
+                  <span>
+                    {lang === 'hi' ? 'मेरे ऑर्डर' : 'My Orders'} ({customerRecentJobs.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCustomerLogout}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{lang === 'hi' ? 'लॉगआउट' : 'Logout'}</span>
+                </button>
+              </div>
+            </div>
+
+            {showCustomerOrders && (
+              <div className="pt-2 border-t border-slate-100">
+                {customerRecentJobs.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-1">
+                    {lang === 'hi'
+                      ? 'अभी तक कोई प्रिंट ऑर्डर नहीं मिला।'
+                      : 'No print orders found for this mobile number yet.'}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {customerRecentJobs.slice(0, 6).map((j) => (
+                      <button
+                        key={j.id}
+                        type="button"
+                        onClick={() => {
+                          setShowCustomerOrders(false);
+                          void handleLookup(j.code);
+                        }}
+                        className="text-left rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 hover:border-blue-400 hover:bg-blue-50/40 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-bold text-slate-900">
+                            {j.code}
+                          </span>
+                          <span className="font-mono text-xs font-semibold tabular-nums text-slate-800">
+                            ₹{j.pricingBreakdown.totalAmount.toFixed(2)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-700 truncate">
+                          {j.originalFilename}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          {getStatusLabel(j.printStatus, lang)} ·{' '}
+                          {j.paymentStatus === 'paid'
+                            ? lang === 'hi'
+                              ? 'पेमेंट पूर्ण'
+                              : 'Paid'
+                            : lang === 'hi'
+                            ? 'पेमेंट बाकी'
+                            : 'Unpaid'}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Google AdSense Top Banner (when configured in Admin Settings) */}
+      <AdSenseSlotBanner adsense={config.adsense} slotId={config.adsense?.topBannerSlotId} />
+
       {errorMsg && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">
           {errorMsg}
+        </div>
+      )}
+
+      {pendingEditedUpload && !activeJob && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm text-emerald-950">
+            <span className="font-semibold">
+              {lang === 'hi' ? 'एडिट की गई फ़ाइल तैयार है:' : 'Edited file ready to upload:'}{' '}
+            </span>
+            <span className="font-mono">{pendingEditedUpload.file.name}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => {
+                const pending = pendingEditedUpload;
+                if (pending) {
+                  void uploadFile(pending.file, {
+                    ...pending.opts,
+                    skipPasswordCheck: true,
+                  });
+                }
+              }}
+              className="min-h-[36px] rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+            >
+              {lang === 'hi' ? 'अपलोड व प्रिंट करें' : 'Upload & Print Now'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingEditedUpload(null)}
+              className="min-h-[36px] rounded-lg border border-emerald-300 px-2.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -889,16 +1337,47 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                  {t.customerPhone}
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span className="inline-flex items-center gap-1">
+                    <Phone className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{t.customerPhone}</span>
+                    <span className="text-red-600 font-bold" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-red-600">
+                    {lang === 'hi' ? 'अनिवार्य' : 'Required'}
+                  </span>
                 </label>
                 <input
+                  ref={phoneInputRef}
                   type="tel"
+                  required
                   value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setCustomerPhone(next);
+                    if (isValidTenDigitPhone(next)) {
+                      setPhoneValidationError(false);
+                      setErrorMsg('');
+                    }
+                  }}
                   placeholder="+91 98XXXXXXXX"
-                  className="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm text-slate-900 font-mono tabular-nums focus:border-blue-600 focus:outline-none"
+                  className={`w-full min-h-[44px] rounded-lg border px-3 text-sm text-slate-900 font-mono tabular-nums focus:outline-none ${
+                    phoneValidationError
+                      ? 'border-red-500 bg-red-50/40 focus:border-red-600'
+                      : 'border-slate-300 focus:border-blue-600'
+                  }`}
                 />
+                <p
+                  className={`mt-1 text-[11px] ${
+                    phoneValidationError ? 'text-red-600 font-medium' : 'text-slate-500'
+                  }`}
+                >
+                  {lang === 'hi'
+                    ? 'प्रिंट अपलोड करने के लिए 10 अंकों का मोबाइल नंबर ज़रूरी है।'
+                    : 'A valid 10-digit mobile number is required before printing.'}
+                </p>
               </div>
             </div>
 
@@ -914,11 +1393,17 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 const dropped = e.dataTransfer.files?.[0];
                 if (dropped) void uploadFile(dropped);
               }}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (!requireValidPhoneOrFocus()) return;
+                fileInputRef.current?.click();
+              }}
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  if (!requireValidPhoneOrFocus()) return;
+                  fileInputRef.current?.click();
+                }
               }}
               className={`rounded-xl border-2 border-dashed p-8 sm:p-12 text-center transition-colors cursor-pointer ${
                 dragActive
@@ -933,6 +1418,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 accept={config.formats.allowedExtensions.join(',')}
                 onChange={(e) => {
                   const selected = e.target.files?.[0];
+                  e.target.value = '';
                   if (selected) void uploadFile(selected);
                 }}
               />
@@ -1996,6 +2482,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               const targetId = studioEditingJobId;
               setStudioEditingJobId(null);
               await replaceActiveJobFile(targetId, editedFile, recOpts);
+            } else if (!isValidTenDigitPhone(customerPhone)) {
+              setPendingEditedUpload({ file: editedFile, opts: recOpts });
+              requireValidPhoneOrFocus();
             } else {
               await uploadFile(editedFile, {
                 ...recOpts,
@@ -2005,6 +2494,152 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
           }}
         />
       )}
+
+      {/* Regular Customer Login / Register Modal */}
+      {showCustomerAuthModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                  {customerAuthMode === 'login' ? (
+                    <LogIn className="w-5 h-5" />
+                  ) : (
+                    <UserPlus className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {customerAuthMode === 'login'
+                      ? lang === 'hi'
+                        ? 'नियमित कस्टमर लॉगिन'
+                        : 'Regular Customer Login'
+                      : lang === 'hi'
+                      ? 'नया कस्टमर अकाउंट बनाएं'
+                      : 'Create Customer Account'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {lang === 'hi'
+                      ? 'अपने मोबाइल नंबर व PIN से तुरंत लॉगिन करें'
+                      : 'Sign in with your mobile number & 4-8 digit PIN'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCustomerAuthModal(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 rounded-lg border border-slate-200 p-1 bg-slate-50">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerAuthMode('login');
+                  setCustAuthError('');
+                }}
+                className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                  customerAuthMode === 'login'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lang === 'hi' ? 'लॉगिन' : 'Login'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerAuthMode('register');
+                  setCustAuthError('');
+                }}
+                className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                  customerAuthMode === 'register'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lang === 'hi' ? 'रजिस्टर करें' : 'Register'}
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCustomerAuthSubmit(e)} className="space-y-3">
+              {customerAuthMode === 'register' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.customerName}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={custAuthName}
+                    onChange={(e) => setCustAuthName(e.target.value)}
+                    placeholder={lang === 'hi' ? 'आपका पूरा नाम' : 'Full Name'}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.customerPhone}
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={custAuthPhone}
+                  onChange={(e) => setCustAuthPhone(e.target.value)}
+                  placeholder="+91 98XXXXXXXX"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {lang === 'hi' ? 'सुरक्षा PIN (4-8 अंक)' : 'Security PIN (4-8 digits)'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  required
+                  minLength={4}
+                  maxLength={8}
+                  value={custAuthPin}
+                  onChange={(e) => setCustAuthPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                  placeholder="****"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tracking-widest text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              {custAuthError && (
+                <p className="text-xs font-medium text-red-700">{custAuthError}</p>
+              )}
+
+              <button
+                type="submit"
+                disabled={custAuthLoading}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+              >
+                {custAuthLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {customerAuthMode === 'login'
+                    ? lang === 'hi'
+                      ? 'लॉगिन करें'
+                      : 'Sign In'
+                    : lang === 'hi'
+                    ? 'अकाउंट बनाएं व लॉगिन करें'
+                    : 'Register & Sign In'}
+                </span>
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Google AdSense Bottom Banner (when configured in Admin Settings) */}
+      <AdSenseSlotBanner adsense={config.adsense} slotId={config.adsense?.bottomBannerSlotId} />
     </div>
   );
 };

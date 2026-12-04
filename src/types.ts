@@ -51,6 +51,22 @@ export interface LoyaltyAccount {
   updatedAt: string;
 }
 
+export interface CustomerProfile {
+  phone: string;
+  name: string;
+  loyaltyPoints: number;
+  totalJobsCompleted: number;
+  createdAt: string;
+}
+
+export interface AdSenseSettings {
+  enabled: boolean;
+  publisherId: string;
+  topBannerSlotId: string;
+  bottomBannerSlotId: string;
+  adFormat: 'auto' | 'horizontal' | 'rectangle';
+}
+
 export interface PrintOptions {
   colorMode: ColorMode;
   paperSize: PaperSize;
@@ -239,6 +255,7 @@ export interface BusinessSettings {
     earnMode: LoyaltyEarnMode;
     earnRate: number;
   };
+  adsense: AdSenseSettings;
 }
 
 export interface ShopConfig {
@@ -306,6 +323,7 @@ export interface PublicConfig {
   };
   formats: BusinessSettings['formats'];
   loyalty: BusinessSettings['loyalty'];
+  adsense?: AdSenseSettings;
   shops: PublicShopSummary[];
 }
 
