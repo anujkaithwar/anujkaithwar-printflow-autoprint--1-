@@ -125,7 +125,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [monitoredJobId, setMonitoredJobId] = useState<string | null>(null);
   const [dismissedAutoMonitorId, setDismissedAutoMonitorId] = useState<string | null>(null);
   const [stats, setStats] = useState<AdminStats | null>(null);
-  const [settings, setSettings] = useState<BusinessSettings | null>(null);
+  const [settings, rawSetSettings] = useState<BusinessSettings | null>(null);
+  const settingsLoadedShopIdRef = useRef<string>('');
+  const settingsDirtyRef = useRef<boolean>(false);
+  const [hasUnsavedSettings, setHasUnsavedSettings] = useState<boolean>(false);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
 
   const [filterStatus, setFilterStatus] = useState<JobStatusFilter>('all');
@@ -134,7 +137,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [saveNotice, setSaveNotice] = useState('');
+  const [saveError, setSaveError] = useState('');
   const [copiedUrl, setCopiedUrl] = useState('');
+
+  const setSettings = useCallback((next: BusinessSettings | null, markDirty = true) => {
+    rawSetSettings(next);
+    if (markDirty && next) {
+      settingsDirtyRef.current = true;
+      setHasUnsavedSettings(true);
+      setSaveNotice('');
+      setSaveError('');
+    } else if (!markDirty) {
+      settingsDirtyRef.current = false;
+      setHasUnsavedSettings(false);
+    }
+  }, []);
 
   // New Shop Creation State
   const [newShopName, setNewShopName] = useState('');
@@ -269,7 +286,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, []);
 
   const fetchAdminData = useCallback(
-    async (activeToken: string, queueFilterShopId?: string) => {
+    async (activeToken: string, queueFilterShopId?: string, forceSyncSettings = false) => {
       if (!activeToken) return;
       const scope = queueFilterShopId || selectedShopId || 'all';
       try {
@@ -336,10 +353,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             editingShopId && loadedShops.some((s) => s.id === editingShopId)
               ? editingShopId
               : loadedShops[0]?.id || '';
-          setEditingShopId(targetEditId);
+          setEditingShopId((prev) => (prev === targetEditId ? prev : targetEditId));
           const editTarget = loadedShops.find((s) => s.id === targetEditId);
-          if (editTarget) {
-            setSettings(editTarget.settings);
+          const needsInitialLoad = Boolean(
+            editTarget &&
+              (!settingsLoadedShopIdRef.current || settingsLoadedShopIdRef.current !== targetEditId)
+          );
+          if (editTarget && (forceSyncSettings || (needsInitialLoad && !settingsDirtyRef.current))) {
+            settingsLoadedShopIdRef.current = targetEditId;
+            setSettings(editTarget.settings, false);
           }
         }
         if (intRes.ok) {
@@ -350,7 +372,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         // Ignore transient network error
       }
     },
-    [selectedShopId, editingShopId, playPaymentChime]
+    [selectedShopId, editingShopId, playPaymentChime, setSettings]
   );
 
   const fetchSystemPrinters = useCallback(
@@ -599,6 +621,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!token || !settings || !editingShopId) return;
     setSavingSettings(true);
     setSaveNotice('');
+    setSaveError('');
     try {
       const res = await fetch(apiUrl('/api/admin/settings'), {
         method: 'PUT',
@@ -608,13 +631,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         },
         body: JSON.stringify({ ...settings, shopId: editingShopId }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        const data = await res.json();
-        if (data.settings) setSettings(data.settings);
+        if (data.settings) {
+          settingsLoadedShopIdRef.current = editingShopId;
+          setSettings(data.settings, false);
+        } else {
+          settingsDirtyRef.current = false;
+          setHasUnsavedSettings(false);
+        }
         setSaveNotice(t.settingsSaved);
         onSettingsUpdated();
-        await fetchAdminData(token, selectedShopId);
+        await fetchAdminData(token, selectedShopId, true);
+      } else {
+        setSaveError(data.error || 'Could not save settings. Please try again.');
       }
+    } catch {
+      setSaveError('Network error while saving settings.');
     } finally {
       setSavingSettings(false);
     }
@@ -750,7 +783,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         return false;
       }
       if (data.settings) {
-        setSettings(data.settings);
+        rawSetSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                printers: data.settings.printers,
+              }
+            : data.settings
+        );
       }
       await fetchSystemPrinters(token, editingShopId);
       setPickupNotice({
@@ -1856,7 +1896,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         type="button"
                         onClick={() => {
                           setEditingShopId(shop.id);
-                          setSettings(shop.settings);
+                          settingsLoadedShopIdRef.current = shop.id;
+                          setSettings(shop.settings, false);
+                          setSaveNotice('');
+                          setSaveError('');
                           setActiveSubTab('settings');
                         }}
                         className="min-h-[36px] rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
@@ -1972,9 +2015,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               onChange={(e) => {
                 const nextId = e.target.value;
                 setEditingShopId(nextId);
+                settingsLoadedShopIdRef.current = nextId;
                 const found = shops.find((s) => s.id === nextId);
-                if (found) setSettings(found.settings);
+                if (found) setSettings(found.settings, false);
                 setSaveNotice('');
+                setSaveError('');
               }}
               className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
             >
@@ -1986,10 +2031,41 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </select>
           </div>
 
+          {hasUnsavedSettings && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {lang === 'hi'
+                  ? 'सेटिंग्स में बदलाव किए गए हैं — सेव करने के लिए नीचे "Save Settings" दबाएं।'
+                  : 'You have unsaved changes — click "Save Settings" below when ready.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const found = shops.find((s) => s.id === editingShop.id);
+                  if (found) {
+                    settingsLoadedShopIdRef.current = found.id;
+                    setSettings(found.settings, false);
+                  }
+                  setSaveError('');
+                }}
+                className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {lang === 'hi' ? 'बदलाव रीसेट करें' : 'Discard Changes'}
+              </button>
+            </div>
+          )}
+
           {saveNotice && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{saveNotice}</span>
+            </div>
+          )}
+
+          {saveError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800 flex items-center gap-2">
+              <XCircle className="w-4 h-4 shrink-0" />
+              <span>{saveError}</span>
             </div>
           )}
 
@@ -3137,6 +3213,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         }}
                         className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm bg-white"
                       >
+                        <option value="">
+                          {lang === 'hi'
+                            ? '-- प्रिंटर चुनें (सिस्टम डिफ़ॉल्ट) --'
+                            : '-- Select Printer (System Default) --'}
+                        </option>
                         {systemPrinters.length > 0 && (
                           <optgroup label="Detected System Installed Printers">
                             {systemPrinters.map((p) => (
@@ -3579,7 +3660,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-end gap-3">
+            {saveNotice && (
+              <span className="text-xs font-semibold text-emerald-700 inline-flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{saveNotice}</span>
+              </span>
+            )}
+            {saveError && (
+              <span className="text-xs font-semibold text-red-700 inline-flex items-center gap-1.5">
+                <XCircle className="w-4 h-4 shrink-0" />
+                <span>{saveError}</span>
+              </span>
+            )}
+            {hasUnsavedSettings && !saveNotice && !saveError && (
+              <span className="text-xs font-medium text-amber-800">
+                {lang === 'hi' ? 'बदलाव सेव करना बाकी है' : 'Unsaved changes ready to save'}
+              </span>
+            )}
             <button
               type="submit"
               disabled={savingSettings}
@@ -3604,7 +3702,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
             <select
               value={editingShop.id}
-              onChange={(e) => setEditingShopId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setEditingShopId(nextId);
+                if (!settingsDirtyRef.current) {
+                  const found = shops.find((s) => s.id === nextId);
+                  if (found) {
+                    settingsLoadedShopIdRef.current = nextId;
+                    setSettings(found.settings, false);
+                  }
+                }
+              }}
               className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
             >
               {shops.map((s) => (
