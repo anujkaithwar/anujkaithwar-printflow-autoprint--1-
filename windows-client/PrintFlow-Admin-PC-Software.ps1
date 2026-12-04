@@ -62,6 +62,7 @@ $ConfigObj = @{
   colorPrinter = $ColorPrinter
   pollSeconds = 3
   autoPrintEnabled = $true
+  soundAlerts = $true
 }
 $ConfigPath = Join-Path $InstallDir "config.json"
 $ConfigObj | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding UTF8
@@ -84,6 +85,7 @@ $pcName = $env:COMPUTERNAME
 $shared = [hashtable]::Synchronized(@{
   Running = $true
   AutoPrint = if ($null -ne $cfg.autoPrintEnabled) { [bool]$cfg.autoPrintEnabled } else { $true }
+  SoundAlerts = if ($null -ne $cfg.soundAlerts) { [bool]$cfg.soundAlerts } else { $true }
   Connected = $false
   ServerUrl = [string]$cfg.serverUrl
   ShopId = [string]$cfg.shopId
@@ -95,6 +97,7 @@ $shared = [hashtable]::Synchronized(@{
   SyncNow = $true
   Logs = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
   JobEvents = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
+  PayEvents = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
 })
 
 function Enqueue-Log([string]$level, [string]$msg) {
@@ -328,6 +331,8 @@ $workerCode = {
   }
 
   $tick = 0
+  $seenPayIds = New-Object 'System.Collections.Generic.HashSet[string]'
+  $isFirstPayPoll = $true
   Push-Log "INFO" "Admin PC Software started on [$pcName] for [$($cfg.shopName)]"
 
   while ($shared.Running) {
@@ -351,6 +356,52 @@ $workerCode = {
         $shared.Connected = $true
         $shared.LastSync = (Get-Date -Format "HH:mm:ss")
         $shared.LastError = ""
+
+        if ($resp.recentPaidJobs) {
+          $paidList = @($resp.recentPaidJobs)
+          for ($pi = $paidList.Count - 1; $pi -ge 0; $pi--) {
+            $pj = $paidList[$pi]
+            $pidStr = [string]$pj.id
+            if (-not $pidStr) { continue }
+            if ($seenPayIds.Contains($pidStr)) { continue }
+            $null = $seenPayIds.Add($pidStr)
+
+            if ($isFirstPayPoll -and $pj.paidAt) {
+              $parsedPaidAt = [DateTimeOffset]::MinValue
+              if ([DateTimeOffset]::TryParse([string]$pj.paidAt, [ref]$parsedPaidAt)) {
+                if (([DateTimeOffset]::UtcNow - $parsedPaidAt.ToUniversalTime()).TotalSeconds -gt 90) {
+                  continue
+                }
+              } else {
+                continue
+              }
+            }
+
+            $amtStr = "{0:0.00}" -f ([double]$pj.totalAmount)
+            $custName = if ($pj.customerName) { [string]$pj.customerName } else { "Customer" }
+            $methodRaw = if ($pj.paymentMethod) { [string]$pj.paymentMethod } else { "upi" }
+            $methodLabel = switch ($methodRaw) {
+              "upi_qr" { "UPI QR" }
+              "cashfree" { "Cashfree" }
+              "razorpay" { "Razorpay" }
+              "phonepe" { "PhonePe" }
+              "paytm" { "Paytm" }
+              "counter_cash" { "Counter Cash" }
+              "loyalty_free" { "Free Credit" }
+              default { $methodRaw.ToUpper() }
+            }
+            $shared.PayEvents.Enqueue([PSCustomObject]@{
+              Time = (Get-Date -Format "HH:mm:ss")
+              Code = [string]$pj.code
+              Customer = $custName
+              Amount = $amtStr
+              Method = $methodLabel
+              File = [string]$pj.originalFilename
+            })
+            Push-Log "PAY" "Payment Received: Rs.$amtStr ($($pj.code)) - $custName [$methodLabel]"
+          }
+          $isFirstPayPoll = $false
+        }
 
         foreach ($job in $resp.jobs) {
           if (-not $shared.Running -or -not $shared.AutoPrint) { break }
@@ -411,8 +462,8 @@ $asyncHandle = $psWorker.BeginInvoke()
 # Build Windows Forms GUI Window
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "PrintFlow Admin PC Software - $($cfg.shopName) [$pcName]"
-$form.Size = New-Object System.Drawing.Size(860, 580)
-$form.MinimumSize = New-Object System.Drawing.Size(740, 480)
+$form.Size = New-Object System.Drawing.Size(920, 610)
+$form.MinimumSize = New-Object System.Drawing.Size(780, 500)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
@@ -455,36 +506,54 @@ $headerPanel.Controls.Add($lblStatusBadge)
 # Action Toolbar Panel
 $toolPanel = New-Object System.Windows.Forms.FlowLayoutPanel
 $toolPanel.Dock = "Top"
-$toolPanel.Height = 52
+$toolPanel.AutoSize = $true
+$toolPanel.AutoSizeMode = "GrowAndShrink"
+$toolPanel.WrapContents = $true
 $toolPanel.BackColor = [System.Drawing.Color]::White
-$toolPanel.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 8)
+$toolPanel.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
 $form.Controls.Add($toolPanel)
 
 $btnToggleAuto = New-Object System.Windows.Forms.Button
-$btnToggleAuto.Text = if ($shared.AutoPrint) { "Auto-Print: ON (Click to Pause)" } else { "Auto-Print: PAUSED (Click to Resume)" }
-$btnToggleAuto.Size = New-Object System.Drawing.Size(220, 32)
+$btnToggleAuto.Text = if ($shared.AutoPrint) { "Auto-Print: ON" } else { "Auto-Print: PAUSED" }
+$btnToggleAuto.Size = New-Object System.Drawing.Size(145, 32)
 $btnToggleAuto.FlatStyle = "Flat"
 $btnToggleAuto.BackColor = if ($shared.AutoPrint) { [System.Drawing.Color]::FromArgb(220, 252, 231) } else { [System.Drawing.Color]::FromArgb(254, 243, 199) }
 $btnToggleAuto.ForeColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $btnToggleAuto.Add_Click({
   $shared.AutoPrint = -not $shared.AutoPrint
-  $btnToggleAuto.Text = if ($shared.AutoPrint) { "Auto-Print: ON (Click to Pause)" } else { "Auto-Print: PAUSED (Click to Resume)" }
+  $btnToggleAuto.Text = if ($shared.AutoPrint) { "Auto-Print: ON" } else { "Auto-Print: PAUSED" }
   $btnToggleAuto.BackColor = if ($shared.AutoPrint) { [System.Drawing.Color]::FromArgb(220, 252, 231) } else { [System.Drawing.Color]::FromArgb(254, 243, 199) }
   Enqueue-Log "INFO" ("Auto-Print " + $(if ($shared.AutoPrint) { "RESUMED" } else { "PAUSED" }))
 })
 $toolPanel.Controls.Add($btnToggleAuto)
 
+$btnPaySound = New-Object System.Windows.Forms.Button
+$btnPaySound.Text = if ($shared.SoundAlerts) { "Pay Sound: ON" } else { "Pay Sound: MUTED" }
+$btnPaySound.Size = New-Object System.Drawing.Size(130, 32)
+$btnPaySound.FlatStyle = "Flat"
+$btnPaySound.BackColor = if ($shared.SoundAlerts) { [System.Drawing.Color]::FromArgb(209, 250, 229) } else { [System.Drawing.Color]::FromArgb(241, 245, 249) }
+$btnPaySound.ForeColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$btnPaySound.Add_Click({
+  $shared.SoundAlerts = -not $shared.SoundAlerts
+  $btnPaySound.Text = if ($shared.SoundAlerts) { "Pay Sound: ON" } else { "Pay Sound: MUTED" }
+  $btnPaySound.BackColor = if ($shared.SoundAlerts) { [System.Drawing.Color]::FromArgb(209, 250, 229) } else { [System.Drawing.Color]::FromArgb(241, 245, 249) }
+  $cfg.soundAlerts = $shared.SoundAlerts
+  try { $cfg | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding UTF8 } catch { }
+  Enqueue-Log "INFO" ("Payment Sound Alerts " + $(if ($shared.SoundAlerts) { "ENABLED" } else { "MUTED" }))
+})
+$toolPanel.Controls.Add($btnPaySound)
+
 $btnSyncPrinters = New-Object System.Windows.Forms.Button
-$btnSyncPrinters.Text = "Sync Local Printers Now"
-$btnSyncPrinters.Size = New-Object System.Drawing.Size(168, 32)
+$btnSyncPrinters.Text = "Sync Local Printers"
+$btnSyncPrinters.Size = New-Object System.Drawing.Size(145, 32)
 $btnSyncPrinters.FlatStyle = "Flat"
 $btnSyncPrinters.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $btnSyncPrinters.Add_Click({ $shared.SyncNow = $true })
 $toolPanel.Controls.Add($btnSyncPrinters)
 
 $btnOpenWebAdmin = New-Object System.Windows.Forms.Button
-$btnOpenWebAdmin.Text = "Open Admin Web Console"
-$btnOpenWebAdmin.Size = New-Object System.Drawing.Size(166, 32)
+$btnOpenWebAdmin.Text = "Open Web Admin"
+$btnOpenWebAdmin.Size = New-Object System.Drawing.Size(135, 32)
 $btnOpenWebAdmin.FlatStyle = "Flat"
 $btnOpenWebAdmin.BackColor = [System.Drawing.Color]::FromArgb(219, 234, 254)
 $btnOpenWebAdmin.ForeColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
@@ -498,7 +567,7 @@ $toolPanel.Controls.Add($btnOpenWebAdmin)
 
 $btnServerCfg = New-Object System.Windows.Forms.Button
 $btnServerCfg.Text = "Website URL"
-$btnServerCfg.Size = New-Object System.Drawing.Size(108, 32)
+$btnServerCfg.Size = New-Object System.Drawing.Size(106, 32)
 $btnServerCfg.FlatStyle = "Flat"
 $btnServerCfg.BackColor = [System.Drawing.Color]::FromArgb(254, 249, 195)
 $btnServerCfg.ForeColor = [System.Drawing.Color]::FromArgb(133, 77, 14)
@@ -547,11 +616,27 @@ $toolPanel.Controls.Add($btnServerCfg)
 
 $btnHideTray = New-Object System.Windows.Forms.Button
 $btnHideTray.Text = "Minimize to Tray"
-$btnHideTray.Size = New-Object System.Drawing.Size(124, 32)
+$btnHideTray.Size = New-Object System.Drawing.Size(120, 32)
 $btnHideTray.FlatStyle = "Flat"
 $btnHideTray.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $btnHideTray.Add_Click({ $form.Hide() })
 $toolPanel.Controls.Add($btnHideTray)
+
+# Live Shop Payment Notification Strip
+$payBannerPanel = New-Object System.Windows.Forms.Panel
+$payBannerPanel.Dock = "Top"
+$payBannerPanel.Height = 36
+$payBannerPanel.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
+$payBannerPanel.Padding = New-Object System.Windows.Forms.Padding(16, 8, 16, 6)
+$form.Controls.Add($payBannerPanel)
+
+$lblLastPay = New-Object System.Windows.Forms.Label
+$lblLastPay.Text = "Shop Payment Alerts Active — Ready for new customer UPI / Gateway payments"
+$lblLastPay.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+$lblLastPay.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9.5)
+$lblLastPay.Dock = "Fill"
+$lblLastPay.TextAlign = "MiddleLeft"
+$payBannerPanel.Controls.Add($lblLastPay)
 
 # SplitContainer: Top Live Jobs ListView, Bottom Activity Console
 $split = New-Object System.Windows.Forms.SplitContainer
@@ -561,6 +646,9 @@ $split.SplitterDistance = 240
 $split.Padding = New-Object System.Windows.Forms.Padding(12)
 $form.Controls.Add($split)
 $split.BringToFront()
+$payBannerPanel.SendToBack()
+$toolPanel.SendToBack()
+$headerPanel.SendToBack()
 
 $lvJobs = New-Object System.Windows.Forms.ListView
 $lvJobs.Dock = "Fill"
@@ -646,6 +734,17 @@ $uiTimer.Add_Tick({
     $null = $item.SubItems.Add([string]$jobEv.Detail)
     $lvJobs.Items.Insert(0, $item)
     if ($lvJobs.Items.Count -gt 100) { $lvJobs.Items.RemoveAt($lvJobs.Items.Count - 1) }
+  }
+
+  $payEv = $null
+  while ($shared.PayEvents.TryDequeue([ref]$payEv)) {
+    $payBannerPanel.BackColor = [System.Drawing.Color]::FromArgb(209, 250, 229)
+    $lblLastPay.ForeColor = [System.Drawing.Color]::FromArgb(6, 95, 70)
+    $lblLastPay.Text = "Latest Payment Received: Rs.$($payEv.Amount)  |  $($payEv.Code)  |  $($payEv.Customer) ($($payEv.Method)) at $($payEv.Time)"
+    $tray.ShowBalloonTip(7000, "Payment Received: Rs.$($payEv.Amount)", "Job $($payEv.Code) - $($payEv.Customer) ($($payEv.Method))`n$($payEv.File)", [System.Windows.Forms.ToolTipIcon]::Info)
+    if ($shared.SoundAlerts) {
+      try { [System.Media.SystemSounds]::Asterisk.Play() } catch { }
+    }
   }
 })
 $uiTimer.Start()

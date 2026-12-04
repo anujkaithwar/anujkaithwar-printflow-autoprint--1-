@@ -3,10 +3,15 @@ import {
   Award,
   CheckCircle2,
   CreditCard,
+  Crop,
   Download,
+  FileKey2,
   FileText,
+  Grid2x2,
+  IdCard,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Minus,
   Plus,
   Printer,
@@ -14,9 +19,12 @@ import {
   RefreshCw,
   Search,
   Upload,
+  UserSquare2,
   Wifi,
+  X,
 } from 'lucide-react';
 import { copy, getStatusLabel } from '../i18n';
+import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
 import { PrintStatus } from './PrintStatus';
 import type {
   ColorMode,
@@ -29,6 +37,11 @@ import type {
   PublicConfig,
 } from '../types';
 import { apiUrl, getAppBasePath } from '../utils/api';
+import {
+  inspectPdfProtection,
+  renderPdfPagesAsImages,
+  unlockPdfToFile,
+} from '../utils/documentStudioUtils';
 import { generateQrDataUrl } from '../utils/qrHelper';
 import { generateJobReceiptPdf } from '../utils/receiptPdf';
 import { createSamplePrintPdf } from '../utils/samplePdf';
@@ -159,6 +172,21 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [launchingCheckout, setLaunchingCheckout] = useState(false);
   const autoBrowserPrintedRef = useRef<Set<string>>(new Set());
 
+  // Document & Photo Edit Studio + Password PDF Unlock Modal State
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioMode, setStudioMode] = useState<StudioToolMode>('crop');
+  const [studioInitialImg, setStudioInitialImg] = useState<string | undefined>(undefined);
+  const [studioInitialName, setStudioInitialName] = useState<string | undefined>(undefined);
+  const [studioEditingJobId, setStudioEditingJobId] = useState<string | null>(null);
+  const [previewNonce, setPreviewNonce] = useState(0);
+
+  const [pendingLockedPdf, setPendingLockedPdf] = useState<File | null>(null);
+  const [lockedPdfPwd, setLockedPdfPwd] = useState('');
+  const [showLockedPdfPwd, setShowLockedPdfPwd] = useState(false);
+  const [lockedPdfError, setLockedPdfError] = useState('');
+  const [unlockingLockedPdf, setUnlockingLockedPdf] = useState(false);
+  const [unlockProgressText, setUnlockProgressText] = useState('');
+
   useEffect(() => {
     if (initialJobCode) {
       void handleLookup(initialJobCode);
@@ -243,15 +271,39 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
-  async function uploadFile(file: File) {
+  async function uploadFile(
+    file: File,
+    opts?: {
+      colorMode?: ColorMode;
+      paperSize?: PaperSize;
+      skipPasswordCheck?: boolean;
+    }
+  ) {
     setErrorMsg('');
+
+    const isPdfFile = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    if (isPdfFile && !opts?.skipPasswordCheck) {
+      try {
+        const info = await inspectPdfProtection(file);
+        if (info.needsPassword) {
+          setPendingLockedPdf(file);
+          setLockedPdfPwd('');
+          setLockedPdfError('');
+          setUnlockProgressText('');
+          return;
+        }
+      } catch {
+        // Proceed with server upload if PDF inspection couldn't parse exotic header
+      }
+    }
+
     setUploading(true);
     try {
       const form = new FormData();
       form.append('file', file);
       form.append('shopId', config.shopId);
-      form.append('colorMode', 'bw');
-      form.append('paperSize', 'A4');
+      form.append('colorMode', opts?.colorMode || 'bw');
+      form.append('paperSize', opts?.paperSize || 'A4');
       form.append('sides', 'single');
       form.append('copies', '1');
       form.append('pageRange', 'all');
@@ -267,12 +319,119 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         return;
       }
       setActiveJob(data.job);
+      setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
       setUtrInput('');
     } catch {
       setErrorMsg(lang === 'hi' ? 'फाइल अपलोड नहीं हो सकी।' : 'Could not upload file.');
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function replaceActiveJobFile(
+    jobId: string,
+    file: File,
+    opts?: { colorMode?: ColorMode; paperSize?: PaperSize }
+  ) {
+    setErrorMsg('');
+    setUploading(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      if (opts?.colorMode) form.append('colorMode', opts.colorMode);
+      if (opts?.paperSize) form.append('paperSize', opts.paperSize);
+
+      const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/replace-file`), {
+        method: 'POST',
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not save edited document');
+        return;
+      }
+      setActiveJob(data.job);
+      setPreviewNonce((n) => n + 1);
+      setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'एडिट की गई फ़ाइल सेव नहीं हो सकी।' : 'Could not save edited document.');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function openStudioForActiveJob(targetMode: StudioToolMode) {
+    if (!activeJob) return;
+    setErrorMsg('');
+    setStudioEditingJobId(activeJob.id);
+    setStudioMode(targetMode);
+    setStudioInitialName(activeJob.originalFilename);
+
+    if (activeJob.mimeType.startsWith('image/')) {
+      setStudioInitialImg(apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`));
+      setStudioOpen(true);
+      return;
+    }
+
+    if (activeJob.fileExtension === '.pdf') {
+      try {
+        const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`));
+        const blob = await res.blob();
+        const file = new File([blob], activeJob.originalFilename, { type: 'application/pdf' });
+        const pages = await renderPdfPagesAsImages(file, undefined, 1);
+        setStudioInitialImg(pages[0] || undefined);
+      } catch {
+        setStudioInitialImg(undefined);
+      }
+      setStudioOpen(true);
+      return;
+    }
+
+    setStudioInitialImg(undefined);
+    setStudioOpen(true);
+  }
+
+  async function handleUnlockPendingPdf(openAsIdCard: boolean) {
+    if (!pendingLockedPdf) return;
+    if (!lockedPdfPwd) {
+      setLockedPdfError(lang === 'hi' ? 'कृपया PDF पासवर्ड लिखें।' : 'Please enter PDF password.');
+      return;
+    }
+    setLockedPdfError('');
+    setUnlockingLockedPdf(true);
+    try {
+      const check = await inspectPdfProtection(pendingLockedPdf, lockedPdfPwd);
+      if (check.needsPassword) {
+        setLockedPdfError(
+          lang === 'hi'
+            ? 'पासवर्ड गलत है। कृपया दोबारा जांचें।'
+            : 'Incorrect PDF password. Please check and try again.'
+        );
+        return;
+      }
+      const unlocked = await unlockPdfToFile(pendingLockedPdf, lockedPdfPwd, (cur, tot) => {
+        setUnlockProgressText(
+          lang === 'hi' ? `अनलॉक हो रहा है: पेज ${cur} / ${tot}` : `Unlocking page ${cur} of ${tot}...`
+        );
+      });
+      setPendingLockedPdf(null);
+      setLockedPdfPwd('');
+      setUnlockProgressText('');
+      if (openAsIdCard) {
+        const imgs = await renderPdfPagesAsImages(unlocked, undefined, 1);
+        setStudioEditingJobId(null);
+        setStudioMode('idcard');
+        setStudioInitialImg(imgs[0]);
+        setStudioInitialName(unlocked.name);
+        setStudioOpen(true);
+      } else {
+        await uploadFile(unlocked, { skipPasswordCheck: true });
+      }
+    } catch {
+      setLockedPdfError(lang === 'hi' ? 'PDF अनलॉक करने में त्रुटि आई।' : 'Unable to unlock PDF file.');
+    } finally {
+      setUnlockingLockedPdf(false);
     }
   }
 
@@ -792,21 +951,76 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               </p>
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
-              <span className="text-xs text-slate-500">
-                {lang === 'hi'
-                  ? 'तुरंत डेमो देखने के लिए सैंपल डॉक्यूमेंट आज़माएं:'
-                  : 'Want to try the complete QR pay & auto-print flow?'}
-              </span>
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => void handleSampleTest()}
-                className="min-h-[44px] inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <FileText className="w-4 h-4 text-blue-600" />
-                <span>{t.sampleBtn}</span>
-              </button>
+            <div className="mt-5 pt-4 border-t border-slate-100 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800">
+                  {lang === 'hi'
+                    ? 'एडिट व स्मार्ट प्रिंट टूल्स (अपलोड से पहले या बाद में):'
+                    : 'Document & Photo Edit Tools:'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                {[
+                  {
+                    id: 'crop' as StudioToolMode,
+                    icon: <Crop className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'फोटो क्रॉप' : 'Crop / Edit',
+                  },
+                  {
+                    id: 'passport' as StudioToolMode,
+                    icon: <UserSquare2 className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo',
+                  },
+                  {
+                    id: 'a4grid' as StudioToolMode,
+                    icon: <Grid2x2 className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'A4 में कई इमेज' : 'Images per A4',
+                  },
+                  {
+                    id: 'idcard' as StudioToolMode,
+                    icon: <IdCard className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'ID कार्ड (1 पेज)' : 'ID Card 1-Page',
+                  },
+                  {
+                    id: 'unlock' as StudioToolMode,
+                    icon: <FileKey2 className="w-3.5 h-3.5 text-amber-600" />,
+                    label: lang === 'hi' ? 'लॉक्ड PDF खोलें' : 'Unlock PDF',
+                  },
+                ].map((tool) => (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    onClick={() => {
+                      setStudioEditingJobId(null);
+                      setStudioInitialImg(undefined);
+                      setStudioInitialName(undefined);
+                      setStudioMode(tool.id);
+                      setStudioOpen(true);
+                    }}
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {tool.icon}
+                    <span>{tool.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <span className="text-xs text-slate-500">
+                  {lang === 'hi'
+                    ? 'तुरंत डेमो देखने के लिए सैंपल डॉक्यूमेंट आज़माएं:'
+                    : 'Want to try the complete QR pay & auto-print flow?'}
+                </span>
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => void handleSampleTest()}
+                  className="min-h-[40px] inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <FileText className="w-4 h-4 text-blue-600" />
+                  <span>{t.sampleBtn}</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1021,17 +1235,55 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 </button>
               </div>
 
+              {/* Unpaid Job Quick Edit Bar */}
+              {!isPaid && (isImage || isPdf) && (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('crop')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <Crop className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'क्रॉप / एडिट करें' : 'Crop / Edit'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('passport')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <UserSquare2 className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'पासपोर्ट फोटो बनाएं' : 'Make Passport Sheet'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('a4grid')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'A4 में कई इमेज' : 'Images per A4'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('idcard')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <IdCard className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'ID कार्ड (आगे+पीछे)' : 'ID Card 1-Page'}</span>
+                  </button>
+                </div>
+              )}
+
               {/* Document Preview Window */}
-              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+              <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
                 {isImage ? (
                   <img
-                    src={apiUrl(`/api/jobs/${activeJob.id}/file`)}
+                    src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`)}
                     alt={activeJob.originalFilename}
                     className="w-full max-h-72 object-contain mx-auto bg-white"
                   />
                 ) : isPdf ? (
                   <iframe
-                    src={apiUrl(`/api/jobs/${activeJob.id}/file#toolbar=0`)}
+                    src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}#toolbar=0`)}
                     title={activeJob.originalFilename}
                     className="w-full h-72 bg-white"
                   />
@@ -1049,7 +1301,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               {/* Hidden iframe used for instant browser print dispatch */}
               <iframe
                 ref={printFrameRef}
-                src={apiUrl(`/api/jobs/${activeJob.id}/file`)}
+                src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`)}
                 title="print-dispatch-frame"
                 className="hidden"
               />
@@ -1634,6 +1886,124 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* Password-Protected PDF Unlock Prompt */}
+      {pendingLockedPdf && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {lang === 'hi' ? 'पासवर्ड से सुरक्षित PDF' : 'Password-Protected PDF'}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate max-w-[260px]">
+                    {pendingLockedPdf.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingLockedPdf(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {lang === 'hi'
+                ? 'प्रिंट करने के लिए PDF पासवर्ड दर्ज करें (e-Aadhaar के लिए नाम के पहले 4 CAPITAL अक्षर + जन्म वर्ष)। पासवर्ड सिर्फ आपके डिवाइस पर ही अनलॉक करने के लिए उपयोग होता है।'
+                : 'Enter the PDF password to unlock it for printing (for e-Aadhaar: first 4 CAPITAL letters of name + birth year). Your password stays strictly in your browser.'}
+            </p>
+
+            <div className="flex gap-2">
+              <input
+                type={showLockedPdfPwd ? 'text' : 'password'}
+                value={lockedPdfPwd}
+                onChange={(e) => setLockedPdfPwd(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleUnlockPendingPdf(false);
+                  }
+                }}
+                placeholder={lang === 'hi' ? 'PDF पासवर्ड लिखें...' : 'Enter PDF password...'}
+                className="flex-1 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={() => setShowLockedPdfPwd((v) => !v)}
+                className="min-h-[44px] rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                {showLockedPdfPwd ? (lang === 'hi' ? 'छुपाएं' : 'Hide') : (lang === 'hi' ? 'दिखाएं' : 'Show')}
+              </button>
+            </div>
+
+            {lockedPdfError && (
+              <p className="text-xs font-medium text-red-700">{lockedPdfError}</p>
+            )}
+            {unlockProgressText && (
+              <p className="text-xs font-medium text-blue-700 flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>{unlockProgressText}</span>
+              </p>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                disabled={unlockingLockedPdf}
+                onClick={() => void handleUnlockPendingPdf(false)}
+                className="w-full min-h-[44px] rounded-xl bg-blue-600 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+              >
+                {lang === 'hi' ? 'अनलॉक करें व सीधे प्रिंट के लिए अपलोड करें' : 'Unlock & Upload Full PDF to Print'}
+              </button>
+              <button
+                type="button"
+                disabled={unlockingLockedPdf}
+                onClick={() => void handleUnlockPendingPdf(true)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              >
+                {lang === 'hi'
+                  ? 'अनलॉक करके ID कार्ड (आगे-पीछे 1 पेज) में क्रॉप करें'
+                  : 'Unlock & Crop Front/Back as 1-Page ID Card'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Document & Photo Edit Studio Modal */}
+      {studioOpen && (
+        <DocumentStudio
+          lang={lang}
+          initialMode={studioMode}
+          initialImageUrl={studioInitialImg}
+          initialFilename={studioInitialName}
+          onClose={() => {
+            setStudioOpen(false);
+            setStudioEditingJobId(null);
+          }}
+          onExportReady={async (editedFile, recOpts) => {
+            setStudioOpen(false);
+            if (studioEditingJobId) {
+              const targetId = studioEditingJobId;
+              setStudioEditingJobId(null);
+              await replaceActiveJobFile(targetId, editedFile, recOpts);
+            } else {
+              await uploadFile(editedFile, {
+                ...recOpts,
+                skipPasswordCheck: true,
+              });
+            }
+          }}
+        />
       )}
     </div>
   );

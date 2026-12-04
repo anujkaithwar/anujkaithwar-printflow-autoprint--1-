@@ -1561,6 +1561,88 @@ if (preg_match('#^/api/jobs/([^/]+)/options$#', $route, $m) && $method === 'PATC
     sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
 }
 
+// 8b. Replace Job File (Edited / Cropped / Passport / ID Card / Unlocked PDF before payment)
+if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 'POST') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid') {
+        sendJson(['error' => 'Document cannot be edited after payment.'], 400);
+    }
+    if (empty($_FILES['file']) || ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        sendJson(['error' => 'Please provide an edited document or image file.'], 400);
+    }
+    $file = $_FILES['file'];
+    $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
+    $settings = $shop['settings'];
+    $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    if ((int) $file['size'] > $maxBytes) {
+        sendJson(['error' => 'File exceeds maximum allowed size of ' . $settings['formats']['maxFileSizeMb'] . ' MB.'], 400);
+    }
+    $originalName = basename((string) ($file['name'] ?? 'edited-document.pdf'));
+    $ext = '.' . strtolower(pathinfo($originalName, PATHINFO_EXTENSION) ?: 'bin');
+    $allowed = array_map('strtolower', (array) ($settings['formats']['allowedExtensions'] ?? []));
+    if (!in_array($ext, $allowed, true)) {
+        sendJson(['error' => "Unsupported file format ({$ext})."], 400);
+    }
+
+    $newStoredName = uuidv4() . $ext;
+    $destPath = resolveUploadFilePath($newStoredName);
+    if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
+        sendJson(['error' => 'Failed to save edited file.'], 500);
+    }
+    $oldStored = (string) ($state['jobs'][$jobIdx]['storedFilename'] ?? '');
+    if ($oldStored !== '') {
+        try {
+            $oldPath = resolveUploadFilePath($oldStored);
+            if (file_exists($oldPath)) {
+                @unlink($oldPath);
+            }
+        } catch (Throwable $e) {
+            // Ignore cleanup failure
+        }
+    }
+
+    $detectedPages = detectPageCountPhp($destPath, $ext);
+    $opts = $state['jobs'][$jobIdx]['options'];
+    $reqColor = (string) ($_POST['colorMode'] ?? '');
+    if ($reqColor === 'color' || $reqColor === 'bw') {
+        $opts['colorMode'] = $reqColor;
+    }
+    $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+    $reqPaper = (string) ($_POST['paperSize'] ?? '');
+    if (in_array($reqPaper, $allowedPapers, true)) {
+        $opts['paperSize'] = $reqPaper;
+    }
+    $opts['pageRange'] = 'all';
+
+    $printablePages = parsePageRangeCount('all', $detectedPages);
+    $pricing = computePricing($printablePages, $opts, $settings);
+
+    $state['jobs'][$jobIdx]['originalFilename'] = $originalName;
+    $state['jobs'][$jobIdx]['storedFilename'] = $newStoredName;
+    $state['jobs'][$jobIdx]['mimeType'] = (string) ($file['type'] ?: 'application/octet-stream');
+    $state['jobs'][$jobIdx]['fileExtension'] = $ext;
+    $state['jobs'][$jobIdx]['fileSizeBytes'] = (int) $file['size'];
+    $state['jobs'][$jobIdx]['detectedPages'] = $detectedPages;
+    $state['jobs'][$jobIdx]['printablePages'] = $printablePages;
+    $state['jobs'][$jobIdx]['options'] = $opts;
+    $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
+    $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $settings);
+    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($opts, $settings);
+    $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, (int) $opts['copies'], (float) $pricing['totalAmount'], $settings['loyalty']);
+    saveState($pdo, $state);
+    sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
+}
+
 // 9. Job File Download
 if (preg_match('#^/api/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
     $jobId = $m[1];
@@ -2365,10 +2447,32 @@ if ($route === '/api/agent/pending' && $method === 'GET') {
     if (!$wasOnline || $dirtyJobs) {
         saveState($pdo, $state);
     }
+    $paidRows = [];
+    foreach ($state['jobs'] as $j) {
+        if (($j['shopId'] ?? '') === $shop['id'] && ($j['paymentStatus'] ?? '') === 'paid') {
+            $paidRows[] = [
+                'id' => $j['id'],
+                'code' => $j['code'],
+                'customerName' => $j['customerName'] ?? 'Customer',
+                'customerPhone' => $j['customerPhone'] ?? '',
+                'originalFilename' => $j['originalFilename'] ?? '',
+                'totalAmount' => (float) ($j['pricingBreakdown']['totalAmount'] ?? 0),
+                'currency' => $j['pricingBreakdown']['currency'] ?? 'INR',
+                'paymentMethod' => $j['paymentMethod'] ?? 'upi_qr',
+                'paidAt' => $j['paidAt'] ?? ($j['createdAt'] ?? gmdate('c')),
+                'printStatus' => $j['printStatus'] ?? 'queued',
+            ];
+        }
+    }
+    usort($paidRows, static function ($a, $b) {
+        return strtotime((string) ($b['paidAt'] ?? '')) <=> strtotime((string) ($a['paidAt'] ?? ''));
+    });
+
     sendJson([
         'shopId' => $shop['id'],
         'shopName' => $shop['settings']['shopName'],
         'jobs' => $pending,
+        'recentPaidJobs' => array_slice($paidRows, 0, 15),
         'pcName' => $shop['agentDeviceName'] ?? null,
     ]);
 }

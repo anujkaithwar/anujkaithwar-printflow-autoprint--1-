@@ -1701,6 +1701,97 @@ async function startServer() {
     res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
   });
 
+  app.post('/api/jobs/:id/replace-file', upload.single('file'), async (req, res) => {
+    try {
+      const job = store.jobs.find((j) => j.id === req.params.id);
+      if (!job) {
+        res.status(404).json({ error: 'Print job not found.' });
+        return;
+      }
+      if (job.paymentStatus === 'paid') {
+        res.status(400).json({ error: 'Document cannot be edited after payment.' });
+        return;
+      }
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please provide an edited document or image file.' });
+        return;
+      }
+      const shop = resolveShop(job.shopId);
+      const settings = shop.settings;
+      const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
+      if (file.size > maxBytes) {
+        res.status(400).json({
+          error: `File exceeds maximum allowed size of ${settings.formats.maxFileSizeMb} MB.`,
+        });
+        return;
+      }
+
+      const originalFilename = path.basename(file.originalname || 'edited-document.pdf');
+      const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+      const allowed = settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      if (!allowed.includes(ext)) {
+        res.status(400).json({
+          error: `Unsupported file format (${ext}). Supported: ${allowed.join(', ')}`,
+        });
+        return;
+      }
+
+      const newStoredFilename = `${crypto.randomUUID()}${ext}`;
+      const targetPath = resolveUploadPath(newStoredFilename);
+      fs.writeFileSync(targetPath, file.buffer);
+
+      try {
+        const oldPath = resolveUploadPath(job.storedFilename);
+        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+
+      const detectedPages = await detectPageCount(file.buffer, ext);
+      const rawColor = req.body?.colorMode;
+      if (rawColor === 'color' || rawColor === 'bw') {
+        job.options.colorMode = rawColor;
+      }
+      const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+      const rawPaper = req.body?.paperSize as PaperSize | undefined;
+      if (rawPaper && allowedPapers.includes(rawPaper)) {
+        job.options.paperSize = rawPaper;
+      }
+      job.options.pageRange = 'all';
+
+      job.originalFilename = originalFilename;
+      job.storedFilename = newStoredFilename;
+      job.mimeType = file.mimetype || 'application/octet-stream';
+      job.fileExtension = ext;
+      job.fileSizeBytes = file.size;
+      job.detectedPages = detectedPages;
+      job.printablePages = parsePageRangeCount(job.options.pageRange, detectedPages);
+      job.pricingBreakdown = computePricing(job.printablePages, job.options, settings);
+      job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, settings);
+      job.assignedPrinter = pickAssignedPrinter(job.options, settings);
+      job.loyaltyPointsEarned = computeJobLoyaltyPoints(
+        job.printablePages,
+        job.options.copies,
+        job.pricingBreakdown.totalAmount,
+        settings.loyalty
+      );
+
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+
+      const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
+    } catch (err) {
+      console.error('Replace file error:', err);
+      res.status(500).json({ error: 'Failed to update job document.' });
+    }
+  });
+
   app.get('/api/jobs/:idOrCode', async (req, res) => {
     const q = req.params.idOrCode.trim().toUpperCase();
     const job = store.jobs.find(
@@ -2736,10 +2827,32 @@ async function startServer() {
     if (!wasOnline || pendingJobs.length > 0) {
       saveStore(store);
     }
+    const recentPaidJobs = store.jobs
+      .filter((j) => j.shopId === shop.id && j.paymentStatus === 'paid')
+      .sort((a, b) => {
+        const ta = new Date(a.paidAt || a.createdAt).getTime();
+        const tb = new Date(b.paidAt || b.createdAt).getTime();
+        return tb - ta;
+      })
+      .slice(0, 15)
+      .map((j) => ({
+        id: j.id,
+        code: j.code,
+        customerName: j.customerName,
+        customerPhone: j.customerPhone,
+        originalFilename: j.originalFilename,
+        totalAmount: j.pricingBreakdown.totalAmount,
+        currency: j.pricingBreakdown.currency || 'INR',
+        paymentMethod: j.paymentMethod || 'upi_qr',
+        paidAt: j.paidAt || j.createdAt,
+        printStatus: j.printStatus,
+      }));
+
     res.json({
       shopId: shop.id,
       shopName: shop.settings.shopName,
       jobs: pendingJobs,
+      recentPaidJobs,
       pcName: shop.agentDeviceName || null,
     });
   });

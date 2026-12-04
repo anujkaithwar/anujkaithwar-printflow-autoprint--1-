@@ -1,0 +1,542 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { PDFDocument } from 'pdf-lib';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+export interface CropRectNormalized {
+  x: number; // 0..1
+  y: number; // 0..1
+  w: number; // 0..1
+  h: number; // 0..1
+}
+
+export interface ImageTransformOptions {
+  crop: CropRectNormalized;
+  rotateDeg: number; // 0 | 90 | 180 | 270
+  flipH?: boolean;
+  brightness?: number; // 100 default (60..160)
+  contrast?: number; // 100 default (60..180)
+  bwEnhance?: boolean;
+}
+
+export interface PdfInspectionResult {
+  needsPassword: boolean;
+  incorrectPassword: boolean;
+  pageCount: number;
+}
+
+export async function inspectPdfProtection(
+  fileOrBytes: File | Uint8Array,
+  password?: string
+): Promise<PdfInspectionResult> {
+  const raw =
+    fileOrBytes instanceof Uint8Array
+      ? fileOrBytes
+      : new Uint8Array(await fileOrBytes.arrayBuffer());
+  // Copy buffer because pdf.js transfers/detaches the underlying ArrayBuffer to the worker
+  const copy = raw.slice();
+
+  const loadingTask = pdfjsLib.getDocument({
+    data: copy,
+    password: password || undefined,
+  });
+
+  try {
+    const doc = await loadingTask.promise;
+    const pageCount = doc.numPages;
+    await doc.cleanup();
+    await loadingTask.destroy();
+    return { needsPassword: false, incorrectPassword: false, pageCount };
+  } catch (err: unknown) {
+    void loadingTask.destroy().catch(() => {});
+    const e = err as { name?: string; code?: number; message?: string };
+    if (e?.name === 'PasswordException') {
+      // code 1 = NEED_PASSWORD, code 2 = INCORRECT_PASSWORD
+      const isWrong = e?.code === 2 || Boolean(password);
+      return { needsPassword: true, incorrectPassword: isWrong, pageCount: 0 };
+    }
+    throw err;
+  }
+}
+
+export async function unlockPdfToFile(
+  file: File,
+  password: string,
+  onProgress?: (current: number, total: number) => void
+): Promise<File> {
+  const raw = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({
+    data: raw.slice(),
+    password,
+  });
+
+  const pdfDoc = await loadingTask.promise;
+  const totalPages = pdfDoc.numPages;
+  const outPdf = await PDFDocument.create();
+
+  try {
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      onProgress?.(pageNum, totalPages);
+      const page = await pdfDoc.getPage(pageNum);
+      const baseVp = page.getViewport({ scale: 1.0 });
+      // Keep ~200 DPI crispness without blowing mobile browser memory on huge sheets
+      const targetScale = Math.min(2.4, Math.max(1.5, 1600 / Math.max(baseVp.width, baseVp.height)));
+      const viewport = page.getViewport({ scale: targetScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas 2D context unavailable');
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        canvas,
+        viewport,
+      }).promise;
+
+      const jpegUrl = canvas.toDataURL('image/jpeg', 0.92);
+      const jpegRes = await fetch(jpegUrl);
+      const jpegBytes = new Uint8Array(await jpegRes.arrayBuffer());
+      const embeddedImg = await outPdf.embedJpg(jpegBytes);
+
+      const outPage = outPdf.addPage([baseVp.width, baseVp.height]);
+      outPage.drawImage(embeddedImg, {
+        x: 0,
+        y: 0,
+        width: baseVp.width,
+        height: baseVp.height,
+      });
+
+      page.cleanup();
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await pdfDoc.cleanup();
+    await loadingTask.destroy();
+  }
+
+  const outBytes = await outPdf.save();
+  const baseName = file.name.replace(/\.pdf$/i, '') || 'document';
+  return new File([new Uint8Array(outBytes)], `${baseName}-unlocked.pdf`, {
+    type: 'application/pdf',
+  });
+}
+
+export async function renderPdfPagesAsImages(
+  file: File,
+  password?: string,
+  maxPages = 6
+): Promise<string[]> {
+  const raw = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({
+    data: raw.slice(),
+    password: password || undefined,
+  });
+  const pdfDoc = await loadingTask.promise;
+  const count = Math.min(pdfDoc.numPages, maxPages);
+  const urls: string[] = [];
+
+  try {
+    for (let i = 1; i <= count; i++) {
+      const page = await pdfDoc.getPage(i);
+      const baseVp = page.getViewport({ scale: 1.0 });
+      const scale = Math.min(2.5, Math.max(1.6, 1750 / Math.max(baseVp.width, baseVp.height)));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        canvas,
+        viewport,
+      }).promise;
+
+      urls.push(canvas.toDataURL('image/jpeg', 0.92));
+      page.cleanup();
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await pdfDoc.cleanup();
+    await loadingTask.destroy();
+  }
+
+  return urls;
+}
+
+export function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not load image'));
+    img.src = src;
+  });
+}
+
+export function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function renderTransformedImageDataUrl(
+  srcDataUrl: string,
+  opts: ImageTransformOptions
+): Promise<string> {
+  const img = await loadImageElement(srcDataUrl);
+  const rot = ((opts.rotateDeg % 360) + 360) % 360;
+
+  // Step 1: rotate + flip full image onto intermediate canvas so normalized crop coordinates match visual orientation
+  const rotCanvas = document.createElement('canvas');
+  if (rot === 90 || rot === 270) {
+    rotCanvas.width = img.naturalHeight;
+    rotCanvas.height = img.naturalWidth;
+  } else {
+    rotCanvas.width = img.naturalWidth;
+    rotCanvas.height = img.naturalHeight;
+  }
+  const rCtx = rotCanvas.getContext('2d');
+  if (!rCtx) throw new Error('Canvas unavailable');
+
+  rCtx.save();
+  rCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
+  rCtx.rotate((rot * Math.PI) / 180);
+  if (opts.flipH) {
+    rCtx.scale(-1, 1);
+  }
+  const brightness = opts.brightness ?? 100;
+  const contrast = opts.contrast ?? 100;
+  const grayscale = opts.bwEnhance ? 100 : 0;
+  rCtx.filter = `brightness(${brightness}%) contrast(${contrast}%) grayscale(${grayscale}%)`;
+  rCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+  rCtx.restore();
+
+  // Step 2: apply normalized crop
+  const sx = Math.max(0, Math.min(rotCanvas.width - 1, Math.round(opts.crop.x * rotCanvas.width)));
+  const sy = Math.max(0, Math.min(rotCanvas.height - 1, Math.round(opts.crop.y * rotCanvas.height)));
+  const sw = Math.max(10, Math.min(rotCanvas.width - sx, Math.round(opts.crop.w * rotCanvas.width)));
+  const sh = Math.max(10, Math.min(rotCanvas.height - sy, Math.round(opts.crop.h * rotCanvas.height)));
+
+  const outCanvas = document.createElement('canvas');
+  // Cap maximum output dimension cleanly to 2400px for crisp 300dpi print without excessive size
+  const maxDim = 2400;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  outCanvas.width = Math.max(1, Math.round(sw * scale));
+  outCanvas.height = Math.max(1, Math.round(sh * scale));
+
+  const oCtx = outCanvas.getContext('2d');
+  if (!oCtx) throw new Error('Canvas unavailable');
+  oCtx.fillStyle = '#ffffff';
+  oCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+  oCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outCanvas.width, outCanvas.height);
+
+  return outCanvas.toDataURL('image/jpeg', 0.94);
+}
+
+export async function buildMultiPagePdfFromCanvases(
+  canvases: HTMLCanvasElement[],
+  pageWidthPt: number,
+  pageHeightPt: number,
+  filename: string
+): Promise<File> {
+  const pdf = await PDFDocument.create();
+  for (const canvas of canvases) {
+    const jpegUrl = canvas.toDataURL('image/jpeg', 0.93);
+    const res = await fetch(jpegUrl);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const img = await pdf.embedJpg(bytes);
+    const page = pdf.addPage([pageWidthPt, pageHeightPt]);
+    page.drawImage(img, {
+      x: 0,
+      y: 0,
+      width: pageWidthPt,
+      height: pageHeightPt,
+    });
+  }
+  const saved = await pdf.save();
+  return new File([new Uint8Array(saved)], filename, { type: 'application/pdf' });
+}
+
+function drawImageContainOrCover(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  mode: 'contain' | 'cover'
+) {
+  const imgRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
+  const boxRatio = dw / Math.max(1, dh);
+  if (mode === 'contain') {
+    let drawW = dw;
+    let drawH = dh;
+    if (imgRatio > boxRatio) {
+      drawH = dw / imgRatio;
+    } else {
+      drawW = dh * imgRatio;
+    }
+    const ox = dx + (dw - drawW) / 2;
+    const oy = dy + (dh - drawH) / 2;
+    ctx.drawImage(img, ox, oy, drawW, drawH);
+  } else {
+    let sx = 0;
+    let sy = 0;
+    let sw = img.naturalWidth;
+    let sh = img.naturalHeight;
+    if (imgRatio > boxRatio) {
+      sw = img.naturalHeight * boxRatio;
+      sx = (img.naturalWidth - sw) / 2;
+    } else {
+      sh = img.naturalWidth / boxRatio;
+      sy = (img.naturalHeight - sh) / 2;
+    }
+    ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+  }
+}
+
+export interface PassportSheetConfig {
+  photoDataUrl: string;
+  paper: 'A4' | 'Photo_4x6';
+  sizePreset: '35x45' | '25x30' | '51x51';
+  copies: number;
+  showBorder: boolean;
+  gapMm: number;
+}
+
+export async function renderPassportSheetCanvases(
+  cfg: PassportSheetConfig,
+  dpi = 200
+): Promise<{ canvases: HTMLCanvasElement[]; pagePt: [number, number] }> {
+  const mmToPx = (mm: number) => Math.round((mm / 25.4) * dpi);
+  const paperMm = cfg.paper === 'Photo_4x6' ? { w: 152.4, h: 101.6 } : { w: 210, h: 297 };
+  const pagePt: [number, number] =
+    cfg.paper === 'Photo_4x6' ? [432, 288] : [595.28, 841.89];
+
+  const photoMm =
+    cfg.sizePreset === '25x30'
+      ? { w: 25, h: 30 }
+      : cfg.sizePreset === '51x51'
+      ? { w: 50.8, h: 50.8 }
+      : { w: 35, h: 45 };
+
+  const marginMm = cfg.paper === 'Photo_4x6' ? 4 : 8;
+  const usableW = paperMm.w - marginMm * 2;
+  const usableH = paperMm.h - marginMm * 2;
+  const cols = Math.max(1, Math.floor((usableW + cfg.gapMm) / (photoMm.w + cfg.gapMm)));
+  const rows = Math.max(1, Math.floor((usableH + cfg.gapMm) / (photoMm.h + cfg.gapMm)));
+  const perPage = cols * rows;
+  const totalCopies = Math.max(1, Math.min(60, cfg.copies));
+  const totalPages = Math.max(1, Math.ceil(totalCopies / perPage));
+
+  const img = await loadImageElement(cfg.photoDataUrl);
+  const pageWpx = mmToPx(paperMm.w);
+  const pageHpx = mmToPx(paperMm.h);
+  const cellWpx = mmToPx(photoMm.w);
+  const cellHpx = mmToPx(photoMm.h);
+  const gapPx = mmToPx(cfg.gapMm);
+  const gridTotalW = cols * cellWpx + (cols - 1) * gapPx;
+  const startX = Math.round((pageWpx - gridTotalW) / 2);
+  const startY = mmToPx(marginMm);
+
+  const canvases: HTMLCanvasElement[] = [];
+  let drawn = 0;
+
+  for (let p = 0; p < totalPages; p++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = pageWpx;
+    canvas.height = pageHpx;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pageWpx, pageHpx);
+
+    for (let r = 0; r < rows && drawn < totalCopies; r++) {
+      for (let c = 0; c < cols && drawn < totalCopies; c++) {
+        const x = startX + c * (cellWpx + gapPx);
+        const y = startY + r * (cellHpx + gapPx);
+        drawImageContainOrCover(ctx, img, x, y, cellWpx, cellHpx, 'cover');
+        if (cfg.showBorder) {
+          ctx.strokeStyle = '#64748b';
+          ctx.lineWidth = Math.max(1, Math.round(dpi / 150));
+          ctx.strokeRect(x, y, cellWpx, cellHpx);
+        }
+        drawn++;
+      }
+    }
+    canvases.push(canvas);
+  }
+
+  return { canvases, pagePt };
+}
+
+export interface A4GridConfig {
+  imageDataUrls: string[];
+  perPage: 1 | 2 | 4 | 6 | 8 | 9 | 12 | 16;
+  orientation: 'portrait' | 'landscape';
+  fitMode: 'contain' | 'cover';
+  showBorder: boolean;
+  gapMm: number;
+}
+
+export async function renderA4GridCanvases(
+  cfg: A4GridConfig,
+  dpi = 180
+): Promise<{ canvases: HTMLCanvasElement[]; pagePt: [number, number] }> {
+  const mmToPx = (mm: number) => Math.round((mm / 25.4) * dpi);
+  const isLand = cfg.orientation === 'landscape';
+  const paperMm = isLand ? { w: 297, h: 210 } : { w: 210, h: 297 };
+  const pagePt: [number, number] = isLand ? [841.89, 595.28] : [595.28, 841.89];
+
+  const gridMap: Record<number, { cols: number; rows: number }> = {
+    1: { cols: 1, rows: 1 },
+    2: isLand ? { cols: 2, rows: 1 } : { cols: 1, rows: 2 },
+    4: { cols: 2, rows: 2 },
+    6: isLand ? { cols: 3, rows: 2 } : { cols: 2, rows: 3 },
+    8: isLand ? { cols: 4, rows: 2 } : { cols: 2, rows: 4 },
+    9: { cols: 3, rows: 3 },
+    12: isLand ? { cols: 4, rows: 3 } : { cols: 3, rows: 4 },
+    16: { cols: 4, rows: 4 },
+  };
+  const { cols, rows } = gridMap[cfg.perPage] || { cols: 2, rows: 2 };
+  const marginPx = mmToPx(8);
+  const gapPx = mmToPx(cfg.gapMm);
+  const pageWpx = mmToPx(paperMm.w);
+  const pageHpx = mmToPx(paperMm.h);
+  const cellW = Math.floor((pageWpx - marginPx * 2 - (cols - 1) * gapPx) / cols);
+  const cellH = Math.floor((pageHpx - marginPx * 2 - (rows - 1) * gapPx) / rows);
+
+  const loadedImgs = await Promise.all(cfg.imageDataUrls.map((u) => loadImageElement(u)));
+  const totalPages = Math.max(1, Math.ceil(loadedImgs.length / cfg.perPage));
+  const canvases: HTMLCanvasElement[] = [];
+
+  for (let p = 0; p < totalPages; p++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = pageWpx;
+    canvas.height = pageHpx;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pageWpx, pageHpx);
+
+    const startIdx = p * cfg.perPage;
+    for (let slot = 0; slot < cfg.perPage; slot++) {
+      const img = loadedImgs[startIdx + slot];
+      if (!img) break;
+      const r = Math.floor(slot / cols);
+      const c = slot % cols;
+      const x = marginPx + c * (cellW + gapPx);
+      const y = marginPx + r * (cellH + gapPx);
+      drawImageContainOrCover(ctx, img, x, y, cellW, cellH, cfg.fitMode);
+      if (cfg.showBorder) {
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = Math.max(1, Math.round(dpi / 160));
+        ctx.strokeRect(x, y, cellW, cellH);
+      }
+    }
+    canvases.push(canvas);
+  }
+
+  return { canvases, pagePt };
+}
+
+export interface IdCardSheetConfig {
+  frontDataUrl: string | null;
+  backDataUrl: string | null;
+  layout: 'stacked' | 'side_by_side';
+  cardScale: 'standard' | 'large';
+  showCutBorder: boolean;
+}
+
+export async function renderIdCardA4Canvas(
+  cfg: IdCardSheetConfig,
+  dpi = 200
+): Promise<{ canvas: HTMLCanvasElement; pagePt: [number, number] }> {
+  const mmToPx = (mm: number) => Math.round((mm / 25.4) * dpi);
+  const pageWpx = mmToPx(210);
+  const pageHpx = mmToPx(297);
+  const pagePt: [number, number] = [595.28, 841.89];
+
+  // ISO ID-1 (Aadhaar / PAN / Voter Card): 85.6mm x 54mm (or larger clear print 96mm x 60.5mm)
+  const cardMm =
+    cfg.cardScale === 'large'
+      ? cfg.layout === 'side_by_side'
+        ? { w: 92, h: 58 }
+        : { w: 112, h: 70.6 }
+      : { w: 85.6, h: 54 };
+
+  const cardWpx = mmToPx(cardMm.w);
+  const cardHpx = mmToPx(cardMm.h);
+  const gapPx = mmToPx(12);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = pageWpx;
+  canvas.height = pageHpx;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, pageWpx, pageHpx);
+
+  const drawSlot = async (
+    dataUrl: string | null,
+    x: number,
+    y: number,
+    label: string
+  ) => {
+    if (dataUrl) {
+      const img = await loadImageElement(dataUrl);
+      drawImageContainOrCover(ctx, img, x, y, cardWpx, cardHpx, 'contain');
+    } else {
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(x, y, cardWpx, cardHpx);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `${Math.round(dpi * 0.14)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(label, x + cardWpx / 2, y + cardHpx / 2);
+    }
+    if (cfg.showCutBorder) {
+      ctx.save();
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = Math.max(1, Math.round(dpi / 150));
+      ctx.setLineDash([Math.round(dpi * 0.04), Math.round(dpi * 0.03)]);
+      ctx.strokeRect(x, y, cardWpx, cardHpx);
+      ctx.restore();
+    }
+  };
+
+  if (cfg.layout === 'side_by_side') {
+    const totalW = cardWpx * 2 + gapPx;
+    const startX = Math.round((pageWpx - totalW) / 2);
+    const startY = mmToPx(24);
+    await drawSlot(cfg.frontDataUrl, startX, startY, 'FRONT SIDE');
+    await drawSlot(cfg.backDataUrl, startX + cardWpx + gapPx, startY, 'BACK SIDE');
+  } else {
+    const startX = Math.round((pageWpx - cardWpx) / 2);
+    const frontY = mmToPx(24);
+    const backY = frontY + cardHpx + gapPx;
+    await drawSlot(cfg.frontDataUrl, startX, frontY, 'FRONT SIDE');
+    await drawSlot(cfg.backDataUrl, startX, backY, 'BACK SIDE');
+  }
+
+  return { canvas, pagePt };
+}

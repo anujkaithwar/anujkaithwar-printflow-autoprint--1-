@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Award,
+  Bell,
   Bluetooth,
   Cable,
   Check,
@@ -29,7 +30,10 @@ import {
   Store,
   Trash2,
   Usb,
+  Volume2,
+  VolumeX,
   Wifi,
+  X,
   XCircle,
 } from 'lucide-react';
 import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
@@ -180,6 +184,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return window.localStorage.getItem('printflow_admin_browser_autoprint') === '1';
   });
   const autoPrintedJobsRef = useRef<Set<string>>(new Set());
+  const seenPaidIdsRef = useRef<Set<string>>(new Set());
+  const initializedPayFeedRef = useRef(false);
+  const [paySoundEnabled, setPaySoundEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return window.localStorage.getItem('printflow_admin_pay_sound') !== '0';
+  });
+  const paySoundEnabledRef = useRef<boolean>(paySoundEnabled);
+  const [paymentToast, setPaymentToast] = useState<{
+    id: string;
+    code: string;
+    customerName: string;
+    amount: number;
+    method: string;
+    paidAt: string;
+    originalFilename: string;
+  } | null>(null);
+
+  const playPaymentChime = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [880, 1174.66].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+        gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.12 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.12 + 0.28);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.12);
+        osc.stop(now + idx * 0.12 + 0.3);
+      });
+      setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 900);
+    } catch {
+      // Ignore Web Audio restriction before first gesture
+    }
+  }, []);
   const isPreviewDomain =
     typeof window !== 'undefined' &&
     /(?:\.run\.app|localhost|127\.0\.0\.1)/i.test(window.location.hostname);
@@ -238,10 +288,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }
         if (jobsRes.ok) {
           const data = await jobsRes.json();
+          const loadedJobs = (data.jobs || []) as PrintJob[];
           const loadedShops = (data.shops || []) as ShopConfig[];
-          setJobs(data.jobs || []);
+          setJobs(loadedJobs);
           setShops(loadedShops);
           setStats(data.stats || null);
+
+          const paidChronological = loadedJobs
+            .filter((j) => j.paymentStatus === 'paid')
+            .slice()
+            .sort((a, b) => {
+              const ta = new Date(a.paidAt || a.createdAt).getTime();
+              const tb = new Date(b.paidAt || b.createdAt).getTime();
+              return ta - tb;
+            });
+
+          let latestUnseenPaid: PrintJob | null = null;
+          for (const pj of paidChronological) {
+            if (seenPaidIdsRef.current.has(pj.id)) continue;
+            seenPaidIdsRef.current.add(pj.id);
+            if (!initializedPayFeedRef.current) {
+              const paidMs = pj.paidAt ? new Date(pj.paidAt).getTime() : 0;
+              if (!paidMs || Date.now() - paidMs > 90_000) {
+                continue;
+              }
+            }
+            latestUnseenPaid = pj;
+          }
+          initializedPayFeedRef.current = true;
+
+          if (latestUnseenPaid) {
+            setPaymentToast({
+              id: latestUnseenPaid.id,
+              code: latestUnseenPaid.code,
+              customerName: latestUnseenPaid.customerName || 'Customer',
+              amount: latestUnseenPaid.pricingBreakdown?.totalAmount ?? 0,
+              method: latestUnseenPaid.paymentMethod || 'upi_qr',
+              paidAt: latestUnseenPaid.paidAt || new Date().toISOString(),
+              originalFilename: latestUnseenPaid.originalFilename,
+            });
+            if (paySoundEnabledRef.current) {
+              playPaymentChime();
+            }
+          }
 
           const targetEditId =
             editingShopId && loadedShops.some((s) => s.id === editingShopId)
@@ -261,7 +350,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         // Ignore transient network error
       }
     },
-    [selectedShopId, editingShopId]
+    [selectedShopId, editingShopId, playPaymentChime]
   );
 
   const fetchSystemPrinters = useCallback(
@@ -1154,26 +1243,109 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={browserAutoPrintEnabled}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setBrowserAutoPrintEnabled(checked);
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !paySoundEnabled;
+                  setPaySoundEnabled(next);
+                  paySoundEnabledRef.current = next;
                   if (typeof window !== 'undefined') {
-                    window.localStorage.setItem('printflow_admin_browser_autoprint', checked ? '1' : '0');
+                    window.localStorage.setItem('printflow_admin_pay_sound', next ? '1' : '0');
                   }
+                  if (next) playPaymentChime();
                 }}
-                className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              <span>
-                {lang === 'hi'
-                  ? 'इस काउंटर ब्राउज़र में ऑटो-प्रिंट चालू करें'
-                  : 'Auto-Print Paid Jobs in This Browser'}
-              </span>
-            </label>
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  paySoundEnabled
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {paySoundEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 text-emerald-700" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+                )}
+                <span>
+                  {paySoundEnabled
+                    ? lang === 'hi'
+                      ? 'पेमेंट अलर्ट: ON'
+                      : 'Pay Alert: ON'
+                    : lang === 'hi'
+                    ? 'पेमेंट अलर्ट: Muted'
+                    : 'Pay Alert: Muted'}
+                </span>
+              </button>
+
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none whitespace-nowrap shrink-0">
+                <input
+                  type="checkbox"
+                  checked={browserAutoPrintEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setBrowserAutoPrintEnabled(checked);
+                    if (typeof window !== 'undefined') {
+                      window.localStorage.setItem('printflow_admin_browser_autoprint', checked ? '1' : '0');
+                    }
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>
+                  {lang === 'hi'
+                    ? 'इस काउंटर ब्राउज़र में ऑटो-प्रिंट चालू करें'
+                    : 'Auto-Print Paid Jobs in This Browser'}
+                </span>
+              </label>
+            </div>
           </div>
+
+          {paymentToast && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-emerald-950">
+                      {lang === 'hi' ? 'शॉप पर नया पेमेंट प्राप्त हुआ!' : 'New Shop Payment Received!'}
+                    </span>
+                    <span className="text-sm font-bold font-mono tabular-nums text-emerald-800">
+                      ₹{paymentToast.amount.toFixed(2)}
+                    </span>
+                    <span className="text-xs font-mono text-emerald-700">
+                      {paymentToast.code}
+                    </span>
+                  </div>
+                  <p className="text-xs text-emerald-900 mt-0.5">
+                    {paymentToast.customerName} · {paymentToast.originalFilename} ·{' '}
+                    <span className="uppercase font-semibold">{paymentToast.method.replace('_', ' ')}</span>
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMonitoredJobId(paymentToast.id)}
+                  className="min-h-[34px] rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {lang === 'hi' ? 'प्रिंट स्टेटस देखें' : 'Track Print'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentToast(null)}
+                  aria-label="Dismiss payment notification"
+                  className="min-h-[34px] inline-flex items-center justify-center rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Live Print Status Monitor (2s /api/print-status/{jobId} poll) */}
           {(() => {
