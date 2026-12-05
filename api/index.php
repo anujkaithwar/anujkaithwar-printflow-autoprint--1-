@@ -760,6 +760,7 @@ function awardLoyaltyPointsForJob(array &$state, array &$job): void
 function sanitizeJobForPublic(array $job): array
 {
     $out = $job;
+    unset($out['printSubsetFilename']);
     $out['customerPhone'] = maskPhone((string) ($job['customerPhone'] ?? ''));
     $out['utrNumber'] = !empty($job['utrNumber'])
         ? substr((string) $job['utrNumber'], 0, 4) . '••••' . substr((string) $job['utrNumber'], -3)
@@ -767,11 +768,18 @@ function sanitizeJobForPublic(array $job): array
     return $out;
 }
 
-function parsePageRangeCount(string $pageRange, int $detectedPages): int
+function normalizePageRangeKeyPhp(string $pageRange): string
 {
+    $trimmed = strtolower(preg_replace('/\s+/', '', trim($pageRange)) ?? '');
+    return $trimmed === '' ? 'all' : $trimmed;
+}
+
+function parsePageRangeNumbersPhp(string $pageRange, int $detectedPages): array
+{
+    $total = max(0, $detectedPages);
     $trimmed = strtolower(trim($pageRange));
-    if ($trimmed === '' || $trimmed === 'all') {
-        return $detectedPages;
+    if ($trimmed === '' || $trimmed === 'all' || $total <= 0) {
+        return $total > 0 ? range(1, $total) : [];
     }
     $selected = [];
     foreach (explode(',', $trimmed) as $part) {
@@ -781,19 +789,81 @@ function parsePageRangeCount(string $pageRange, int $detectedPages): int
         }
         if (strpos($seg, '-') !== false) {
             [$sStr, $eStr] = explode('-', $seg, 2);
-            $start = max(1, (int) $sStr ?: 1);
-            $end = min($detectedPages, (int) $eStr ?: $detectedPages);
+            $sRaw = trim($sStr);
+            $eRaw = trim($eStr);
+            $start = max(1, (is_numeric($sRaw) ? (int) $sRaw : 1));
+            $end = min($total, (is_numeric($eRaw) ? (int) $eRaw : $total));
             for ($i = $start; $i <= $end; $i++) {
                 $selected[$i] = true;
             }
         } else {
             $p = (int) $seg;
-            if ($p >= 1 && $p <= $detectedPages) {
+            if ($p >= 1 && $p <= $total) {
                 $selected[$p] = true;
             }
         }
     }
-    return count($selected) > 0 ? count($selected) : $detectedPages;
+    if (count($selected) === 0) {
+        return $total > 0 ? range(1, $total) : [];
+    }
+    $pages = array_keys($selected);
+    sort($pages, SORT_NUMERIC);
+    return $pages;
+}
+
+function parsePageRangeCount(string $pageRange, int $detectedPages): int
+{
+    return count(parsePageRangeNumbersPhp($pageRange, $detectedPages));
+}
+
+function isCustomPdfPageRangePhp(array $job): bool
+{
+    if (strtolower((string) ($job['fileExtension'] ?? '')) !== '.pdf') {
+        return false;
+    }
+    $detected = max(1, (int) ($job['detectedPages'] ?? 1));
+    if ($detected <= 1) {
+        return false;
+    }
+    $range = (string) ($job['options']['pageRange'] ?? 'all');
+    $selected = parsePageRangeNumbersPhp($range, $detected);
+    return count($selected) > 0 && count($selected) < $detected;
+}
+
+function unlinkPrintSubsetPhp(array &$job): void
+{
+    $oldSub = (string) ($job['printSubsetFilename'] ?? '');
+    if ($oldSub !== '') {
+        try {
+            $subPath = resolveUploadFilePath($oldSub);
+            if (file_exists($subPath)) {
+                @unlink($subPath);
+            }
+        } catch (Throwable $e) {
+            // Ignore cleanup failure
+        }
+    }
+    unset($job['printSubsetFilename'], $job['printSubsetPageRange']);
+}
+
+function resolvePrintableFilePhp(array $job): array
+{
+    $originalPath = resolveUploadFilePath((string) ($job['storedFilename'] ?? ''));
+    if (isCustomPdfPageRangePhp($job) && !empty($job['printSubsetFilename'])) {
+        $targetKey = normalizePageRangeKeyPhp((string) ($job['options']['pageRange'] ?? 'all'));
+        $storedKey = normalizePageRangeKeyPhp((string) ($job['printSubsetPageRange'] ?? ''));
+        if ($storedKey === $targetKey) {
+            try {
+                $subPath = resolveUploadFilePath((string) $job['printSubsetFilename']);
+                if (file_exists($subPath)) {
+                    return ['path' => $subPath, 'sliced' => true];
+                }
+            } catch (Throwable $e) {
+                // Fall back to original
+            }
+        }
+    }
+    return ['path' => $originalPath, 'sliced' => false];
 }
 
 function computePricing(int $printablePages, array $options, array $settings): array
@@ -1237,7 +1307,8 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
 
     if ($bridge === 'ipp_network' && $networkEndpoint !== null) {
         try {
-            $filePath = resolveUploadFilePath((string) ($job['storedFilename'] ?? ''));
+            $resolvedFile = resolvePrintableFilePhp($job);
+            $filePath = $resolvedFile['path'];
             $fileBytes = @file_get_contents($filePath);
             if ($fileBytes === false) {
                 throw new RuntimeException('Stored document file not found on disk.');
@@ -1781,6 +1852,11 @@ if (preg_match('#^/api/jobs/([^/]+)/options$#', $route, $m) && $method === 'PATC
     $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $shop['settings']);
     $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($newOpts, $shop['settings']);
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, $newOpts['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']);
+    $targetKey = normalizePageRangeKeyPhp($newOpts['pageRange']);
+    $storedKey = normalizePageRangeKeyPhp((string) ($state['jobs'][$jobIdx]['printSubsetPageRange'] ?? ''));
+    if (!isCustomPdfPageRangePhp($state['jobs'][$jobIdx]) || $targetKey !== $storedKey) {
+        unlinkPrintSubsetPhp($state['jobs'][$jobIdx]);
+    }
     saveState($pdo, $state);
     sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
 }
@@ -1834,6 +1910,7 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
             // Ignore cleanup failure
         }
     }
+    unlinkPrintSubsetPhp($state['jobs'][$jobIdx]);
 
     $detectedPages = detectPageCountPhp($destPath, $ext);
     $opts = $state['jobs'][$jobIdx]['options'];
@@ -1867,6 +1944,52 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
 }
 
+// 8c. Upload Sliced Print Subset PDF for Custom Page Range (before payment)
+if (preg_match('#^/api/jobs/([^/]+)/print-subset$#', $route, $m) && $method === 'POST') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid') {
+        sendJson(['error' => 'Print subset cannot be modified after payment.'], 400);
+    }
+    if (strtolower((string) ($state['jobs'][$jobIdx]['fileExtension'] ?? '')) !== '.pdf') {
+        sendJson(['error' => 'Page range subsets are only supported for PDF documents.'], 400);
+    }
+    if (empty($_FILES['file']) || ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        sendJson(['error' => 'Sliced PDF file is required.'], 400);
+    }
+    $file = $_FILES['file'];
+    $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
+    $maxBytes = ((int) ($shop['settings']['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    if ((int) $file['size'] > $maxBytes) {
+        sendJson(['error' => 'Subset PDF exceeds maximum allowed file size.'], 400);
+    }
+    $rangeKey = normalizePageRangeKeyPhp((string) ($_POST['pageRange'] ?? ($state['jobs'][$jobIdx]['options']['pageRange'] ?? 'all')));
+    if ($rangeKey === 'all') {
+        unlinkPrintSubsetPhp($state['jobs'][$jobIdx]);
+        saveState($pdo, $state);
+        sendJson(['ok' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
+    }
+    $subsetName = uuidv4() . '.pdf';
+    $destPath = resolveUploadFilePath($subsetName);
+    if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
+        sendJson(['error' => 'Failed to save print page range subset.'], 500);
+    }
+    unlinkPrintSubsetPhp($state['jobs'][$jobIdx]);
+    $state['jobs'][$jobIdx]['printSubsetFilename'] = $subsetName;
+    $state['jobs'][$jobIdx]['printSubsetPageRange'] = $rangeKey;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
+}
+
 // 9. Job File Download
 if (preg_match('#^/api/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
     $jobId = $m[1];
@@ -1880,11 +2003,23 @@ if (preg_match('#^/api/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
     if (!$job) {
         sendJson(['error' => 'File not found.'], 404);
     }
+    $wantOriginal = (($_GET['original'] ?? '') === '1');
+    $wantPrintable = (($_GET['forPrint'] ?? '') === '1') || (($job['paymentStatus'] ?? '') === 'paid');
     $filePath = resolveUploadFilePath((string) $job['storedFilename']);
+    $sliced = false;
+    if (!$wantOriginal && $wantPrintable) {
+        $resolved = resolvePrintableFilePhp($job);
+        $filePath = $resolved['path'];
+        $sliced = !empty($resolved['sliced']);
+    }
     if (!file_exists($filePath)) {
         sendJson(['error' => 'Stored file no longer exists.'], 404);
     }
     header('X-Content-Type-Options: nosniff');
+    if ($sliced) {
+        header('X-PrintFlow-Sliced: 1');
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+    }
     $mime = (string) ($job['mimeType'] ?: 'application/octet-stream');
     $extLower = strtolower((string) ($job['fileExtension'] ?? ''));
     $forceAttach = in_array($extLower, ['.svg', '.html', '.htm', '.xml'], true) || stripos($mime, 'html') !== false || stripos($mime, 'svg') !== false;
@@ -2724,11 +2859,15 @@ if (preg_match('#^/api/agent/jobs/([^/]+)/file$#', $route, $m) && $method === 'G
         }
     }
     saveState($pdo, $state);
-    $filePath = resolveUploadFilePath((string) $job['storedFilename']);
+    $resolved = resolvePrintableFilePhp($job);
+    $filePath = $resolved['path'];
     if (!file_exists($filePath)) {
         sendJson(['error' => 'Stored file not found.'], 404);
     }
     header('X-Content-Type-Options: nosniff');
+    if (!empty($resolved['sliced'])) {
+        header('X-PrintFlow-Sliced: 1');
+    }
     header('Content-Type: ' . ($job['mimeType'] ?: 'application/octet-stream'));
     header('Content-Length: ' . filesize($filePath));
     readfile($filePath);
@@ -3346,6 +3485,12 @@ if (preg_match('#^/api/admin/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE
                 $fp = resolveUploadFilePath((string) ($removed['storedFilename'] ?? ''));
                 if (file_exists($fp)) {
                     @unlink($fp);
+                }
+                if (!empty($removed['printSubsetFilename'])) {
+                    $subFp = resolveUploadFilePath((string) $removed['printSubsetFilename']);
+                    if (file_exists($subFp)) {
+                        @unlink($subFp);
+                    }
                 }
             } catch (Throwable $e) {
             }

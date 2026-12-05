@@ -556,8 +556,9 @@ function maskPhone(phone: string): string {
 function sanitizeJobForPublic(job: PrintJob): PrintJob {
   const key = normalizePhoneKey(job.customerPhone);
   const account = key ? store.loyaltyAccounts[key] : undefined;
+  const { printSubsetFilename: _omitSubset, ...safeJob } = job;
   return {
-    ...job,
+    ...safeJob,
     customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : '',
     loyaltyCustomerBalance: account ? account.points : job.loyaltyCustomerBalance,
   };
@@ -731,25 +732,124 @@ function verifyShopAgentKey(req: Request): ShopConfig | null {
   return null;
 }
 
-function parsePageRangeCount(pageRange: string, detectedPages: number): number {
-  const trimmed = pageRange.trim().toLowerCase();
-  if (!trimmed || trimmed === 'all') return detectedPages;
+function normalizePageRangeKey(pageRange: string): string {
+  const trimmed = String(pageRange || '').trim().toLowerCase().replace(/\s+/g, '');
+  return trimmed === '' ? 'all' : trimmed;
+}
+
+function parsePageRangeNumbers(pageRange: string, detectedPages: number): number[] {
+  const total = Math.max(0, Math.floor(detectedPages || 0));
+  const trimmed = String(pageRange || '').trim().toLowerCase();
+  if (!trimmed || trimmed === 'all' || total <= 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
   const selected = new Set<number>();
   const parts = trimmed.split(',');
   for (const part of parts) {
     const seg = part.trim();
     if (!seg) continue;
     if (seg.includes('-')) {
-      const [startStr, endStr] = seg.split('-');
-      const start = Math.max(1, Number.parseInt(startStr, 10) || 1);
-      const end = Math.min(detectedPages, Number.parseInt(endStr, 10) || detectedPages);
+      const [startStr, endStr] = seg.split('-', 2);
+      const startRaw = Number.parseInt(startStr.trim(), 10);
+      const endRaw = Number.parseInt(endStr.trim(), 10);
+      const start = Math.max(1, Number.isFinite(startRaw) ? startRaw : 1);
+      const end = Math.min(total, Number.isFinite(endRaw) ? endRaw : total);
       for (let i = start; i <= end; i++) selected.add(i);
     } else {
       const p = Number.parseInt(seg, 10);
-      if (p >= 1 && p <= detectedPages) selected.add(p);
+      if (Number.isFinite(p) && p >= 1 && p <= total) selected.add(p);
     }
   }
-  return selected.size > 0 ? selected.size : detectedPages;
+  if (selected.size === 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  return Array.from(selected).sort((a, b) => a - b);
+}
+
+function parsePageRangeCount(pageRange: string, detectedPages: number): number {
+  return parsePageRangeNumbers(pageRange, detectedPages).length;
+}
+
+function isCustomPdfPageRange(job: PrintJob): boolean {
+  if ((job.fileExtension || '').toLowerCase() !== '.pdf') return false;
+  if ((job.detectedPages || 1) <= 1) return false;
+  const selected = parsePageRangeNumbers(job.options?.pageRange || 'all', job.detectedPages);
+  return selected.length > 0 && selected.length < job.detectedPages;
+}
+
+function unlinkPrintSubsetFile(job: PrintJob): void {
+  if (job.printSubsetFilename) {
+    try {
+      const p = resolveUploadPath(job.printSubsetFilename);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // Ignore cleanup failure
+    }
+  }
+  delete job.printSubsetFilename;
+  delete job.printSubsetPageRange;
+}
+
+async function ensurePdfSubsetForJob(
+  job: PrintJob
+): Promise<{ filePath: string; buffer?: Buffer; sliced: boolean }> {
+  const originalPath = resolveUploadPath(job.storedFilename);
+  if (!isCustomPdfPageRange(job)) {
+    if (job.printSubsetFilename) {
+      unlinkPrintSubsetFile(job);
+      saveStore(store);
+    }
+    return { filePath: originalPath, sliced: false };
+  }
+
+  const targetKey = normalizePageRangeKey(job.options.pageRange);
+  if (job.printSubsetFilename && job.printSubsetPageRange === targetKey) {
+    try {
+      const cachedPath = resolveUploadPath(job.printSubsetFilename);
+      if (fs.existsSync(cachedPath)) {
+        return { filePath: cachedPath, sliced: true };
+      }
+    } catch {
+      // Rebuild subset if cached path invalid
+    }
+  }
+
+  try {
+    if (!fs.existsSync(originalPath)) {
+      return { filePath: originalPath, sliced: false };
+    }
+    const origBytes = fs.readFileSync(originalPath);
+    const srcDoc = await PDFDocument.load(origBytes, { ignoreEncryption: true });
+    const actualPages = srcDoc.getPageCount() || job.detectedPages;
+    const selectedPages = parsePageRangeNumbers(job.options.pageRange, actualPages);
+    if (selectedPages.length === 0 || selectedPages.length >= actualPages) {
+      unlinkPrintSubsetFile(job);
+      saveStore(store);
+      return { filePath: originalPath, sliced: false };
+    }
+
+    const outDoc = await PDFDocument.create();
+    const copied = await outDoc.copyPages(
+      srcDoc,
+      selectedPages.map((p) => p - 1)
+    );
+    copied.forEach((p) => outDoc.addPage(p));
+    const outBytes = await outDoc.save();
+    const outBuf = Buffer.from(outBytes);
+
+    unlinkPrintSubsetFile(job);
+    const subsetFilename = `${crypto.randomUUID()}.pdf`;
+    const subsetPath = resolveUploadPath(subsetFilename);
+    fs.writeFileSync(subsetPath, outBuf);
+
+    job.printSubsetFilename = subsetFilename;
+    job.printSubsetPageRange = targetKey;
+    saveStore(store);
+    return { filePath: subsetPath, buffer: outBuf, sliced: true };
+  } catch (err) {
+    console.warn(`PDF subset slice skipped for ${job.code}:`, err);
+    return { filePath: originalPath, sliced: false };
+  }
 }
 
 function computePricing(
@@ -1072,8 +1172,8 @@ function triggerAutoPrintPipeline(jobId: string): void {
 
     void (async () => {
       try {
-        const filePath = resolveUploadPath(job.storedFilename);
-        const fileBuffer = fs.readFileSync(filePath);
+        const resolved = await ensurePdfSubsetForJob(job);
+        const fileBuffer = resolved.buffer ?? fs.readFileSync(resolved.filePath);
         const netRes = await dispatchToNetworkPrinter({
           endpoint: networkEndpoint,
           fileBuffer,
@@ -1878,6 +1978,10 @@ async function startServer() {
         loyaltyAwarded: false,
       };
 
+      if (isCustomPdfPageRange(job)) {
+        await ensurePdfSubsetForJob(job);
+      }
+
       store.jobs.unshift(job);
       saveStore(store);
       broadcastEvent('job_created', sanitizeJobForPublic(job));
@@ -1933,6 +2037,11 @@ async function startServer() {
       job.pricingBreakdown.totalAmount,
       shop.settings.loyalty
     );
+    if (isCustomPdfPageRange(job)) {
+      await ensurePdfSubsetForJob(job);
+    } else {
+      unlinkPrintSubsetFile(job);
+    }
     saveStore(store);
 
     const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
@@ -1991,6 +2100,7 @@ async function startServer() {
       } catch {
         // Ignore cleanup failure
       }
+      unlinkPrintSubsetFile(job);
 
       const detectedPages = await detectPageCount(file.buffer, ext);
       const rawColor = req.body?.colorMode;
@@ -2033,6 +2143,58 @@ async function startServer() {
     } catch (err) {
       console.error('Replace file error:', err);
       res.status(500).json({ error: 'Failed to update job document.' });
+    }
+  });
+
+  app.post('/api/jobs/:id/print-subset', upload.single('file'), async (req, res) => {
+    try {
+      const job = store.jobs.find((j) => j.id === req.params.id);
+      if (!job) {
+        res.status(404).json({ error: 'Print job not found.' });
+        return;
+      }
+      if (job.paymentStatus === 'paid') {
+        res.status(400).json({ error: 'Print subset cannot be modified after payment.' });
+        return;
+      }
+      if ((job.fileExtension || '').toLowerCase() !== '.pdf') {
+        res.status(400).json({ error: 'Page range subsets are only supported for PDF documents.' });
+        return;
+      }
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Sliced PDF file is required.' });
+        return;
+      }
+      const shop = resolveShop(job.shopId);
+      const maxBytes = shop.settings.formats.maxFileSizeMb * 1024 * 1024;
+      if (file.size > maxBytes) {
+        res.status(400).json({
+          error: `Subset PDF exceeds maximum allowed size of ${shop.settings.formats.maxFileSizeMb} MB.`,
+        });
+        return;
+      }
+      const rangeKey = normalizePageRangeKey(
+        typeof req.body?.pageRange === 'string' ? req.body.pageRange : job.options.pageRange
+      );
+      if (rangeKey === 'all') {
+        unlinkPrintSubsetFile(job);
+        saveStore(store);
+        res.json({ ok: true, job: sanitizeJobForPublic(job) });
+        return;
+      }
+
+      unlinkPrintSubsetFile(job);
+      const subsetFilename = `${crypto.randomUUID()}.pdf`;
+      const subsetPath = resolveUploadPath(subsetFilename);
+      fs.writeFileSync(subsetPath, file.buffer);
+      job.printSubsetFilename = subsetFilename;
+      job.printSubsetPageRange = rangeKey;
+      saveStore(store);
+      res.json({ ok: true, job: sanitizeJobForPublic(job) });
+    } catch (err) {
+      console.error('Print subset upload error:', err);
+      res.status(500).json({ error: 'Failed to store print page range subset.' });
     }
   });
 
@@ -2119,19 +2281,31 @@ async function startServer() {
     });
   });
 
-  app.get('/api/jobs/:id/file', (req, res) => {
+  app.get('/api/jobs/:id/file', async (req, res) => {
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'File not found.' });
       return;
     }
     try {
-      const filePath = resolveUploadPath(job.storedFilename);
+      const wantOriginal = req.query.original === '1';
+      const wantPrintable = req.query.forPrint === '1' || job.paymentStatus === 'paid';
+      let filePath = resolveUploadPath(job.storedFilename);
+      let sliced = false;
+      if (!wantOriginal && wantPrintable && isCustomPdfPageRange(job)) {
+        const resolved = await ensurePdfSubsetForJob(job);
+        filePath = resolved.filePath;
+        sliced = resolved.sliced;
+      }
       if (!fs.existsSync(filePath)) {
         res.status(404).json({ error: 'Stored file no longer exists.' });
         return;
       }
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (sliced) {
+        res.setHeader('X-PrintFlow-Sliced', '1');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
       res.setHeader('Content-Type', job.mimeType || 'application/octet-stream');
       const disposition = req.query.download === '1' ? 'attachment' : 'inline';
       const safeName = job.originalFilename.replace(/["\r\n]/g, '_');
@@ -3101,7 +3275,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/agent/jobs/:id/file', (req, res) => {
+  app.get('/api/agent/jobs/:id/file', async (req, res) => {
     const shop = verifyShopAgentKey(req);
     if (!shop) {
       res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
@@ -3114,14 +3288,17 @@ async function startServer() {
     }
     shop.agentLastSeenAt = new Date().toISOString();
     try {
-      const filePath = resolveUploadPath(job.storedFilename);
-      if (!fs.existsSync(filePath)) {
+      const resolved = await ensurePdfSubsetForJob(job);
+      if (!fs.existsSync(resolved.filePath)) {
         res.status(404).json({ error: 'Stored file not found.' });
         return;
       }
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (resolved.sliced) {
+        res.setHeader('X-PrintFlow-Sliced', '1');
+      }
       res.setHeader('Content-Type', job.mimeType || 'application/octet-stream');
-      res.sendFile(filePath);
+      res.sendFile(resolved.filePath);
     } catch {
       res.status(403).json({ error: 'Invalid path' });
     }
@@ -3772,6 +3949,10 @@ async function startServer() {
     try {
       const filePath = resolveUploadPath(removed.storedFilename);
       if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      if (removed.printSubsetFilename) {
+        const subsetPath = resolveUploadPath(removed.printSubsetFilename);
+        if (fs.existsSync(subsetPath)) fs.unlinkSync(subsetPath);
+      }
     } catch {
       // Ignore cleanup errors
     }

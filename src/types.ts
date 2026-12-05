@@ -107,6 +107,8 @@ export interface PrintJob {
   customerPhone: string;
   originalFilename: string;
   storedFilename: string;
+  printSubsetFilename?: string;
+  printSubsetPageRange?: string;
   mimeType: string;
   fileExtension: string;
   fileSizeBytes: number;

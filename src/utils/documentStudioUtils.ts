@@ -540,3 +540,72 @@ export async function renderIdCardA4Canvas(
 
   return { canvas, pagePt };
 }
+
+export function parsePageRangeNumbers(pageRange: string, detectedPages: number): number[] {
+  const total = Math.max(0, Math.floor(detectedPages || 0));
+  const trimmed = String(pageRange || '').trim().toLowerCase();
+  if (!trimmed || trimmed === 'all' || total <= 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  const selected = new Set<number>();
+  for (const part of trimmed.split(',')) {
+    const seg = part.trim();
+    if (!seg) continue;
+    if (seg.includes('-')) {
+      const [startStr, endStr] = seg.split('-', 2);
+      const startRaw = Number.parseInt(startStr.trim(), 10);
+      const endRaw = Number.parseInt(endStr.trim(), 10);
+      const start = Math.max(1, Number.isFinite(startRaw) ? startRaw : 1);
+      const end = Math.min(total, Number.isFinite(endRaw) ? endRaw : total);
+      for (let i = start; i <= end; i++) {
+        selected.add(i);
+      }
+    } else {
+      const p = Number.parseInt(seg, 10);
+      if (Number.isFinite(p) && p >= 1 && p <= total) {
+        selected.add(p);
+      }
+    }
+  }
+  if (selected.size === 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  return Array.from(selected).sort((a, b) => a - b);
+}
+
+export async function slicePdfByPageRange(
+  pdfBytes: Uint8Array | ArrayBuffer,
+  pageRange: string,
+  detectedPages: number,
+  outputFilename = 'print-range.pdf'
+): Promise<{ file: File; selectedPages: number[]; isSubset: boolean }> {
+  const raw = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
+  const srcDoc = await PDFDocument.load(raw, { ignoreEncryption: true });
+  const actualPages = srcDoc.getPageCount() || detectedPages;
+  const selectedPages = parsePageRangeNumbers(pageRange, actualPages);
+
+  if (selectedPages.length === 0 || selectedPages.length >= actualPages) {
+    const fullCopy = raw.slice();
+    return {
+      file: new File([fullCopy], outputFilename, { type: 'application/pdf' }),
+      selectedPages,
+      isSubset: false,
+    };
+  }
+
+  const outDoc = await PDFDocument.create();
+  const copied = await outDoc.copyPages(
+    srcDoc,
+    selectedPages.map((p) => p - 1)
+  );
+  copied.forEach((page) => outDoc.addPage(page));
+  const outBytes = await outDoc.save();
+  const slicedArray = new Uint8Array(outBytes.byteLength);
+  slicedArray.set(outBytes);
+  return {
+    file: new File([slicedArray], outputFilename, { type: 'application/pdf' }),
+    selectedPages,
+    isSubset: true,
+  };
+}
+

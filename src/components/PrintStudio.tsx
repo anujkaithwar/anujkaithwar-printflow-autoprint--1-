@@ -47,7 +47,9 @@ import type {
 import { apiUrl, getAppBasePath } from '../utils/api';
 import {
   inspectPdfProtection,
+  parsePageRangeNumbers,
   renderPdfPagesAsImages,
+  slicePdfByPageRange,
   unlockPdfToFile,
 } from '../utils/documentStudioUtils';
 import { generateQrDataUrl } from '../utils/qrHelper';
@@ -305,6 +307,16 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [lockedPdfError, setLockedPdfError] = useState('');
   const [unlockingLockedPdf, setUnlockingLockedPdf] = useState(false);
   const [unlockProgressText, setUnlockProgressText] = useState('');
+
+  // Custom Page Range UX + Browser PDF Subset Slicing State
+  const [pageRangeInput, setPageRangeInput] = useState('all');
+  const [preparingRange, setPreparingRange] = useState(false);
+  const subsetSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const originalPdfBytesCacheRef = useRef<{ jobId: string; nonce: number; bytes: Uint8Array } | null>(null);
+
+  useEffect(() => {
+    setPageRangeInput(activeJob?.options.pageRange || 'all');
+  }, [activeJob?.id, activeJob?.options.pageRange]);
 
   useEffect(() => {
     if (initialJobCode) {
@@ -567,6 +579,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         return;
       }
       setPendingEditedUpload(null);
+      originalPdfBytesCacheRef.current = null;
       setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
@@ -603,6 +616,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         setErrorMsg(data.error || 'Could not save edited document');
         return;
       }
+      originalPdfBytesCacheRef.current = null;
       setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
@@ -621,14 +635,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     setStudioInitialName(activeJob.originalFilename);
 
     if (activeJob.mimeType.startsWith('image/')) {
-      setStudioInitialImg(apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`));
+      setStudioInitialImg(apiUrl(`/api/jobs/${activeJob.id}/file?original=1&v=${previewNonce}`));
       setStudioOpen(true);
       return;
     }
 
     if (activeJob.fileExtension === '.pdf') {
       try {
-        const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`));
+        const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/file?original=1&v=${previewNonce}`));
         const blob = await res.blob();
         const file = new File([blob], activeJob.originalFilename, { type: 'application/pdf' });
         const pages = await renderPdfPagesAsImages(file, undefined, 1);
@@ -702,6 +716,72 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
+  function syncPdfSubsetInBackground(job: PrintJob, nextRange: string): Promise<void> {
+    if (
+      job.paymentStatus === 'paid' ||
+      (job.fileExtension || '').toLowerCase() !== '.pdf' ||
+      (job.detectedPages || 1) <= 1
+    ) {
+      setPreviewNonce((n) => n + 1);
+      return Promise.resolve();
+    }
+    const selected = parsePageRangeNumbers(nextRange, job.detectedPages);
+    if (selected.length === 0 || selected.length >= job.detectedPages) {
+      setPreviewNonce((n) => n + 1);
+      return Promise.resolve();
+    }
+
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      setPreparingRange(true);
+      try {
+        let origBytes: Uint8Array;
+        const cached = originalPdfBytesCacheRef.current;
+        if (cached && cached.jobId === job.id) {
+          origBytes = cached.bytes;
+        } else {
+          const origRes = await fetch(apiUrl(`/api/jobs/${job.id}/file?original=1&v=${previewNonce}`));
+          if (!origRes.ok) return;
+          origBytes = new Uint8Array(await origRes.arrayBuffer());
+          originalPdfBytesCacheRef.current = {
+            jobId: job.id,
+            nonce: previewNonce,
+            bytes: origBytes,
+          };
+        }
+
+        const sliced = await slicePdfByPageRange(
+          origBytes,
+          nextRange,
+          job.detectedPages,
+          job.originalFilename
+        );
+        if (!sliced.isSubset) {
+          setPreviewNonce((n) => n + 1);
+          return;
+        }
+        const form = new FormData();
+        form.append('file', sliced.file);
+        form.append('pageRange', nextRange);
+        await fetch(apiUrl(`/api/jobs/${job.id}/print-subset`), {
+          method: 'POST',
+          body: form,
+        });
+        setPreviewNonce((n) => n + 1);
+      } catch {
+        // Server fallback still handles slicing or Windows SumatraPDF page-range
+      } finally {
+        setPreparingRange(false);
+        if (subsetSyncPromiseRef.current === task) {
+          subsetSyncPromiseRef.current = null;
+        }
+      }
+    })();
+
+    subsetSyncPromiseRef.current = task;
+    return task;
+  }
+
   async function updateOption(patch: {
     colorMode?: ColorMode;
     paperSize?: PaperSize;
@@ -709,29 +789,66 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     copies?: number;
     pageRange?: string;
     orientation?: PrintOrientation;
-  }) {
-    if (!activeJob || activeJob.paymentStatus === 'paid') return;
+  }): Promise<PrintJob | null> {
+    if (!activeJob || activeJob.paymentStatus === 'paid') return activeJob;
+    const normalizedPatch = { ...patch };
+    if (typeof normalizedPatch.pageRange === 'string') {
+      const cleaned = normalizedPatch.pageRange.trim();
+      normalizedPatch.pageRange = cleaned === '' ? 'all' : cleaned;
+    }
     setUpdatingOptions(true);
     setErrorMsg('');
     try {
       const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/options`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...activeJob.options, ...patch }),
+        body: JSON.stringify({ ...activeJob.options, ...normalizedPatch }),
       });
       const data = await res.json();
       if (!res.ok) {
         setErrorMsg(data.error || 'Update failed');
-        return;
+        return null;
       }
       setActiveJob(data.job);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
+      if (typeof normalizedPatch.pageRange === 'string' && data.job) {
+        await syncPdfSubsetInBackground(data.job, normalizedPatch.pageRange);
+      }
+      return data.job as PrintJob;
     } catch {
       setErrorMsg(lang === 'hi' ? 'सेटिंग अपडेट नहीं हो सकी।' : 'Failed to update print options.');
+      return null;
     } finally {
       setUpdatingOptions(false);
     }
   }
+
+  async function commitPendingRangeAndSubset(): Promise<void> {
+    if (activeJob && activeJob.paymentStatus !== 'paid') {
+      const desired = pageRangeInput.trim() || 'all';
+      const current = (activeJob.options.pageRange || 'all').trim();
+      if (desired !== current) {
+        await updateOption({ pageRange: desired });
+      }
+    }
+    if (subsetSyncPromiseRef.current) {
+      await subsetSyncPromiseRef.current;
+    }
+  }
+
+  useEffect(() => {
+    if (!activeJob || activeJob.paymentStatus === 'paid') return;
+    const trimmed = pageRangeInput.trim();
+    const current = (activeJob.options.pageRange || 'all').trim();
+    if (!trimmed || trimmed === current) return;
+    if (!/^(\d+(-\d+)?(\s*,\s*\d+(-\d+)?)*|all)$/i.test(trimmed)) return;
+
+    const timer = window.setTimeout(() => {
+      void updateOption({ pageRange: trimmed });
+    }, 650);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageRangeInput, activeJob?.id, activeJob?.paymentStatus]);
 
   async function handlePayment(mode: 'upi_qr' | 'upi_sandbox') {
     if (!activeJob) return;
@@ -746,6 +863,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
     setPaying(true);
     try {
+      await commitPendingRangeAndSubset();
       const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/pay`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -878,6 +996,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     setErrorMsg('');
     setPaying(true);
     try {
+      await commitPendingRangeAndSubset();
       const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/gateway/checkout`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1742,7 +1861,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   />
                 ) : isPdf ? (
                   <iframe
-                    src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}#toolbar=0`)}
+                    key={`pdf-preview-${activeJob.id}-${previewNonce}`}
+                    src={apiUrl(`/api/jobs/${activeJob.id}/file?forPrint=1&v=${previewNonce}#toolbar=0`)}
                     title={activeJob.originalFilename}
                     className="w-full h-72 bg-white"
                   />
@@ -1760,7 +1880,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               {/* Hidden iframe used for instant browser print dispatch */}
               <iframe
                 ref={printFrameRef}
-                src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`)}
+                src={apiUrl(`/api/jobs/${activeJob.id}/file?forPrint=1&v=${previewNonce}`)}
                 title="print-dispatch-frame"
                 className="hidden"
               />
@@ -1898,20 +2018,51 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     <label className="block text-xs font-medium text-slate-600 mb-1.5">
                       {t.pageRange}
                     </label>
-                    <input
-                      type="text"
-                      disabled={isPaid}
-                      value={activeJob.options.pageRange}
-                      onChange={(e) =>
-                        setActiveJob({
-                          ...activeJob,
-                          options: { ...activeJob.options, pageRange: e.target.value },
-                        })
-                      }
-                      onBlur={(e) => void updateOption({ pageRange: e.target.value })}
-                      placeholder="all or 1-3, 5"
-                      className="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900 disabled:bg-slate-100 focus:border-blue-600 focus:outline-none"
-                    />
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        disabled={isPaid}
+                        value={pageRangeInput}
+                        onChange={(e) => setPageRangeInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void updateOption({ pageRange: pageRangeInput });
+                          }
+                        }}
+                        onBlur={() => {
+                          const target = pageRangeInput.trim() || 'all';
+                          if (target !== (activeJob.options.pageRange || 'all').trim()) {
+                            void updateOption({ pageRange: target });
+                          }
+                        }}
+                        placeholder="all or 1-3, 5"
+                        className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900 disabled:bg-slate-100 focus:border-blue-600 focus:outline-none"
+                      />
+                      {!isPaid && (
+                        <button
+                          type="button"
+                          disabled={updatingOptions || preparingRange}
+                          onClick={() => void updateOption({ pageRange: pageRangeInput })}
+                          className="min-h-[44px] rounded-lg border border-blue-600 bg-blue-50 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          {preparingRange
+                            ? '...'
+                            : lang === 'hi'
+                            ? 'लागू करें'
+                            : 'Apply'}
+                        </button>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] font-mono text-slate-500">
+                      {preparingRange
+                        ? lang === 'hi'
+                          ? 'चुने गए पेज तैयार हो रहे हैं...'
+                          : 'Preparing selected PDF pages...'
+                        : lang === 'hi'
+                        ? `प्रिंट होने वाले पेज: ${activeJob.printablePages} / ${activeJob.detectedPages}`
+                        : `Selected to print: ${activeJob.printablePages} / ${activeJob.detectedPages} pages`}
+                    </p>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1.5">

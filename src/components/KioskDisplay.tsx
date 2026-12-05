@@ -92,7 +92,7 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
     const frame = dispatchFrameRef.current;
     if (!frame || autoPrintedSetRef.current.has(jobId)) return;
     autoPrintedSetRef.current.add(jobId);
-    frame.src = apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/file`);
+    frame.src = apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/file?forPrint=1`);
     frame.onload = () => {
       try {
         frame.contentWindow?.focus();

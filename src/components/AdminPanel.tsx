@@ -750,7 +750,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   function triggerBrowserPrint(jobId: string) {
     const frame = printFrameRef.current;
     if (!frame) return;
-    frame.src = apiUrl(`/api/jobs/${jobId}/file`);
+    frame.src = apiUrl(`/api/jobs/${jobId}/file?forPrint=1&t=${Date.now()}`);
     frame.onload = () => {
       try {
         frame.contentWindow?.focus();
@@ -1804,7 +1804,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <Printer className="w-3.5 h-3.5" />
                             </button>
                             <a
-                              href={apiUrl(`/api/jobs/${job.id}/file?download=1`)}
+                              href={apiUrl(`/api/jobs/${job.id}/file?forPrint=1&download=1`)}
                               className="rounded border border-slate-200 bg-white p-1.5 text-slate-700 hover:bg-slate-100"
                               title="Download"
                             >

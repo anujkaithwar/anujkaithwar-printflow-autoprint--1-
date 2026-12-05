@@ -278,7 +278,7 @@ function Find-SilentPdfExe {
   return $null
 }
 
-function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter) {
+function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter, [bool]$isSliced = $false) {
   $ext = if ($job.fileExtension) { [string]$job.fileExtension.ToLower() } else { [IO.Path]::GetExtension($localFile).ToLower() }
   $copies = [Math]::Max(1, [int]$job.options.copies)
   $duplex = ($job.options.sides -eq "double")
@@ -345,7 +345,13 @@ function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter) {
     $pdfExe = Find-SilentPdfExe
     if ($pdfExe) {
       if ($pdfExe -like "*SumatraPDF*") {
-        $arg = if ($resolvedPrinter) { "-print-to `"$resolvedPrinter`" -silent `"$localFile`"" } else { "-print-to-default -silent `"$localFile`"" }
+        $rawRange = if ($job.options -and $job.options.pageRange) { ([string]$job.options.pageRange).Trim() } else { "all" }
+        $cleanRange = ($rawRange -replace '\s+', '')
+        $rangeFlag = ""
+        if (-not $isSliced -and -not [string]::IsNullOrWhiteSpace($cleanRange) -and $cleanRange.ToLower() -ne "all" -and ($cleanRange -match '^[0-9,\-]+$')) {
+          $rangeFlag = "-print-settings `"$cleanRange`" "
+        }
+        $arg = if ($resolvedPrinter) { "-print-to `"$resolvedPrinter`" $rangeFlag-silent `"$localFile`"" } else { "-print-to-default $rangeFlag-silent `"$localFile`"" }
         for ($c = 1; $c -le $copies; $c++) {
           $proc = Start-Process -FilePath $pdfExe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
@@ -434,10 +440,18 @@ while ($true) {
 
         $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
         $localFile = Join-Path $TempDir "$($job.id)$safeExt"
+        if (Test-Path $localFile) { Remove-Item $localFile -Force -ErrorAction SilentlyContinue }
         $fileUrl = "$($cfg.serverUrl)/api/agent/jobs/$($job.id)/file"
-        Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $localFile -TimeoutSec 60
+        $dlResp = Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $localFile -PassThru -TimeoutSec 60
+        $isSliced = $false
+        try {
+          if ($dlResp -and $dlResp.Headers) {
+            $sv = $dlResp.Headers["X-PrintFlow-Sliced"]
+            if ($sv -and ([string]($sv -join "")).Trim() -eq "1") { $isSliced = $true }
+          }
+        } catch { }
 
-        $outcomeMsg = Invoke-PrintFlowJob $job $localFile $targetPrinter
+        $outcomeMsg = Invoke-PrintFlowJob $job $localFile $targetPrinter $isSliced
 
         $doneBody = @{
           status = "completed"

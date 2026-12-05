@@ -240,7 +240,7 @@ $workerCode = {
     return $null
   }
 
-  function Print-JobFile($job, [string]$localFile, [string]$targetPrinter) {
+  function Print-JobFile($job, [string]$localFile, [string]$targetPrinter, [bool]$isSliced = $false) {
     $ext = if ($job.fileExtension) { [string]$job.fileExtension.ToLower() } else { [IO.Path]::GetExtension($localFile).ToLower() }
     $copies = [Math]::Max(1, [int]$job.options.copies)
     $duplex = ($job.options.sides -eq "double")
@@ -282,7 +282,13 @@ $workerCode = {
       $exe = Find-PdfExe
       if ($exe) {
         if ($exe -like "*SumatraPDF*") {
-          $arg = if ($resolved) { "-print-to `"$resolved`" -silent `"$localFile`"" } else { "-print-to-default -silent `"$localFile`"" }
+          $rawRange = if ($job.options -and $job.options.pageRange) { ([string]$job.options.pageRange).Trim() } else { "all" }
+          $cleanRange = ($rawRange -replace '\s+', '')
+          $rangeFlag = ""
+          if (-not $isSliced -and -not [string]::IsNullOrWhiteSpace($cleanRange) -and $cleanRange.ToLower() -ne "all" -and ($cleanRange -match '^[0-9,\-]+$')) {
+            $rangeFlag = "-print-settings `"$cleanRange`" "
+          }
+          $arg = if ($resolved) { "-print-to `"$resolved`" $rangeFlag-silent `"$localFile`"" } else { "-print-to-default $rangeFlag-silent `"$localFile`"" }
           for ($c = 1; $c -le $copies; $c++) {
             $proc = Start-Process -FilePath $exe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
@@ -414,9 +420,17 @@ $workerCode = {
 
             $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
             $localFile = Join-Path $TempDir "$($job.id)$safeExt"
-            Invoke-WebRequest -Uri "$activeServer/api/agent/jobs/$($job.id)/file" -Headers $headers -OutFile $localFile -TimeoutSec 60
+            if (Test-Path $localFile) { Remove-Item $localFile -Force -ErrorAction SilentlyContinue }
+            $dlResp = Invoke-WebRequest -Uri "$activeServer/api/agent/jobs/$($job.id)/file" -Headers $headers -OutFile $localFile -PassThru -TimeoutSec 60
+            $isSliced = $false
+            try {
+              if ($dlResp -and $dlResp.Headers) {
+                $sv = $dlResp.Headers["X-PrintFlow-Sliced"]
+                if ($sv -and ([string]($sv -join "")).Trim() -eq "1") { $isSliced = $true }
+              }
+            } catch { }
 
-            $outcome = Print-JobFile $job $localFile $targetPrinter
+            $outcome = Print-JobFile $job $localFile $targetPrinter $isSliced
             $doneBody = @{ status = "completed"; pcName = $pcName; printerName = $targetPrinter; message = "$outcome ($pcName)" } | ConvertTo-Json
             Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $doneBody -TimeoutSec 10 | Out-Null
 
