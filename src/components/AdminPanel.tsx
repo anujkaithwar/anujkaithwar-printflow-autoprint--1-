@@ -11,6 +11,7 @@ import {
   Copy,
   CreditCard,
   Download,
+  FileText,
   KeyRound,
   Laptop,
   Loader2,
@@ -30,6 +31,7 @@ import {
   Smartphone,
   Store,
   Trash2,
+  Upload,
   Usb,
   Volume2,
   VolumeX,
@@ -38,6 +40,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
+import { slicePdfByPageRange } from '../utils/documentStudioUtils';
 import {
   filterAndSortJobs,
   getJobFileCategory,
@@ -79,6 +82,8 @@ interface AdminStats {
   pendingJobs: number;
   whatsappJobs: number;
   totalRevenue: number;
+  totalCommission?: number;
+  totalShopNet?: number;
   totalPagesPrinted: number;
 }
 
@@ -115,7 +120,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
 
   const [activeSubTab, setActiveSubTab] = useState<
-    'queue' | 'stats' | 'shops' | 'settings' | 'clients' | 'integrations'
+    'queue' | 'portal' | 'stats' | 'shops' | 'settings' | 'clients' | 'integrations'
   >('queue');
 
   const [shops, setShops] = useState<ShopConfig[]>([]);
@@ -219,6 +224,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     paidAt: string;
     originalFilename: string;
   } | null>(null);
+
+  // Auto-Print Yes / No Confirmation Popup State
+  const [pendingAutoPrintConfirm, setPendingAutoPrintConfirm] = useState<
+    | { type: 'job'; job: PrintJob }
+    | { type: 'enable_auto_payment' }
+    | { type: 'enable_browser_autoprint' }
+    | null
+  >(null);
+
+  // Admin / Shop Owner Free Print Portal State
+  const portalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [portalFile, setPortalFile] = useState<File | null>(null);
+  const [portalShopId, setPortalShopId] = useState<string>('');
+  const [portalColorMode, setPortalColorMode] = useState<'bw' | 'color'>('bw');
+  const [portalPaperSize, setPortalPaperSize] = useState<'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6'>('A4');
+  const [portalSides, setPortalSides] = useState<'single' | 'double'>('single');
+  const [portalCopies, setPortalCopies] = useState<number>(1);
+  const [portalPageRange, setPortalPageRange] = useState<string>('all');
+  const [portalOrientation, setPortalOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
+  const [portalCustomerName, setPortalCustomerName] = useState<string>('');
+  const [portalNotes, setPortalNotes] = useState<string>('');
+  const [portalSubmitting, setPortalSubmitting] = useState<boolean>(false);
+  const [portalError, setPortalError] = useState<string>('');
+  const [portalResultJob, setPortalResultJob] = useState<PrintJob | null>(null);
 
   const playPaymentChime = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -761,6 +790,113 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
   }
 
+  async function handlePortalFreePrint(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token) return;
+    if (!portalFile) {
+      setPortalError(
+        lang === 'hi'
+          ? 'कृपया प्रिंट करने के लिए कोई फाइल चुनें।'
+          : 'Please select a document or image file first.'
+      );
+      return;
+    }
+
+    const targetShopId = portalShopId || editingShopId || shops[0]?.id || '';
+    const trimmedRange = portalPageRange.trim() || 'all';
+
+    setPortalSubmitting(true);
+    setPortalError('');
+    setPortalResultJob(null);
+    try {
+      const form = new FormData();
+      form.append('file', portalFile);
+      form.append('shopId', targetShopId);
+      form.append('colorMode', portalColorMode);
+      form.append('paperSize', portalPaperSize);
+      form.append('sides', portalSides);
+      form.append('copies', String(Math.max(1, portalCopies || 1)));
+      form.append('pageRange', trimmedRange);
+      form.append('orientation', portalOrientation);
+      if (portalCustomerName.trim()) form.append('customerName', portalCustomerName.trim());
+      if (portalNotes.trim()) form.append('notes', portalNotes.trim());
+      form.append('autoDispatch', trimmedRange !== 'all' && /\.pdf$/i.test(portalFile.name) ? 'false' : 'true');
+
+      const res = await fetch(apiUrl('/api/admin/jobs/free-print'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok || !data.job) {
+        setPortalError(data.error || 'Could not create shop print job.');
+        return;
+      }
+
+      let created: PrintJob = data.job;
+
+      // Sync custom PDF page range subset cleanly for both Node & PHP shared hosting, then dispatch
+      if (trimmedRange !== 'all' && /\.pdf$/i.test(portalFile.name) && (created.detectedPages || 1) > 1) {
+        try {
+          const rawBytes = new Uint8Array(await portalFile.arrayBuffer());
+          const sliced = await slicePdfByPageRange(
+            rawBytes,
+            trimmedRange,
+            created.detectedPages,
+            portalFile.name
+          );
+          if (sliced.isSubset) {
+            const subForm = new FormData();
+            subForm.append('file', sliced.file);
+            subForm.append('pageRange', trimmedRange);
+            await fetch(apiUrl(`/api/jobs/${created.id}/print-subset`), {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body: subForm,
+            });
+          }
+        } catch {
+          // Server-side slicing fallback already ran where supported
+        }
+        const dispatchRes = await fetch(apiUrl(`/api/admin/jobs/${created.id}/action`), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action: 'print_now' }),
+        });
+        if (dispatchRes.ok) {
+          const dispData = await dispatchRes.json();
+          if (dispData.job) created = dispData.job;
+        }
+      }
+
+      setPortalResultJob(created);
+      setPortalFile(null);
+      setPortalPageRange('all');
+      setPortalNotes('');
+      await fetchAdminData(token, selectedShopId);
+
+      const targetShop = shops.find((s) => s.id === targetShopId);
+      if (
+        targetShop &&
+        targetShop.settings.printers.bridgeMode === 'browser_auto' &&
+        !targetShop.pcAgentOnline
+      ) {
+        triggerBrowserPrint(created.id);
+      }
+    } catch {
+      setPortalError(
+        lang === 'hi'
+          ? 'फ्री प्रिंट पोर्टल से जॉब भेजने में त्रुटि आई।'
+          : 'Network error while dispatching free print job.'
+      );
+    } finally {
+      setPortalSubmitting(false);
+    }
+  }
+
   function copyText(text: string) {
     void navigator.clipboard.writeText(text);
     setCopiedUrl(text);
@@ -1172,7 +1308,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
-            {(['queue', 'stats', 'shops', 'settings', 'clients', 'integrations'] as const).map((tabKey) => (
+            {(['queue', 'portal', 'stats', 'shops', 'settings', 'clients', 'integrations'] as const).map((tabKey) => (
               <button
                 key={tabKey}
                 type="button"
@@ -1213,6 +1349,111 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       </div>
 
+      {/* Auto-Print Yes / No Confirmation Modal */}
+      {pendingAutoPrintConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+                <Printer className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900">
+                  {pendingAutoPrintConfirm.type === 'job'
+                    ? lang === 'hi'
+                      ? 'ऑटो-प्रिंट शुरू करें?'
+                      : 'Confirm Auto-Print?'
+                    : lang === 'hi'
+                    ? 'ऑटो-प्रिंट मोड चालू करें?'
+                    : 'Enable Auto-Print Mode?'}
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  {pendingAutoPrintConfirm.type === 'job'
+                    ? lang === 'hi'
+                      ? 'क्या आप वाकई इस डॉक्यूमेंट को तुरंत प्रिंटर पर भेजना (प्रिंट करना) चाहते हैं?'
+                      : 'Do you want to send this document to the assigned printer right now?'
+                    : pendingAutoPrintConfirm.type === 'enable_browser_autoprint'
+                    ? lang === 'hi'
+                      ? 'चालू करने पर हर पेमेंट होते ही इस ब्राउज़र में प्रिंट डायलॉग अपने आप खुलेगा। जारी रखें?'
+                      : 'Paid print jobs will automatically open the print dialog in this browser. Enable?'
+                    : lang === 'hi'
+                    ? 'चालू करने पर ग्राहक के पेमेंट करते ही डॉक्यूमेंट अपने आप प्रिंटर पर चला जाएगा। जारी रखें?'
+                    : 'Jobs will automatically dispatch to the printer as soon as payment succeeds. Enable?'}
+                </p>
+              </div>
+            </div>
+
+            {pendingAutoPrintConfirm.type === 'job' && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">{lang === 'hi' ? 'जॉब कोड:' : 'Job Code:'}</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {pendingAutoPrintConfirm.job.code}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">{lang === 'hi' ? 'फाइल:' : 'File:'}</span>
+                  <span className="font-semibold text-slate-900 truncate max-w-[230px]">
+                    {pendingAutoPrintConfirm.job.originalFilename}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">{lang === 'hi' ? 'प्रिंट विकल्प:' : 'Options:'}</span>
+                  <span className="font-mono text-slate-800">
+                    {pendingAutoPrintConfirm.job.options.colorMode === 'color' ? 'Color' : 'B&W'} ·{' '}
+                    {pendingAutoPrintConfirm.job.printablePages}p × {pendingAutoPrintConfirm.job.options.copies}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">{lang === 'hi' ? 'प्रिंटर:' : 'Printer:'}</span>
+                  <span className="text-slate-800 truncate max-w-[230px]">
+                    {pendingAutoPrintConfirm.job.assignedPrinter}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingAutoPrintConfirm(null)}
+                className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                {lang === 'hi' ? 'नहीं (No)' : 'No, Cancel'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const current = pendingAutoPrintConfirm;
+                  setPendingAutoPrintConfirm(null);
+                  if (current.type === 'job') {
+                    void handleJobAction(current.job.id, 'print_now');
+                  } else if (current.type === 'enable_browser_autoprint') {
+                    setBrowserAutoPrintEnabled(true);
+                    if (typeof window !== 'undefined') {
+                      window.localStorage.setItem('printflow_admin_browser_autoprint', '1');
+                    }
+                  } else if (current.type === 'enable_auto_payment' && settings) {
+                    setSettings({
+                      ...settings,
+                      payment: { ...settings.payment, autoPrintOnPayment: true },
+                    });
+                  }
+                }}
+                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                <Check className="w-4 h-4" />
+                <span>{lang === 'hi' ? 'हाँ, प्रिंट करें (Yes)' : 'Yes, Proceed'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Tab 1: Queue & Spooler */}
       {activeSubTab === 'queue' && (
         <div className="space-y-6">
@@ -1225,6 +1466,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
                   ₹{stats.totalRevenue.toFixed(2)}
                 </p>
+                {(stats.totalCommission ?? 0) > 0 && (
+                  <p className="mt-1 text-[11px] font-mono tabular-nums text-blue-700">
+                    {lang === 'hi' ? 'कमीशन' : 'Comm'}: ₹{(stats.totalCommission ?? 0).toFixed(2)} ·{' '}
+                    {lang === 'hi' ? 'नेट' : 'Net'}: ₹{(stats.totalShopNet ?? 0).toFixed(2)}
+                  </p>
+                )}
               </div>
               <div className="rounded-xl border border-slate-200 bg-white p-4">
                 <p className="text-xs text-slate-500">
@@ -1336,9 +1583,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   checked={browserAutoPrintEnabled}
                   onChange={(e) => {
                     const checked = e.target.checked;
-                    setBrowserAutoPrintEnabled(checked);
-                    if (typeof window !== 'undefined') {
-                      window.localStorage.setItem('printflow_admin_browser_autoprint', checked ? '1' : '0');
+                    if (checked) {
+                      setPendingAutoPrintConfirm({ type: 'enable_browser_autoprint' });
+                    } else {
+                      setBrowserAutoPrintEnabled(false);
+                      if (typeof window !== 'undefined') {
+                        window.localStorage.setItem('printflow_admin_browser_autoprint', '0');
+                      }
                     }
                   }}
                   className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
@@ -1649,11 +1900,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </td>
                         <td className="py-3 pr-3 text-right font-mono tabular-nums whitespace-nowrap">
                           <div className="font-semibold text-slate-900">
-                            ₹{job.pricingBreakdown.totalAmount.toFixed(2)}
+                            {job.paymentMethod === 'admin_free'
+                              ? '₹0.00 (Free)'
+                              : `₹${job.pricingBreakdown.totalAmount.toFixed(2)}`}
                           </div>
                           <div className="text-[11px] text-slate-500">
-                            {job.paymentStatus === 'paid' ? `Paid (${job.utrNumber || 'UPI'})` : 'Unpaid'}
+                            {job.paymentStatus === 'paid'
+                              ? job.paymentMethod === 'admin_free'
+                                ? 'Shop Portal Print'
+                                : job.paymentMethod === 'loyalty_points'
+                                ? `Paid (${job.loyaltyPointsRedeemed || ''} pts)`
+                                : `Paid (${job.utrNumber || 'UPI'})`
+                              : 'Unpaid'}
                           </div>
+                          {job.paymentStatus === 'paid' && (job.commissionAmount ?? 0) > 0 && (
+                            <div className="text-[10px] text-blue-700">
+                              Comm: ₹{(job.commissionAmount ?? 0).toFixed(2)} · Net: ₹
+                              {(job.shopNetAmount ?? 0).toFixed(2)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 pr-3 max-w-[230px]">
                           <div className="inline-flex items-center gap-1.5">
@@ -1775,7 +2040,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <button
                               type="button"
                               disabled={updatingJobId === job.id}
-                              onClick={() => void handleJobAction(job.id, 'print_now')}
+                              onClick={() => setPendingAutoPrintConfirm({ type: 'job', job })}
                               className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
                             >
                               Auto-Print
@@ -1835,6 +2100,307 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 1b: Admin / Shop Owner Free Print Portal (Zero Payment) */}
+      {activeSubTab === 'portal' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <form
+            onSubmit={handlePortalFreePrint}
+            className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                  <Printer className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    {lang === 'hi'
+                      ? 'शॉप ओनर / एडमिन फ्री प्रिंट पोर्टल'
+                      : 'Shop Owner / Admin Free Print Portal'}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {lang === 'hi'
+                      ? 'बिना किसी पेमेंट के काउंटर या शॉप से सीधे कोई भी PDF, फोटो या डॉक्यूमेंट प्रिंट करें।'
+                      : 'Print any PDF, photo, or office document directly for your shop at ₹0.00 without payment.'}
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-xs font-bold font-mono text-emerald-800">
+                ₹0.00 FREE PRINT
+              </span>
+            </div>
+
+            {portalError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
+                {portalError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {lang === 'hi' ? 'किस शॉप / प्रिंटर से प्रिंट करें' : 'Target Shop / Printer'}
+                </label>
+                <select
+                  value={portalShopId || editingShopId || shops[0]?.id || ''}
+                  onChange={(e) => setPortalShopId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900"
+                >
+                  {shops.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.settings.shopName} ({s.pcAgentOnline ? 'PC LIVE' : 'Browser/Net'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {lang === 'hi' ? 'ग्राहक / संदर्भ नाम (वैकल्पिक)' : 'Customer / Reference Name'}
+                </label>
+                <input
+                  type="text"
+                  value={portalCustomerName}
+                  onChange={(e) => setPortalCustomerName(e.target.value)}
+                  placeholder={lang === 'hi' ? 'जैसे: Shop Counter Print' : 'e.g. Counter / Walk-in'}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm text-slate-900"
+                />
+              </div>
+            </div>
+
+            <div>
+              <input
+                ref={portalFileInputRef}
+                type="file"
+                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.jpg,.jpeg,.png,.webp,.txt,.csv"
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0] || null;
+                  setPortalFile(chosen);
+                  setPortalError('');
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => portalFileInputRef.current?.click()}
+                className="w-full rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:bg-blue-50/40 hover:border-blue-400 p-6 text-center transition-colors cursor-pointer"
+              >
+                <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
+                {portalFile ? (
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 text-blue-600" />
+                      <span>{portalFile.name}</span>
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {(portalFile.size / 1024).toFixed(1)} KB ·{' '}
+                      {lang === 'hi' ? 'बदलने के लिए क्लिक करें' : 'Click to choose a different file'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-slate-800">
+                      {lang === 'hi' ? 'प्रिंट करने के लिए फाइल चुनें' : 'Choose Document or Photo to Print'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      PDF, Word, Excel, PowerPoint, JPG, PNG supported
+                    </p>
+                  </div>
+                )}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.colorMode}
+                </label>
+                <select
+                  value={portalColorMode}
+                  onChange={(e) => setPortalColorMode(e.target.value as 'bw' | 'color')}
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                >
+                  <option value="bw">{t.bwLabel}</option>
+                  <option value="color">{t.colorLabel}</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.paperSize}
+                </label>
+                <select
+                  value={portalPaperSize}
+                  onChange={(e) =>
+                    setPortalPaperSize(e.target.value as 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6')
+                  }
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                >
+                  <option value="A4">A4</option>
+                  <option value="A3">A3</option>
+                  <option value="Letter">Letter</option>
+                  <option value="Legal">Legal</option>
+                  <option value="Photo_4x6">Photo 4×6</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.sides}
+                </label>
+                <select
+                  value={portalSides}
+                  onChange={(e) => setPortalSides(e.target.value as 'single' | 'double')}
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                >
+                  <option value="single">{t.singleSide}</option>
+                  <option value="double">{t.doubleSide}</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.copies}
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={portalCopies}
+                  onChange={(e) => setPortalCopies(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.pageRange}
+                </label>
+                <input
+                  type="text"
+                  value={portalPageRange}
+                  onChange={(e) => setPortalPageRange(e.target.value)}
+                  placeholder="all or 1-3,5"
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {t.orientation}
+                </label>
+                <select
+                  value={portalOrientation}
+                  onChange={(e) =>
+                    setPortalOrientation(e.target.value as 'auto' | 'portrait' | 'landscape')
+                  }
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                >
+                  <option value="auto">{t.orientAuto}</option>
+                  <option value="portrait">{t.orientPortrait}</option>
+                  <option value="landscape">{t.orientLandscape}</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                {lang === 'hi' ? 'नोट (वैकल्पिक)' : 'Internal Note (Optional)'}
+              </label>
+              <input
+                type="text"
+                value={portalNotes}
+                onChange={(e) => setPortalNotes(e.target.value)}
+                placeholder={lang === 'hi' ? 'जैसे: ऑफिस कॉपी / काउंटर प्रिंट' : 'e.g. Office copy / Urgent'}
+                className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs text-slate-900"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={portalSubmitting || !portalFile}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {portalSubmitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Printer className="w-4 h-4" />
+              )}
+              <span>
+                {lang === 'hi'
+                  ? 'फ्री प्रिंट भेजें (बिना पेमेंट)'
+                  : 'Dispatch Free Shop Print (No Payment)'}
+              </span>
+            </button>
+          </form>
+
+          <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+            <h3 className="text-sm font-bold text-slate-900">
+              {lang === 'hi' ? 'तुरंत प्रिंट स्टेटस' : 'Direct Print Dispatch Status'}
+            </h3>
+            {portalResultJob ? (
+              <div className="space-y-4">
+                {(() => {
+                  const resShop = shops.find((s) => s.id === portalResultJob.shopId);
+                  return (
+                    <PrintStatus
+                      jobId={portalResultJob.id}
+                      lang={lang}
+                      initialJob={portalResultJob}
+                      pcAgentOnlineFallback={Boolean(resShop?.pcAgentOnline)}
+                      agentDeviceNameFallback={resShop?.agentDeviceName || null}
+                      ippEndpointConfigured={Boolean(resShop?.settings.printers.ippEndpoint)}
+                      ippEndpointPreview={resShop?.settings.printers.ippEndpoint || ''}
+                      onStatusUpdate={(updatedJob) => {
+                        setPortalResultJob(updatedJob);
+                        setJobs((prev) => prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)));
+                      }}
+                    />
+                  );
+                })()}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerBrowserPrint(portalResultJob.id)}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Printer className="w-4 h-4" />
+                    <span>{lang === 'hi' ? 'ब्राउज़र से प्रिंट करें' : 'Browser Print'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingAutoPrintConfirm({ type: 'job', job: portalResultJob })}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>{lang === 'hi' ? 'ऑटो-प्रिंट भेजें' : 'Re-Dispatch'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 text-xs text-slate-600 space-y-2">
+                <p className="font-semibold text-slate-800">
+                  {lang === 'hi'
+                    ? 'यह पोर्टल केवल शॉप ओनर / एडमिन के लिए है:'
+                    : 'Shop Owner / Admin Counter Portal:'}
+                </p>
+                <ul className="list-disc pl-4 space-y-1 text-slate-600">
+                  <li>
+                    {lang === 'hi'
+                      ? 'कोई पेमेंट या ग्राहक मोबाइल नंबर जरूरी नहीं (₹0.00)।'
+                      : 'No customer payment or mobile number required (₹0.00).'}
+                  </li>
+                  <li>
+                    {lang === 'hi'
+                      ? 'इस पर कोई एडमिन कमीशन नहीं कटता।'
+                      : 'Zero admin commission applied on shop internal prints.'}
+                  </li>
+                  <li>
+                    {lang === 'hi'
+                      ? 'कस्टम पेज रेंज (जैसे 1-2, 5) भी केवल वही पेज प्रिंट करेगा।'
+                      : 'Custom PDF page ranges slice and print only your selected pages.'}
+                  </li>
+                </ul>
               </div>
             )}
           </div>
@@ -2070,6 +2636,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <span className="text-slate-500">Rates (B&W / Color)</span>
                         <span className="font-mono tabular-nums text-slate-900">
                           ₹{shop.settings.pricing.bwPerPage} / ₹{shop.settings.pricing.colorPerPage}
+                        </span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-slate-100">
+                        <span className="text-slate-500">
+                          {lang === 'hi' ? 'एडमिन कमीशन / UPI QR' : 'Admin Commission / UPI QR'}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-900">
+                          {shop.settings.payment.commissionPercent ?? 0}% ·{' '}
+                          {shop.settings.payment.upiQrEnabled !== false ? 'QR ON' : 'QR OFF'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 pt-1">
@@ -2408,7 +2983,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Merchant UPI ID</label>
                   <input
@@ -2436,6 +3011,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }
                     className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
                   />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'एडमिन कमीशन (%)' : 'Admin Commission (%)'}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    value={settings.payment.commissionPercent ?? 0}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          commissionPercent: Math.min(50, Math.max(0, Number(e.target.value) || 0)),
+                        },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    ₹100 → Admin ₹{(settings.payment.commissionPercent ?? 0).toFixed(2)} · Shop ₹
+                    {(100 - (settings.payment.commissionPercent ?? 0)).toFixed(2)}
+                  </p>
                 </div>
               </div>
 
@@ -2815,13 +3416,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={settings.payment.autoPrintOnPayment}
+                    checked={settings.payment.upiQrEnabled !== false}
                     onChange={(e) =>
                       setSettings({
                         ...settings,
-                        payment: { ...settings.payment, autoPrintOnPayment: e.target.checked },
+                        payment: { ...settings.payment, upiQrEnabled: e.target.checked },
                       })
                     }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'ग्राहकों के लिए डायरेक्ट UPI QR कोड पेमेंट सक्षम करें (Enable UPI QR)'
+                      : 'Enable Direct UPI QR payment option for customers'}
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.payment.autoPrintOnPayment}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setPendingAutoPrintConfirm({ type: 'enable_auto_payment' });
+                      } else {
+                        setSettings({
+                          ...settings,
+                          payment: { ...settings.payment, autoPrintOnPayment: false },
+                        });
+                      }
+                    }}
                     className="h-4 w-4 rounded border-slate-300 text-blue-600"
                   />
                   <span>

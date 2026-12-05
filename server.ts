@@ -115,6 +115,8 @@ const DEFAULT_SETTINGS: BusinessSettings = {
   payment: {
     upiId: 'printflow@upi',
     upiPayeeName: 'PrintFlow Digital Hub',
+    upiQrEnabled: true,
+    commissionPercent: 0,
     autoPrintOnPayment: true,
     sandboxInstantPayEnabled: true,
     activeGateway: 'upi_qr',
@@ -268,6 +270,7 @@ function buildPublicPaymentConfig(settings: BusinessSettings) {
   return {
     upiId: p.upiId,
     upiPayeeName: p.upiPayeeName,
+    upiQrEnabled: p.upiQrEnabled !== false,
     autoPrintOnPayment: p.autoPrintOnPayment,
     sandboxInstantPayEnabled: p.sandboxInstantPayEnabled,
     activeGateway: p.activeGateway || 'upi_qr',
@@ -525,6 +528,15 @@ function awardLoyaltyPointsForJob(job: PrintJob): void {
   if (job.paymentStatus !== 'paid' || job.printStatus !== 'completed' || job.loyaltyAwarded) {
     return;
   }
+  if (
+    job.paymentMethod === 'loyalty_points' ||
+    job.paymentMethod === 'admin_free' ||
+    Number(job.pricingBreakdown?.totalAmount || 0) <= 0
+  ) {
+    job.loyaltyPointsEarned = 0;
+    job.loyaltyAwarded = true;
+    return;
+  }
   const shop = resolveShop(job.shopId);
   const points = computeJobLoyaltyPoints(
     job.printablePages,
@@ -547,6 +559,43 @@ function awardLoyaltyPointsForJob(job: PrintJob): void {
   }
 }
 
+function applyJobCommission(job: PrintJob, shop: ShopConfig): void {
+  const method = job.paymentMethod || '';
+  const gross = Number(job.pricingBreakdown?.totalAmount || 0);
+  if (method === 'admin_free' || method === 'loyalty_points' || gross <= 0) {
+    job.commissionPercent = 0;
+    job.commissionAmount = 0;
+    job.shopNetAmount = 0;
+    return;
+  }
+  const pct = Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0));
+  const comm = Math.round(((gross * pct) / 100) * 100) / 100;
+  const net = Math.max(0, Math.round((gross - comm) * 100) / 100);
+  job.commissionPercent = pct;
+  job.commissionAmount = comm;
+  job.shopNetAmount = net;
+}
+
+function getJobCommissionMetrics(job: PrintJob): {
+  grossMoney: number;
+  commission: number;
+  shopNet: number;
+} {
+  if (job.paymentStatus !== 'paid') {
+    return { grossMoney: 0, commission: 0, shopNet: 0 };
+  }
+  if (job.paymentMethod === 'admin_free' || job.paymentMethod === 'loyalty_points') {
+    return { grossMoney: 0, commission: 0, shopNet: 0 };
+  }
+  const grossMoney = Math.max(0, Number(job.pricingBreakdown?.totalAmount || 0));
+  const commission = Math.max(0, Math.min(grossMoney, Number(job.commissionAmount || 0)));
+  const shopNet =
+    typeof job.shopNetAmount === 'number'
+      ? Math.max(0, Math.round(job.shopNetAmount * 100) / 100)
+      : Math.max(0, Math.round((grossMoney - commission) * 100) / 100);
+  return { grossMoney, commission, shopNet };
+}
+
 function maskPhone(phone: string): string {
   const cleaned = phone.trim();
   if (cleaned.length <= 4) return '••••';
@@ -556,7 +605,13 @@ function maskPhone(phone: string): string {
 function sanitizeJobForPublic(job: PrintJob): PrintJob {
   const key = normalizePhoneKey(job.customerPhone);
   const account = key ? store.loyaltyAccounts[key] : undefined;
-  const { printSubsetFilename: _omitSubset, ...safeJob } = job;
+  const {
+    printSubsetFilename: _omitSubset,
+    commissionPercent: _omitCommPct,
+    commissionAmount: _omitCommAmt,
+    shopNetAmount: _omitNetAmt,
+    ...safeJob
+  } = job;
   return {
     ...safeJob,
     customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : '',
@@ -2331,6 +2386,11 @@ async function startServer() {
     const mode = String(req.body?.mode || 'upi_qr');
     const utrNumber = String(req.body?.utrNumber || '').trim().slice(0, 40);
 
+    if (mode === 'upi_qr' && shop.settings.payment.upiQrEnabled === false) {
+      res.status(403).json({ error: 'Direct UPI QR payment is disabled by the shop admin.' });
+      return;
+    }
+
     if (mode === 'upi_sandbox' && !shop.settings.payment.sandboxInstantPayEnabled) {
       res.status(403).json({ error: 'Sandbox instant confirmation is disabled by admin for this shop.' });
       return;
@@ -2346,6 +2406,7 @@ async function startServer() {
     job.utrNumber = utrNumber || `UPI${Date.now().toString().slice(-8)}`;
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    applyJobCommission(job, shop);
     saveStore(store);
 
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -2355,6 +2416,95 @@ async function startServer() {
     }
 
     res.json({ job: sanitizeJobForPublic(job) });
+  });
+
+  // Pay & Print Using Customer Loyalty Points (10 Points = ₹1)
+  app.post('/api/jobs/:id/pay-loyalty', (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid') {
+      res.json({ job: sanitizeJobForPublic(job), alreadyPaid: true });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    if (!shop.settings.loyalty.enabled) {
+      res.status(403).json({ error: 'Loyalty points redemption is currently disabled for this shop.' });
+      return;
+    }
+
+    const token = extractBearerToken(req);
+    const tokenPhone = token ? verifyCustomerToken(token) : null;
+    const jobPhoneKey = normalizeTenDigitPhone(job.customerPhone) || normalizePhoneKey(job.customerPhone);
+    const bodyPhoneKey =
+      normalizeTenDigitPhone(String(req.body?.phone || '')) ||
+      normalizePhoneKey(String(req.body?.phone || ''));
+
+    let targetPhoneKey = '';
+    if (tokenPhone) {
+      if (jobPhoneKey && tokenPhone !== jobPhoneKey) {
+        res.status(403).json({ error: 'Signed-in mobile number does not match this print job.' });
+        return;
+      }
+      targetPhoneKey = tokenPhone;
+    } else if (jobPhoneKey && bodyPhoneKey && bodyPhoneKey === jobPhoneKey) {
+      targetPhoneKey = jobPhoneKey;
+    } else {
+      res.status(403).json({
+        error: 'Verify your 10-digit mobile number or sign in to redeem your loyalty points.',
+      });
+      return;
+    }
+
+    const acct = store.loyaltyAccounts[targetPhoneKey];
+    const availablePoints = acct ? Math.max(0, Math.floor(acct.points || 0)) : 0;
+    const totalAmount = Math.max(0, Number(job.pricingBreakdown?.totalAmount || 0));
+    const requiredPoints = totalAmount > 0 ? Math.max(1, Math.ceil(totalAmount * 10)) : 0;
+
+    if (requiredPoints <= 0) {
+      res.status(400).json({ error: 'Order amount must be greater than zero to redeem points.' });
+      return;
+    }
+
+    if (!acct || availablePoints < requiredPoints) {
+      res.status(400).json({
+        error: `Insufficient loyalty points. Need ${requiredPoints} points (₹${totalAmount.toFixed(
+          2
+        )}), available ${availablePoints} points.`,
+        availablePoints,
+        requiredPoints,
+      });
+      return;
+    }
+
+    acct.points = availablePoints - requiredPoints;
+    acct.updatedAt = new Date().toISOString();
+
+    job.paymentStatus = 'paid';
+    job.paymentMethod = 'loyalty_points';
+    job.utrNumber = `PTS-${requiredPoints}`;
+    job.loyaltyPointsRedeemed = requiredPoints;
+    job.loyaltyPointsEarned = 0;
+    job.loyaltyAwarded = true;
+    job.loyaltyCustomerBalance = acct.points;
+    job.paidAt = new Date().toISOString();
+    job.printStatus = 'queued';
+    applyJobCommission(job, shop);
+    saveStore(store);
+
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    if (shop.settings.payment.autoPrintOnPayment) {
+      triggerAutoPrintPipeline(job.id);
+    }
+
+    res.json({
+      job: sanitizeJobForPublic(job),
+      redeemedPoints: requiredPoints,
+      remainingPoints: acct.points,
+    });
   });
 
   // Payment Gateway Checkout (Cashfree PG v3, Razorpay Orders, PhonePe, Paytm)
@@ -2780,6 +2930,7 @@ async function startServer() {
     job.utrNumber = referenceId.slice(0, 48);
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    applyJobCommission(job, shop);
     saveStore(store);
 
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -2884,6 +3035,7 @@ async function startServer() {
     job.utrNumber = String(utrNumber || `WH-${Date.now()}`).slice(0, 40);
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
 
@@ -3461,7 +3613,9 @@ async function startServer() {
         : store.jobs;
 
     const paidJobs = scopedJobs.filter((j) => j.paymentStatus === 'paid');
-    const totalRevenue = paidJobs.reduce((acc, j) => acc + j.pricingBreakdown.totalAmount, 0);
+    const totalRevenue = paidJobs.reduce((acc, j) => acc + getJobCommissionMetrics(j).grossMoney, 0);
+    const totalCommission = paidJobs.reduce((acc, j) => acc + getJobCommissionMetrics(j).commission, 0);
+    const totalShopNet = paidJobs.reduce((acc, j) => acc + getJobCommissionMetrics(j).shopNet, 0);
     const totalPages = scopedJobs
       .filter((j) => j.printStatus === 'completed')
       .reduce((acc, j) => acc + j.printablePages * j.options.copies, 0);
@@ -3478,6 +3632,8 @@ async function startServer() {
         pendingJobs: scopedJobs.filter((j) => j.printStatus === 'awaiting_payment').length,
         whatsappJobs: scopedJobs.filter((j) => j.source === 'whatsapp').length,
         totalRevenue: Math.round(totalRevenue * 100) / 100,
+        totalCommission: Math.round(totalCommission * 100) / 100,
+        totalShopNet: Math.round(totalShopNet * 100) / 100,
         totalPagesPrinted: totalPages,
       },
       settings: maskSettingsForAdmin(activeShop.settings),
@@ -3556,11 +3712,20 @@ async function startServer() {
 
     const shopAccumulator = new Map<
       string,
-      { totalRevenue: number; totalJobs: number; totalPages: number; whatsappJobs: number }
+      {
+        totalRevenue: number;
+        totalCommission: number;
+        shopNetAmount: number;
+        totalJobs: number;
+        totalPages: number;
+        whatsappJobs: number;
+      }
     >();
     for (const shop of store.shops) {
       shopAccumulator.set(shop.id, {
         totalRevenue: 0,
+        totalCommission: 0,
+        shopNetAmount: 0,
         totalJobs: 0,
         totalPages: 0,
         whatsappJobs: 0,
@@ -3568,6 +3733,8 @@ async function startServer() {
     }
 
     let summaryRevenue = 0;
+    let summaryCommission = 0;
+    let summaryShopNet = 0;
     let summaryJobs = 0;
     let summaryPaidJobs = 0;
     let summaryBwPages = 0;
@@ -3589,7 +3756,8 @@ async function startServer() {
       const paidBucketIdx = dayIndexMap.get(paidKey);
 
       const isPaid = job.paymentStatus === 'paid';
-      const amount = isPaid ? job.pricingBreakdown.totalAmount : 0;
+      const metrics = getJobCommissionMetrics(job);
+      const amount = metrics.grossMoney;
 
       // Update per-shop totals and multi-shop revenue trend (for jobs inside the selected day window)
       if (createdBucketIdx !== undefined) {
@@ -3604,6 +3772,8 @@ async function startServer() {
         const sAcc = shopAccumulator.get(job.shopId);
         if (sAcc) {
           sAcc.totalRevenue += amount;
+          sAcc.totalCommission += metrics.commission;
+          sAcc.shopNetAmount += metrics.shopNet;
         }
         const trendPoint = trendBuckets[paidBucketIdx];
         if (trendPoint && typeof trendPoint[job.shopId] === 'number') {
@@ -3648,6 +3818,8 @@ async function startServer() {
         dayBuckets[paidBucketIdx].revenue =
           Math.round((dayBuckets[paidBucketIdx].revenue + amount) * 100) / 100;
         summaryRevenue += amount;
+        summaryCommission += metrics.commission;
+        summaryShopNet += metrics.shopNet;
         summaryPaidJobs += 1;
       }
     }
@@ -3660,11 +3832,15 @@ async function startServer() {
     const shopsMeta = store.shops.map((shop, idx) => {
       const acc = shopAccumulator.get(shop.id) || {
         totalRevenue: 0,
+        totalCommission: 0,
+        shopNetAmount: 0,
         totalJobs: 0,
         totalPages: 0,
         whatsappJobs: 0,
       };
       const roundedRev = Math.round(acc.totalRevenue * 100) / 100;
+      const roundedComm = Math.round(acc.totalCommission * 100) / 100;
+      const roundedNet = Math.round(acc.shopNetAmount * 100) / 100;
       const sharePercent =
         totalAllShopRevenue > 0
           ? Math.round((roundedRev / totalAllShopRevenue) * 1000) / 10
@@ -3674,6 +3850,9 @@ async function startServer() {
         name: shop.settings.shopName,
         slug: shop.slug,
         totalRevenue: roundedRev,
+        commissionPercent: Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0)),
+        totalCommission: roundedComm,
+        shopNetAmount: roundedNet,
         totalJobs: acc.totalJobs,
         totalPages: acc.totalPages,
         whatsappJobs: acc.whatsappJobs,
@@ -3695,6 +3874,8 @@ async function startServer() {
       shopFilter,
       summary: {
         totalRevenue: Math.round(summaryRevenue * 100) / 100,
+        totalCommission: Math.round(summaryCommission * 100) / 100,
+        totalShopNet: Math.round(summaryShopNet * 100) / 100,
         totalJobs: summaryJobs,
         paidJobs: summaryPaidJobs,
         totalPages: summaryBwPages + summaryColorPages,
@@ -3840,6 +4021,7 @@ async function startServer() {
       job.utrNumber = `CASH-${Date.now().toString().slice(-6)}`;
       job.paidAt = new Date().toISOString();
       job.printStatus = 'queued';
+      applyJobCommission(job, shop);
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
       if (shop.settings.payment.autoPrintOnPayment) {
@@ -3850,6 +4032,7 @@ async function startServer() {
         job.paymentStatus = 'paid';
         job.paymentMethod = 'cash_counter';
         job.paidAt = new Date().toISOString();
+        applyJobCommission(job, shop);
       }
       saveStore(store);
       triggerAutoPrintPipeline(job.id);
@@ -3938,6 +4121,132 @@ async function startServer() {
     res.json({ job });
   });
 
+  // Admin / Shop Owner Free Print Portal (Zero-Payment Direct Counter Print)
+  app.post('/api/admin/jobs/free-print', requireAdmin, upload.single('file'), async (req, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select a document or image file to print.' });
+        return;
+      }
+
+      const shop = resolveShop(String(req.body?.shopId || ''));
+      const settings = shop.settings;
+      const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
+      if (file.size > maxBytes) {
+        res.status(400).json({
+          error: `File exceeds maximum allowed size of ${settings.formats.maxFileSizeMb} MB.`,
+        });
+        return;
+      }
+
+      const originalFilename = path.basename(file.originalname || 'document.pdf');
+      const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+      const allowed = settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      if (!allowed.includes(ext)) {
+        res.status(400).json({
+          error: `Unsupported file format (${ext}). Supported: ${allowed.join(', ')}`,
+        });
+        return;
+      }
+
+      const storedFilename = `${crypto.randomUUID()}${ext}`;
+      const targetPath = resolveUploadPath(storedFilename);
+      fs.writeFileSync(targetPath, file.buffer);
+
+      const detectedPages = await detectPageCount(file.buffer, ext);
+      const rawColor = String(req.body?.colorMode || 'bw');
+      const colorMode: ColorMode = rawColor === 'color' ? 'color' : 'bw';
+      const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+      const rawPaper = String(req.body?.paperSize || 'A4') as PaperSize;
+      const paperSize: PaperSize = allowedPapers.includes(rawPaper) ? rawPaper : 'A4';
+      const sides: PrintSides = String(req.body?.sides || 'single') === 'double' ? 'double' : 'single';
+      const copies = Math.max(1, Math.min(200, Number.parseInt(String(req.body?.copies || '1'), 10) || 1));
+      const pageRange = String(req.body?.pageRange || 'all').slice(0, 64);
+      const rawOrient = String(req.body?.orientation || 'auto');
+      const orientation: PrintOrientation =
+        rawOrient === 'portrait' || rawOrient === 'landscape' ? rawOrient : 'auto';
+
+      const printablePages = parsePageRangeCount(pageRange, detectedPages);
+      const options: PrintOptions = {
+        colorMode,
+        paperSize,
+        sides,
+        copies,
+        pageRange,
+        orientation,
+      };
+
+      const id = crypto.randomUUID();
+      const code = generateJobCode();
+      const pin = generatePin();
+      const now = new Date().toISOString();
+      const rawCustomerPhone = String(req.body?.customerPhone || '').trim().slice(0, 20);
+      const customerName =
+        String(req.body?.customerName || '').trim().slice(0, 60) || 'Shop Owner Print';
+      const notes =
+        String(req.body?.notes || '').trim().slice(0, 200) || 'Admin / Shop Owner Free Portal Print';
+
+      const job: PrintJob = {
+        id,
+        shopId: shop.id,
+        shopName: settings.shopName,
+        code,
+        pin,
+        source: 'web_upload',
+        customerName,
+        customerPhone: rawCustomerPhone,
+        originalFilename,
+        storedFilename,
+        mimeType: file.mimetype || 'application/octet-stream',
+        fileExtension: ext,
+        fileSizeBytes: file.size,
+        detectedPages,
+        printablePages,
+        options,
+        pricingBreakdown: {
+          unitRate: 0,
+          multiplier: 1,
+          duplexDiscount: 0,
+          subtotal: 0,
+          totalAmount: 0,
+          currency: 'INR',
+        },
+        paymentStatus: 'paid',
+        paymentMethod: 'admin_free',
+        utrNumber: 'SHOP-FREE',
+        upiUri: '',
+        printStatus: 'queued',
+        assignedPrinter: pickAssignedPrinter(options, settings),
+        createdAt: now,
+        paidAt: now,
+        notes,
+        loyaltyPointsEarned: 0,
+        loyaltyAwarded: true,
+        commissionPercent: 0,
+        commissionAmount: 0,
+        shopNetAmount: 0,
+      };
+
+      if (isCustomPdfPageRange(job)) {
+        await ensurePdfSubsetForJob(job);
+      }
+
+      store.jobs.unshift(job);
+      saveStore(store);
+      broadcastEvent('job_created', sanitizeJobForPublic(job));
+
+      if (String(req.body?.autoDispatch || 'true') !== 'false') {
+        triggerAutoPrintPipeline(job.id);
+      }
+
+      res.status(201).json({ job });
+    } catch (err) {
+      console.error('Admin free print error:', err);
+      res.status(500).json({ error: 'Unable to process free shop print job.' });
+    }
+  });
+
   app.delete('/api/admin/jobs/:id', requireAdmin, (req, res) => {
     const idx = store.jobs.findIndex((j) => j.id === req.params.id);
     if (idx === -1) {
@@ -3993,6 +4302,20 @@ async function startServer() {
           typeof body.payment?.upiPayeeName === 'string' && body.payment.upiPayeeName.trim()
             ? body.payment.upiPayeeName.trim().slice(0, 80)
             : current.payment.upiPayeeName,
+        upiQrEnabled:
+          body.payment?.upiQrEnabled !== undefined
+            ? Boolean(body.payment.upiQrEnabled)
+            : current.payment.upiQrEnabled !== false,
+        commissionPercent: Math.min(
+          50,
+          Math.max(
+            0,
+            Math.round(
+              (Number(body.payment?.commissionPercent ?? current.payment.commissionPercent ?? 0) || 0) *
+                100
+            ) / 100
+          )
+        ),
         autoPrintOnPayment: Boolean(body.payment?.autoPrintOnPayment ?? current.payment.autoPrintOnPayment),
         sandboxInstantPayEnabled: Boolean(
           body.payment?.sandboxInstantPayEnabled ?? current.payment.sandboxInstantPayEnabled

@@ -289,6 +289,8 @@ function defaultSettings(): array
         'payment' => [
             'upiId' => 'printflow@upi',
             'upiPayeeName' => 'PrintFlow Digital Hub',
+            'upiQrEnabled' => true,
+            'commissionPercent' => 0,
             'autoPrintOnPayment' => true,
             'sandboxInstantPayEnabled' => true,
             'activeGateway' => 'upi_qr',
@@ -349,6 +351,8 @@ function mergeSettings(?array $raw): array
         'payment' => [
             'upiId' => (string) ($rp['upiId'] ?? $def['payment']['upiId']),
             'upiPayeeName' => (string) ($rp['upiPayeeName'] ?? $def['payment']['upiPayeeName']),
+            'upiQrEnabled' => array_key_exists('upiQrEnabled', $rp) ? (bool) $rp['upiQrEnabled'] : true,
+            'commissionPercent' => min(50.0, max(0.0, round((float) ($rp['commissionPercent'] ?? 0), 2))),
             'autoPrintOnPayment' => (bool) ($rp['autoPrintOnPayment'] ?? $def['payment']['autoPrintOnPayment']),
             'sandboxInstantPayEnabled' => (bool) ($rp['sandboxInstantPayEnabled'] ?? $def['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => (string) ($rp['activeGateway'] ?? $def['payment']['activeGateway']),
@@ -588,6 +592,7 @@ function buildPublicPaymentConfig(array $settings): array
     return [
         'upiId' => $p['upiId'],
         'upiPayeeName' => $p['upiPayeeName'],
+        'upiQrEnabled' => array_key_exists('upiQrEnabled', $p) ? (bool) $p['upiQrEnabled'] : true,
         'autoPrintOnPayment' => (bool) $p['autoPrintOnPayment'],
         'sandboxInstantPayEnabled' => (bool) $p['sandboxInstantPayEnabled'],
         'activeGateway' => $p['activeGateway'] ?? 'upi_qr',
@@ -732,6 +737,13 @@ function awardLoyaltyPointsForJob(array &$state, array &$job): void
     if (!empty($job['loyaltyAwarded'])) {
         return;
     }
+    $method = (string) ($job['paymentMethod'] ?? '');
+    $gross = (float) ($job['pricingBreakdown']['totalAmount'] ?? 0);
+    if ($method === 'loyalty_points' || $method === 'admin_free' || $gross <= 0.0) {
+        $job['loyaltyPointsEarned'] = 0;
+        $job['loyaltyAwarded'] = true;
+        return;
+    }
     $points = (int) ($job['loyaltyPointsEarned'] ?? 0);
     $key = normalizePhoneKey((string) ($job['customerPhone'] ?? ''));
     $job['loyaltyAwarded'] = true;
@@ -757,10 +769,45 @@ function awardLoyaltyPointsForJob(array &$state, array &$job): void
     $job['loyaltyCustomerBalance'] = $existing['points'];
 }
 
+function applyJobCommissionPhp(array &$job, array $shop): void
+{
+    $method = (string) ($job['paymentMethod'] ?? '');
+    $gross = (float) ($job['pricingBreakdown']['totalAmount'] ?? 0);
+    if ($method === 'admin_free' || $method === 'loyalty_points' || $gross <= 0.0) {
+        $job['commissionPercent'] = 0;
+        $job['commissionAmount'] = 0;
+        $job['shopNetAmount'] = 0;
+        return;
+    }
+    $pct = min(50.0, max(0.0, (float) ($shop['settings']['payment']['commissionPercent'] ?? 0)));
+    $comm = round(($gross * $pct) / 100.0, 2);
+    $net = max(0.0, round($gross - $comm, 2));
+    $job['commissionPercent'] = $pct;
+    $job['commissionAmount'] = $comm;
+    $job['shopNetAmount'] = $net;
+}
+
+function getJobCommissionMetricsPhp(array $job): array
+{
+    if (($job['paymentStatus'] ?? '') !== 'paid') {
+        return ['grossMoney' => 0.0, 'commission' => 0.0, 'shopNet' => 0.0];
+    }
+    $method = (string) ($job['paymentMethod'] ?? '');
+    if ($method === 'admin_free' || $method === 'loyalty_points') {
+        return ['grossMoney' => 0.0, 'commission' => 0.0, 'shopNet' => 0.0];
+    }
+    $gross = max(0.0, (float) ($job['pricingBreakdown']['totalAmount'] ?? 0));
+    $comm = max(0.0, min($gross, (float) ($job['commissionAmount'] ?? 0)));
+    $net = isset($job['shopNetAmount'])
+        ? max(0.0, round((float) $job['shopNetAmount'], 2))
+        : max(0.0, round($gross - $comm, 2));
+    return ['grossMoney' => $gross, 'commission' => $comm, 'shopNet' => $net];
+}
+
 function sanitizeJobForPublic(array $job): array
 {
     $out = $job;
-    unset($out['printSubsetFilename']);
+    unset($out['printSubsetFilename'], $out['commissionPercent'], $out['commissionAmount'], $out['shopNetAmount']);
     $out['customerPhone'] = maskPhone((string) ($job['customerPhone'] ?? ''));
     $out['utrNumber'] = !empty($job['utrNumber'])
         ? substr((string) $job['utrNumber'], 0, 4) . '••••' . substr((string) $job['utrNumber'], -3)
@@ -1957,7 +2004,9 @@ if (preg_match('#^/api/jobs/([^/]+)/print-subset$#', $route, $m) && $method === 
     if ($jobIdx < 0) {
         sendJson(['error' => 'Print job not found.'], 404);
     }
-    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid') {
+    $bearer = getBearerToken();
+    $isAdminReq = ($bearer !== '' && verifySessionToken($bearer));
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid' && !$isAdminReq) {
         sendJson(['error' => 'Print subset cannot be modified after payment.'], 400);
     }
     if (strtolower((string) ($state['jobs'][$jobIdx]['fileExtension'] ?? '')) !== '.pdf') {
@@ -2052,6 +2101,9 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $body = getJsonBody();
     $payMode = (string) ($body['mode'] ?? 'upi_qr');
     $utr = substr(trim((string) ($body['utrNumber'] ?? '')), 0, 40);
+    if ($payMode === 'upi_qr' && array_key_exists('upiQrEnabled', $shop['settings']['payment']) && empty($shop['settings']['payment']['upiQrEnabled'])) {
+        sendJson(['error' => 'Direct UPI QR payment is disabled by the shop admin.'], 403);
+    }
     if ($payMode === 'upi_sandbox' && empty($shop['settings']['payment']['sandboxInstantPayEnabled'])) {
         sendJson(['error' => 'Sandbox instant confirmation is disabled by admin for this shop.'], 403);
     }
@@ -2063,11 +2115,94 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = $utr !== '' ? $utr : ('UPI' . substr((string) time(), -8));
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
     sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
+}
+
+// 10b. Pay & Print Using Customer Loyalty Points (10 Points = ₹1)
+if (preg_match('#^/api/jobs/([^/]+)/pay-loyalty$#', $route, $m) && $method === 'POST') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid') {
+        sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'alreadyPaid' => true]);
+    }
+    $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
+    if (empty($shop['settings']['loyalty']['enabled'])) {
+        sendJson(['error' => 'Loyalty points redemption is currently disabled for this shop.'], 403);
+    }
+
+    $token = getBearerToken();
+    $tokenPhone = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    $rawJobPhone = (string) ($state['jobs'][$jobIdx]['customerPhone'] ?? '');
+    $jobPhoneKey = normalizeTenDigitPhone($rawJobPhone) ?: normalizePhoneKey($rawJobPhone);
+    $body = getJsonBody();
+    $rawBodyPhone = trim((string) ($body['phone'] ?? ''));
+    $bodyPhoneKey = normalizeTenDigitPhone($rawBodyPhone) ?: normalizePhoneKey($rawBodyPhone);
+
+    $targetPhoneKey = '';
+    if ($tokenPhone !== null) {
+        if ($jobPhoneKey !== '' && $tokenPhone !== $jobPhoneKey) {
+            sendJson(['error' => 'Signed-in mobile number does not match this print job.'], 403);
+        }
+        $targetPhoneKey = $tokenPhone;
+    } elseif ($jobPhoneKey !== '' && $bodyPhoneKey !== '' && $bodyPhoneKey === $jobPhoneKey) {
+        $targetPhoneKey = $jobPhoneKey;
+    } else {
+        sendJson(['error' => 'Verify your 10-digit mobile number or sign in to redeem your loyalty points.'], 403);
+    }
+
+    $acct = $state['loyaltyAccounts'][$targetPhoneKey] ?? null;
+    $availablePoints = is_array($acct) ? max(0, (int) ($acct['points'] ?? 0)) : 0;
+    $totalAmount = max(0.0, (float) ($state['jobs'][$jobIdx]['pricingBreakdown']['totalAmount'] ?? 0));
+    $requiredPoints = $totalAmount > 0 ? max(1, (int) ceil($totalAmount * 10)) : 0;
+
+    if ($requiredPoints <= 0) {
+        sendJson(['error' => 'Order amount must be greater than zero to redeem points.'], 400);
+    }
+    if (!is_array($acct) || $availablePoints < $requiredPoints) {
+        sendJson([
+            'error' => sprintf('Insufficient loyalty points. Need %d points (₹%.2f), available %d points.', $requiredPoints, $totalAmount, $availablePoints),
+            'availablePoints' => $availablePoints,
+            'requiredPoints' => $requiredPoints,
+        ], 400);
+    }
+
+    $newBal = $availablePoints - $requiredPoints;
+    $state['loyaltyAccounts'][$targetPhoneKey]['points'] = $newBal;
+    $state['loyaltyAccounts'][$targetPhoneKey]['updatedAt'] = gmdate('c');
+
+    $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
+    $state['jobs'][$jobIdx]['paymentMethod'] = 'loyalty_points';
+    $state['jobs'][$jobIdx]['utrNumber'] = 'PTS-' . $requiredPoints;
+    $state['jobs'][$jobIdx]['loyaltyPointsRedeemed'] = $requiredPoints;
+    $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = 0;
+    $state['jobs'][$jobIdx]['loyaltyAwarded'] = true;
+    $state['jobs'][$jobIdx]['loyaltyCustomerBalance'] = $newBal;
+    $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
+    $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+        completeAutoPrintPhp($state, $jobIdx);
+    }
+    saveState($pdo, $state);
+    sendJson([
+        'job' => sanitizeJobForPublic($state['jobs'][$jobIdx]),
+        'redeemedPoints' => $requiredPoints,
+        'remainingPoints' => $newBal,
+    ]);
 }
 
 // 11. Gateway Checkout (Cashfree, Razorpay, PhonePe, Paytm)
@@ -2338,6 +2473,7 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     $state['jobs'][$jobIdx]['utrNumber'] = substr($refId, 0, 48);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
     }
@@ -2535,6 +2671,7 @@ if ($route === '/api/webhook/payment' && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = substr((string) ($body['utrNumber'] ?? ('WH-' . time())), 0, 40);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
     }
@@ -3054,7 +3191,9 @@ if ($route === '/api/admin/jobs' && $method === 'GET') {
         ? array_values(array_filter($state['jobs'], static fn($j) => ($j['shopId'] ?? '') === $shopFilter))
         : $state['jobs'];
     $paid = array_filter($scoped, static fn($j) => ($j['paymentStatus'] ?? '') === 'paid');
-    $rev = array_reduce($paid, static fn($a, $j) => $a + (float) ($j['pricingBreakdown']['totalAmount'] ?? 0), 0.0);
+    $rev = array_reduce($paid, static fn($a, $j) => $a + getJobCommissionMetricsPhp($j)['grossMoney'], 0.0);
+    $commTotal = array_reduce($paid, static fn($a, $j) => $a + getJobCommissionMetricsPhp($j)['commission'], 0.0);
+    $shopNetTotal = array_reduce($paid, static fn($a, $j) => $a + getJobCommissionMetricsPhp($j)['shopNet'], 0.0);
     $pagesPrinted = array_reduce(
         array_filter($scoped, static fn($j) => ($j['printStatus'] ?? '') === 'completed'),
         static fn($a, $j) => $a + ((int) ($j['printablePages'] ?? 1) * max(1, (int) ($j['options']['copies'] ?? 1))),
@@ -3071,6 +3210,8 @@ if ($route === '/api/admin/jobs' && $method === 'GET') {
             'pendingJobs' => count(array_filter($scoped, static fn($j) => ($j['printStatus'] ?? '') === 'awaiting_payment')),
             'whatsappJobs' => count(array_filter($scoped, static fn($j) => ($j['source'] ?? '') === 'whatsapp')),
             'totalRevenue' => round($rev, 2),
+            'totalCommission' => round($commTotal, 2),
+            'totalShopNet' => round($shopNetTotal, 2),
             'totalPagesPrinted' => $pagesPrinted,
         ],
         'settings' => maskSettingsForAdmin($activeShop['settings']),
@@ -3128,10 +3269,12 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
 
     $shopAcc = [];
     foreach ($state['shops'] as $sh) {
-        $shopAcc[$sh['id']] = ['totalRevenue' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
+        $shopAcc[$sh['id']] = ['totalRevenue' => 0.0, 'totalCommission' => 0.0, 'shopNetAmount' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
     }
 
     $sumRev = 0.0;
+    $sumComm = 0.0;
+    $sumShopNet = 0.0;
     $sumJobs = 0;
     $sumPaid = 0;
     $sumBw = 0;
@@ -3152,7 +3295,8 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
         $pKey = $pTs !== false ? date('Y-m-d', $pTs) : $cKey;
         $pIdx = $dayIndexMap[$pKey] ?? null;
         $isPaid = ($job['paymentStatus'] ?? '') === 'paid';
-        $amount = $isPaid ? (float) ($job['pricingBreakdown']['totalAmount'] ?? 0) : 0.0;
+        $metrics = getJobCommissionMetricsPhp($job);
+        $amount = $metrics['grossMoney'];
         $sId = (string) ($job['shopId'] ?? '');
 
         if ($cIdx !== null && isset($shopAcc[$sId])) {
@@ -3165,6 +3309,8 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
         if ($isPaid && $pIdx !== null) {
             if (isset($shopAcc[$sId])) {
                 $shopAcc[$sId]['totalRevenue'] += $amount;
+                $shopAcc[$sId]['totalCommission'] += $metrics['commission'];
+                $shopAcc[$sId]['shopNetAmount'] += $metrics['shopNet'];
             }
             if (isset($trendBuckets[$pIdx][$sId])) {
                 $trendBuckets[$pIdx][$sId] = round(((float) $trendBuckets[$pIdx][$sId]) + $amount, 2);
@@ -3204,6 +3350,8 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
         if ($isPaid && $pIdx !== null) {
             $dayBuckets[$pIdx]['revenue'] = round($dayBuckets[$pIdx]['revenue'] + $amount, 2);
             $sumRev += $amount;
+            $sumComm += $metrics['commission'];
+            $sumShopNet += $metrics['shopNet'];
             $sumPaid += 1;
         }
     }
@@ -3211,13 +3359,16 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
     $totalAllRev = array_reduce($shopAcc, static fn($s, $x) => $s + $x['totalRevenue'], 0.0);
     $shopsMeta = [];
     foreach ($state['shops'] as $idx => $sh) {
-        $acc = $shopAcc[$sh['id']] ?? ['totalRevenue' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
+        $acc = $shopAcc[$sh['id']] ?? ['totalRevenue' => 0.0, 'totalCommission' => 0.0, 'shopNetAmount' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
         $rRev = round((float) $acc['totalRevenue'], 2);
         $shopsMeta[] = [
             'id' => $sh['id'],
             'name' => $sh['settings']['shopName'],
             'slug' => $sh['slug'],
             'totalRevenue' => $rRev,
+            'commissionPercent' => min(50.0, max(0.0, (float) ($sh['settings']['payment']['commissionPercent'] ?? 0))),
+            'totalCommission' => round((float) $acc['totalCommission'], 2),
+            'shopNetAmount' => round((float) $acc['shopNetAmount'], 2),
             'totalJobs' => $acc['totalJobs'],
             'totalPages' => $acc['totalPages'],
             'whatsappJobs' => $acc['whatsappJobs'],
@@ -3241,6 +3392,8 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
         'shopFilter' => $shopFilter,
         'summary' => [
             'totalRevenue' => round($sumRev, 2),
+            'totalCommission' => round($sumComm, 2),
+            'totalShopNet' => round($sumShopNet, 2),
             'totalJobs' => $sumJobs,
             'paidJobs' => $sumPaid,
             'totalPages' => $sumBw + $sumColor,
@@ -3376,6 +3529,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         $state['jobs'][$jobIdx]['utrNumber'] = 'CASH-' . substr((string) time(), -6);
         $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
         $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+        applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
         if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
             completeAutoPrintPhp($state, $jobIdx);
         }
@@ -3384,6 +3538,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
             $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
             $state['jobs'][$jobIdx]['paymentMethod'] = 'cash_counter';
             $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
+            applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
         }
         completeAutoPrintPhp($state, $jobIdx);
     } elseif ($action === 'mark_completed') {
@@ -3474,6 +3629,103 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
     sendJson(['job' => $state['jobs'][$jobIdx]]);
 }
 
+// 22b. Admin / Shop Owner Free Print Portal
+if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
+    requireAdmin();
+    if (empty($_FILES['file']) || ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        sendJson(['error' => 'Please select a document or image file to print.'], 400);
+    }
+    $file = $_FILES['file'];
+    $shop = resolveShop($state, (string) ($_POST['shopId'] ?? ''));
+    $settings = $shop['settings'];
+    $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    if ((int) $file['size'] > $maxBytes) {
+        sendJson(['error' => 'File exceeds maximum allowed size of ' . $settings['formats']['maxFileSizeMb'] . ' MB.'], 400);
+    }
+
+    $originalName = basename((string) ($file['name'] ?? 'document.pdf'));
+    $ext = '.' . strtolower(pathinfo($originalName, PATHINFO_EXTENSION) ?: 'bin');
+    $allowed = array_map('strtolower', (array) ($settings['formats']['allowedExtensions'] ?? []));
+    if (!in_array($ext, $allowed, true)) {
+        sendJson(['error' => "Unsupported file format ({$ext})."], 400);
+    }
+
+    $storedName = uuidv4() . $ext;
+    $destPath = resolveUploadFilePath($storedName);
+    if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
+        sendJson(['error' => 'Failed to save uploaded file.'], 500);
+    }
+
+    $detectedPages = detectPageCountPhp($destPath, $ext);
+    $colorMode = ($_POST['colorMode'] ?? 'bw') === 'color' ? 'color' : 'bw';
+    $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+    $paperSize = in_array((string) ($_POST['paperSize'] ?? 'A4'), $allowedPapers, true) ? (string) $_POST['paperSize'] : 'A4';
+    $sides = ($_POST['sides'] ?? 'single') === 'double' ? 'double' : 'single';
+    $copies = max(1, min(200, (int) ($_POST['copies'] ?? 1)));
+    $pageRange = substr((string) ($_POST['pageRange'] ?? 'all'), 0, 64);
+    $rawOrient = (string) ($_POST['orientation'] ?? 'auto');
+    $orientation = in_array($rawOrient, ['portrait', 'landscape'], true) ? $rawOrient : 'auto';
+
+    $printablePages = parsePageRangeCount($pageRange, $detectedPages);
+    $options = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+
+    $id = uuidv4();
+    $code = 'PF-' . random_int(1000, 9999);
+    $pin = (string) random_int(100000, 999999);
+    $now = gmdate('c');
+    $custPhone = substr(trim((string) ($_POST['customerPhone'] ?? '')), 0, 20);
+    $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: 'Shop Owner Print';
+    $notes = substr(trim((string) ($_POST['notes'] ?? '')), 0, 200) ?: 'Admin / Shop Owner Free Portal Print';
+
+    $job = [
+        'id' => $id,
+        'shopId' => $shop['id'],
+        'shopName' => $settings['shopName'],
+        'code' => $code,
+        'pin' => $pin,
+        'source' => 'web_upload',
+        'customerName' => $custName,
+        'customerPhone' => $custPhone,
+        'originalFilename' => $originalName,
+        'storedFilename' => $storedName,
+        'mimeType' => (string) ($file['type'] ?: 'application/octet-stream'),
+        'fileExtension' => $ext,
+        'fileSizeBytes' => (int) $file['size'],
+        'detectedPages' => $detectedPages,
+        'printablePages' => $printablePages,
+        'options' => $options,
+        'pricingBreakdown' => [
+            'unitRate' => 0,
+            'multiplier' => 1,
+            'duplexDiscount' => 0,
+            'subtotal' => 0,
+            'totalAmount' => 0,
+            'currency' => 'INR',
+        ],
+        'paymentStatus' => 'paid',
+        'paymentMethod' => 'admin_free',
+        'utrNumber' => 'SHOP-FREE',
+        'upiUri' => '',
+        'printStatus' => 'queued',
+        'assignedPrinter' => pickAssignedPrinter($options, $settings),
+        'createdAt' => $now,
+        'paidAt' => $now,
+        'notes' => $notes,
+        'loyaltyPointsEarned' => 0,
+        'loyaltyAwarded' => true,
+        'commissionPercent' => 0,
+        'commissionAmount' => 0,
+        'shopNetAmount' => 0,
+    ];
+
+    array_unshift($state['jobs'], $job);
+    if ((string) ($_POST['autoDispatch'] ?? 'true') !== 'false') {
+        completeAutoPrintPhp($state, 0);
+    }
+    saveState($pdo, $state);
+    sendJson(['job' => $state['jobs'][0]], 201);
+}
+
 if (preg_match('#^/api/admin/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE') {
     requireAdmin();
     foreach ($state['jobs'] as $idx => $j) {
@@ -3532,6 +3784,8 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
         'payment' => [
             'upiId' => (!empty($bpay['upiId']) && trim((string) $bpay['upiId']) !== '') ? substr(trim((string) $bpay['upiId']), 0, 80) : $curr['payment']['upiId'],
             'upiPayeeName' => (!empty($bpay['upiPayeeName']) && trim((string) $bpay['upiPayeeName']) !== '') ? substr(trim((string) $bpay['upiPayeeName']), 0, 80) : $curr['payment']['upiPayeeName'],
+            'upiQrEnabled' => array_key_exists('upiQrEnabled', $bpay) ? (bool) $bpay['upiQrEnabled'] : (array_key_exists('upiQrEnabled', $curr['payment']) ? (bool) $curr['payment']['upiQrEnabled'] : true),
+            'commissionPercent' => min(50.0, max(0.0, round((float) ($bpay['commissionPercent'] ?? $curr['payment']['commissionPercent'] ?? 0), 2))),
             'autoPrintOnPayment' => (bool) ($bpay['autoPrintOnPayment'] ?? $curr['payment']['autoPrintOnPayment']),
             'sandboxInstantPayEnabled' => (bool) ($bpay['sandboxInstantPayEnabled'] ?? $curr['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => $activeGateway,

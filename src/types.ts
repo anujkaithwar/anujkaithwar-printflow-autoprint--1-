@@ -20,7 +20,9 @@ export type PaymentMethodType =
   | 'cashfree'
   | 'razorpay'
   | 'phonepe'
-  | 'paytm';
+  | 'paytm'
+  | 'loyalty_points'
+  | 'admin_free';
 
 export type PrinterConnectionType = 'usb' | 'wifi' | 'lan' | 'bluetooth' | 'shared' | 'virtual' | 'unknown';
 
@@ -137,6 +139,10 @@ export interface PrintJob {
   loyaltyPointsEarned?: number;
   loyaltyAwarded?: boolean;
   loyaltyCustomerBalance?: number;
+  loyaltyPointsRedeemed?: number;
+  commissionPercent?: number;
+  commissionAmount?: number;
+  shopNetAmount?: number;
 }
 
 export type PrintStatusLabel = 'Pending' | 'Printing' | 'Completed' | 'Error' | 'Cancelled';
@@ -223,6 +229,8 @@ export interface BusinessSettings {
   payment: {
     upiId: string;
     upiPayeeName: string;
+    upiQrEnabled: boolean;
+    commissionPercent: number;
     autoPrintOnPayment: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
@@ -295,6 +303,7 @@ export interface PublicConfig {
   payment: {
     upiId: string;
     upiPayeeName: string;
+    upiQrEnabled: boolean;
     autoPrintOnPayment: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
@@ -360,6 +369,9 @@ export interface ShopTrendMeta {
   name: string;
   slug: string;
   totalRevenue: number;
+  commissionPercent?: number;
+  totalCommission?: number;
+  shopNetAmount?: number;
   totalJobs: number;
   totalPages: number;
   whatsappJobs: number;
@@ -388,6 +400,8 @@ export interface AdminAnalyticsResponse {
   shopFilter: string;
   summary: {
     totalRevenue: number;
+    totalCommission?: number;
+    totalShopNet?: number;
     totalJobs: number;
     paidJobs: number;
     totalPages: number;

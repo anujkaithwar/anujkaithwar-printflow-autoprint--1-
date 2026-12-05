@@ -263,7 +263,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
   const [activeJob, setActiveJob] = useState<PrintJob | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [utrInput, setUtrInput] = useState('');
+  const [loyaltyPayPhoneInput, setLoyaltyPayPhoneInput] = useState('');
+  const [payingWithLoyalty, setPayingWithLoyalty] = useState(false);
 
   // Loyalty Points state
   const [loyaltyPhoneInput, setLoyaltyPhoneInput] = useState('');
@@ -583,7 +584,6 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
-      setUtrInput('');
       if (customerToken) {
         void refreshCustomerSession(customerToken);
       }
@@ -850,24 +850,16 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageRangeInput, activeJob?.id, activeJob?.paymentStatus]);
 
-  async function handlePayment(mode: 'upi_qr' | 'upi_sandbox') {
+  async function handlePayment(mode: 'upi_sandbox') {
     if (!activeJob) return;
     setErrorMsg('');
-    if (mode === 'upi_qr' && utrInput.trim().length < 6) {
-      setErrorMsg(
-        lang === 'hi'
-          ? 'कृपया कम से कम 6 अंकों का UPI UTR / रेफरेंस नंबर दर्ज करें।'
-          : 'Please enter a valid 6+ digit UPI UTR / Reference number.'
-      );
-      return;
-    }
     setPaying(true);
     try {
       await commitPendingRangeAndSubset();
       const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/pay`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, utrNumber: utrInput.trim() }),
+        body: JSON.stringify({ mode }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -879,6 +871,57 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       setErrorMsg(lang === 'hi' ? 'पेमेंट वेरिफाई नहीं हो सका।' : 'Could not confirm payment.');
     } finally {
       setPaying(false);
+    }
+  }
+
+  async function handlePayWithLoyalty() {
+    if (!activeJob) return;
+    const phoneToSend = (customerProfile?.phone || customerPhone || loyaltyPayPhoneInput).trim();
+    if (!customerToken && !isValidTenDigitPhone(phoneToSend)) {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'पॉइंट्स से पेमेंट करने के लिए कृपया अपना 10 अंकों का मोबाइल नंबर दर्ज करें।'
+          : 'Please enter your registered 10-digit mobile number to redeem points.'
+      );
+      return;
+    }
+    setErrorMsg('');
+    setPayingWithLoyalty(true);
+    try {
+      await commitPendingRangeAndSubset();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerToken) {
+        headers.Authorization = `Bearer ${customerToken}`;
+      }
+      const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/pay-loyalty`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ phone: phoneToSend }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not pay with loyalty points.');
+        return;
+      }
+      if (data.job) setActiveJob(data.job);
+      if (typeof data.remainingPoints === 'number') {
+        setLoyaltyBalance((prev) =>
+          prev
+            ? { ...prev, points: data.remainingPoints }
+            : { phone: phoneToSend, points: data.remainingPoints, totalJobsCompleted: 0 }
+        );
+        if (customerToken) {
+          void refreshCustomerSession(customerToken);
+        }
+      }
+    } catch {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'पॉइंट्स से पेमेंट पूरा नहीं हो सका।'
+          : 'Could not complete loyalty points payment.'
+      );
+    } finally {
+      setPayingWithLoyalty(false);
     }
   }
 
@@ -2320,52 +2363,132 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   );
                 })()}
 
-                <div className="text-center">
-                  <p className="text-xs font-medium text-slate-600 mb-3">{t.scanToPay}</p>
-                  {qrDataUrl ? (
-                    <img
-                      src={qrDataUrl}
-                      alt="UPI Payment QR Code"
-                      className="w-52 h-52 mx-auto rounded-xl border border-slate-200 p-2 bg-white"
-                    />
-                  ) : (
-                    <div className="w-52 h-52 mx-auto rounded-xl border border-slate-200 flex items-center justify-center bg-slate-50">
-                      <QrCode className="w-10 h-10 text-slate-400" />
-                    </div>
-                  )}
-                  <p className="mt-2 text-xs font-mono text-slate-500">
-                    UPI: {config.payment.upiId}
-                  </p>
-                  <a
-                    href={activeJob.upiUri}
-                    className="mt-3 inline-flex w-full min-h-[44px] items-center justify-center gap-2 rounded-xl border border-blue-600 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-700 hover:bg-blue-100 transition-colors"
-                  >
-                    <CreditCard className="w-4 h-4" />
-                    <span>{t.openUpiApp}</span>
-                  </a>
-                </div>
-
-                {/* UTR Verification */}
-                <div className="space-y-2.5 pt-3 border-t border-slate-100">
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={utrInput}
-                      onChange={(e) => setUtrInput(e.target.value)}
-                      placeholder={t.utrPlaceholder}
-                      className="flex-1 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={paying}
-                      onClick={() => void handlePayment('upi_qr')}
-                      className="min-h-[44px] rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                {config.payment.upiQrEnabled !== false && (
+                  <div className="text-center">
+                    <p className="text-xs font-medium text-slate-600 mb-3">{t.scanToPay}</p>
+                    {qrDataUrl ? (
+                      <img
+                        src={qrDataUrl}
+                        alt="UPI Payment QR Code"
+                        className="w-52 h-52 mx-auto rounded-xl border border-slate-200 p-2 bg-white"
+                      />
+                    ) : (
+                      <div className="w-52 h-52 mx-auto rounded-xl border border-slate-200 flex items-center justify-center bg-slate-50">
+                        <QrCode className="w-10 h-10 text-slate-400" />
+                      </div>
+                    )}
+                    <p className="mt-2 text-xs font-mono text-slate-500">
+                      UPI: {config.payment.upiId}
+                    </p>
+                    <a
+                      href={activeJob.upiUri}
+                      className="mt-3 inline-flex w-full min-h-[44px] items-center justify-center gap-2 rounded-xl border border-blue-600 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-700 hover:bg-blue-100 transition-colors"
                     >
-                      {t.confirmUtrBtn}
-                    </button>
+                      <CreditCard className="w-4 h-4" />
+                      <span>{t.openUpiApp}</span>
+                    </a>
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      {lang === 'hi'
+                        ? 'QR स्कैन या UPI पेमेंट के बाद दुकानदार/एडमिन आपका प्रिंट तुरंत जारी करेंगे।'
+                        : 'After paying via UPI QR, the shop owner confirms & dispatches your print.'}
+                    </p>
                   </div>
+                )}
 
-                  {config.payment.sandboxInstantPayEnabled && (
+                {config.loyalty?.enabled && activeJob.pricingBreakdown.totalAmount > 0 && (() => {
+                  const requiredPoints = Math.max(1, Math.ceil(activeJob.pricingBreakdown.totalAmount * 10));
+                  const availablePoints =
+                    loyaltyBalance?.points ??
+                    activeJob.loyaltyCustomerBalance ??
+                    customerProfile?.loyaltyPoints ??
+                    0;
+                  const canAfford = availablePoints >= requiredPoints;
+                  const needsPhoneConfirm = !customerToken && !isValidTenDigitPhone(customerPhone);
+
+                  return (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-amber-950">
+                          <Award className="w-4 h-4 text-amber-700 shrink-0" />
+                          <span>
+                            {lang === 'hi'
+                              ? 'लॉयल्टी पॉइंट्स से प्रिंट करें'
+                              : 'Pay & Print with Loyalty Points'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[11px] font-semibold text-amber-800">
+                          10 Points = ₹1
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 rounded-lg bg-white/90 border border-amber-200/80 p-2.5 text-xs">
+                        <div>
+                          <span className="block text-[11px] text-slate-500">
+                            {lang === 'hi' ? 'आपके पॉइंट्स' : 'Your Points'}
+                          </span>
+                          <span className="font-mono font-bold tabular-nums text-slate-900">
+                            {availablePoints} pts (₹{(availablePoints / 10).toFixed(2)})
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="block text-[11px] text-slate-500">
+                            {lang === 'hi' ? 'प्रिंट के लिए ज़रूरी' : 'Required Points'}
+                          </span>
+                          <span className="font-mono font-bold tabular-nums text-amber-800">
+                            {requiredPoints} pts
+                          </span>
+                        </div>
+                      </div>
+
+                      {needsPhoneConfirm && (
+                        <div className="flex gap-2">
+                          <input
+                            type="tel"
+                            value={loyaltyPayPhoneInput}
+                            onChange={(e) => setLoyaltyPayPhoneInput(e.target.value)}
+                            placeholder={
+                              lang === 'hi' ? 'अपना 10 अंकों का मोबाइल नंबर लिखें' : 'Confirm 10-digit mobile number'
+                            }
+                            className="flex-1 min-h-[38px] rounded-lg border border-amber-300 bg-white px-3 text-xs font-mono text-slate-900 focus:border-amber-600 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={checkingLoyalty}
+                            onClick={() => void handleCheckLoyalty(loyaltyPayPhoneInput)}
+                            className="min-h-[38px] rounded-lg border border-amber-300 bg-white px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+                          >
+                            {checkingLoyalty ? '...' : lang === 'hi' ? 'चेक करें' : 'Check'}
+                          </button>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={payingWithLoyalty || !canAfford}
+                        onClick={() => void handlePayWithLoyalty()}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {payingWithLoyalty ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Award className="w-4 h-4" />
+                        )}
+                        <span>
+                          {canAfford
+                            ? lang === 'hi'
+                              ? `${requiredPoints} पॉइंट्स से ₹${activeJob.pricingBreakdown.totalAmount.toFixed(2)} पे व प्रिंट करें`
+                              : `Pay ${requiredPoints} Points (₹${activeJob.pricingBreakdown.totalAmount.toFixed(2)}) & Print`
+                            : lang === 'hi'
+                            ? `${requiredPoints - availablePoints} और पॉइंट्स की आवश्यकता है`
+                            : `Need ${requiredPoints - availablePoints} more points`}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {config.payment.sandboxInstantPayEnabled && (
+                  <div className="space-y-2.5 pt-3 border-t border-slate-100">
                     <button
                       type="button"
                       disabled={paying}
@@ -2375,8 +2498,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                       {paying ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
                       <span>{t.instantDemoPay}</span>
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="pt-4 border-t border-slate-100 space-y-4">

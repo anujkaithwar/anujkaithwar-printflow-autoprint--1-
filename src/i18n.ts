@@ -85,6 +85,7 @@ export const copy = {
     adminSignOut: 'लॉग आउट',
     adminTabs: {
       queue: 'प्रिंट कतार',
+      portal: 'फ्री शॉप प्रिंट',
       stats: 'आंकड़े व रिपोर्ट',
       shops: 'मल्टी-शॉप प्रबंधन',
       settings: 'शॉप सेटिंग्स',
@@ -178,6 +179,7 @@ export const copy = {
     adminSignOut: 'Sign Out',
     adminTabs: {
       queue: 'Print Queue',
+      portal: 'Print Portal',
       stats: 'Stats',
       shops: 'Multi-Shop Manager',
       settings: 'Shop Settings',

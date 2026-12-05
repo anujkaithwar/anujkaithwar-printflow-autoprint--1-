@@ -220,6 +220,12 @@ export const AdminStats: React.FC<AdminStatsProps> = ({
           <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
             {summary.paidJobs} {lang === 'hi' ? 'पेड ऑर्डर' : 'paid'} · Avg ₹{summary.avgOrderValue.toFixed(0)}
           </p>
+          {(summary.totalCommission ?? 0) > 0 && (
+            <p className="mt-1 text-[11px] font-mono tabular-nums text-blue-700">
+              {lang === 'hi' ? 'कमीशन' : 'Comm'}: ₹{(summary.totalCommission ?? 0).toFixed(2)} ·{' '}
+              {lang === 'hi' ? 'शॉप नेट' : 'Net'}: ₹{(summary.totalShopNet ?? 0).toFixed(2)}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -502,6 +508,8 @@ export const AdminStats: React.FC<AdminStatsProps> = ({
                 <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'पेज' : 'Pages'}</th>
                 <th className="py-2.5 pr-3 text-right">WhatsApp</th>
                 <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'आय (₹)' : 'Revenue'}</th>
+                <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'एडमिन कमीशन' : 'Commission'}</th>
+                <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'शॉप नेट' : 'Shop Net'}</th>
                 <th className="py-2.5 text-right w-40">{lang === 'hi' ? 'हिस्सेदारी' : 'Share'}</th>
               </tr>
             </thead>
@@ -531,6 +539,13 @@ export const AdminStats: React.FC<AdminStatsProps> = ({
                   </td>
                   <td className="py-3 pr-3 text-right font-mono font-semibold tabular-nums text-slate-900">
                     ₹{shop.totalRevenue.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="py-3 pr-3 text-right font-mono tabular-nums text-blue-700">
+                    ₹{(shop.totalCommission ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{' '}
+                    <span className="text-[10px] text-slate-500">({(shop.commissionPercent ?? 0)}%)</span>
+                  </td>
+                  <td className="py-3 pr-3 text-right font-mono font-semibold tabular-nums text-emerald-700">
+                    ₹{(shop.shopNetAmount ?? shop.totalRevenue).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </td>
                   <td className="py-3 text-right">
                     <div className="inline-flex items-center justify-end gap-2 w-full">
