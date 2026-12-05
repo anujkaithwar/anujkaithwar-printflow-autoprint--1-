@@ -3784,8 +3784,9 @@ File: ${filename}`;
         "  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
         "  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
         "  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]",
-        "  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]",
+        "  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]",
         "  RewriteRule ^admin/?$ index.html [L]",
+        "  RewriteRule ^support/?$ index.html [L]",
         "  RewriteRule ^$ index.html [L]",
         "  RewriteCond %{REQUEST_FILENAME} -f [OR]",
         "  RewriteCond %{REQUEST_FILENAME} -d",
@@ -4030,7 +4031,7 @@ ${guiScript}`, "utf8");
   } else {
     const distDir = path.resolve(ROOT_DIR, "dist");
     const indexHtmlPath = path.resolve(distDir, "index.html");
-    app.get(/^(.+\/)?admin\/$/, (req, res) => {
+    app.get(/^(.+\/)?(?:admin|support)\/$/, (req, res) => {
       const qIdx = req.originalUrl.indexOf("?");
       const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : "";
       res.redirect(302, req.path.slice(0, -1) + qs);
@@ -4043,6 +4044,7 @@ ${guiScript}`, "utf8");
       }
     };
     app.use("/admin", express.static(distDir, staticOpts));
+    app.use("/support", express.static(distDir, staticOpts));
     app.use(express.static(distDir, staticOpts));
     app.get("*", (req, res) => {
       if (/\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i.test(req.path)) {

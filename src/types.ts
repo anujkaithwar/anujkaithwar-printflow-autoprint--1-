@@ -1,6 +1,6 @@
 export type Language = 'hi' | 'en';
 
-export type AppTab = 'print' | 'whatsapp' | 'kiosk' | 'admin';
+export type AppTab = 'print' | 'whatsapp' | 'kiosk' | 'admin' | 'support';
 
 export type ColorMode = 'bw' | 'color';
 export type PaperSize = 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';

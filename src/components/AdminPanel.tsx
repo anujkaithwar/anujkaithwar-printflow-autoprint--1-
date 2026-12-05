@@ -4519,6 +4519,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </li>
               </ol>
             </div>
+
+            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-2.5 text-xs text-slate-700">
+              <p className="font-semibold text-blue-950">
+                {lang === 'hi'
+                  ? 'GitHub Push → cPanel Git Pull (बिना बार-बार ZIP Extract किए ऑटो-अपडेट)'
+                  : 'GitHub Push → cPanel git pull Setup (Zero Repeated ZIP Extract)'}
+              </p>
+              <p className="text-slate-600 leading-relaxed">
+                {lang === 'hi'
+                  ? 'ऊपर से "Full Git + Node.js ZIP" को एक बार GitHub में डालें (या AI Studio से GitHub में पुश करें)। फिर cPanel Terminal में एक बार अपने डोमेन फ़ोल्डर को GitHub से जोड़ दें:'
+                  : 'Push the full repo (with pre-built dist/, api/index.php, .htaccess, .cpanel.yml) to GitHub, then link your cPanel domain folder once in cPanel Terminal:'}
+              </p>
+              <pre className="rounded-lg border border-blue-200 bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto leading-relaxed">
+{`# 1. One-time link inside your cPanel domain folder (preserves data/):
+git init
+git remote add origin https://github.com/YOUR_USER/YOUR_REPO.git
+git fetch origin main
+git reset --hard origin/main
+
+# 2. Every time after GitHub push (or in cPanel Git Version Control -> Pull):
+bash scripts/cpanel-safe-pull.sh main`}
+              </pre>
+            </div>
           </div>
         </div>
       )}

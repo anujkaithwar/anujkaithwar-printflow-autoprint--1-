@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Languages,
+  LifeBuoy,
   Loader2,
   MessageSquare,
   Printer,
@@ -13,9 +14,10 @@ import { KioskDisplay } from './components/KioskDisplay';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PrintStudio } from './components/PrintStudio';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SupportPage } from './components/SupportPage';
 import { WhatsAppStation } from './components/WhatsAppStation';
 import { copy } from './i18n';
-import { apiUrl, getAppBasePath, isAdminUrlEntry } from './utils/api';
+import { apiUrl, getAppBasePath, isAdminUrlEntry, isSupportUrlEntry } from './utils/api';
 import type {
   AppTab,
   Language,
@@ -27,7 +29,9 @@ import type {
 export default function App() {
   const [lang, setLang] = useState<Language>('hi');
   const [adminAccessAllowed, setAdminAccessAllowed] = useState<boolean>(() => isAdminUrlEntry());
-  const [activeTab, setActiveTab] = useState<AppTab>(() => (isAdminUrlEntry() ? 'admin' : 'print'));
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    isAdminUrlEntry() ? 'admin' : isSupportUrlEntry() ? 'support' : 'print'
+  );
   const [selectedShop, setSelectedShop] = useState<string>('');
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [configError, setConfigError] = useState<string>('');
@@ -53,16 +57,34 @@ export default function App() {
     setActiveTab('admin');
   }, []);
 
+  const openSupportView = useCallback(() => {
+    const base = getAppBasePath();
+    const params = new URLSearchParams(window.location.search);
+    params.delete('windows_app');
+    params.delete('tab');
+    params.delete('support');
+    const qs = params.toString();
+    const targetPath = `${base}/support${qs ? `?${qs}` : ''}`;
+    if (!isSupportUrlEntry()) {
+      window.history.pushState(null, '', targetPath);
+    }
+    setAdminAccessAllowed(false);
+    setActiveTab('support');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const exitAdminView = useCallback(() => {
     const base = getAppBasePath();
     const params = new URLSearchParams(window.location.search);
     params.delete('windows_app');
     params.delete('tab');
+    params.delete('support');
     const qs = params.toString();
     const rootTarget = `${base || '/'}${qs ? `?${qs}` : ''}`;
     window.history.pushState(null, '', rootTarget);
     setAdminAccessAllowed(false);
     setActiveTab('print');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   const loadConfigAndQueue = useCallback(async (shopSlugOrId?: string) => {
@@ -112,11 +134,14 @@ export default function App() {
   useEffect(() => {
     const syncEntryRoute = () => {
       const allowed = isAdminUrlEntry();
+      const supportEntry = isSupportUrlEntry();
       setAdminAccessAllowed(allowed);
       if (allowed) {
         setActiveTab('admin');
+      } else if (supportEntry) {
+        setActiveTab('support');
       } else {
-        setActiveTab((prev) => (prev === 'admin' ? 'print' : prev));
+        setActiveTab((prev) => (prev === 'admin' || prev === 'support' ? 'print' : prev));
       }
     };
 
@@ -126,17 +151,20 @@ export default function App() {
     const kioskParam = params.get('kiosk');
     const tabParam = params.get('tab');
     const allowed = isAdminUrlEntry();
+    const supportEntry = isSupportUrlEntry();
     setAdminAccessAllowed(allowed);
 
     if (shopParam) {
       setSelectedShop(shopParam);
     }
     if (allowed) {
-      if (tabParam === 'whatsapp' || tabParam === 'kiosk' || tabParam === 'print') {
+      if (tabParam === 'whatsapp' || tabParam === 'kiosk' || tabParam === 'print' || tabParam === 'support') {
         setActiveTab(tabParam);
       } else {
         setActiveTab('admin');
       }
+    } else if (supportEntry) {
+      setActiveTab('support');
     } else {
       if (jobParam) {
         setInitialJobCode(jobParam);
@@ -247,7 +275,11 @@ export default function App() {
                 enterAdminView();
                 return;
               }
-              setActiveTab('print');
+              if (activeTab === 'support') {
+                exitAdminView();
+              } else {
+                setActiveTab('print');
+              }
             }}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -324,7 +356,9 @@ export default function App() {
           </div>
         )}
 
-        {!config ? (
+        {activeTab === 'support' ? (
+          <SupportPage lang={lang} config={config} onBackToPrint={exitAdminView} />
+        ) : !config ? (
           configError ? (
             <div className="max-w-lg mx-auto my-12 rounded-2xl border border-red-200 bg-white p-6 text-center space-y-4">
               <p className="text-sm font-semibold text-red-800">{configError}</p>
@@ -385,6 +419,42 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Slim Customer Support Footer Link (Print Studio & Public Views) */}
+      {activeTab !== 'support' && activeTab !== 'admin' && (
+        <footer className="mx-auto max-w-7xl px-4 sm:px-6 pt-6 pb-2 no-print">
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="font-semibold text-slate-800">
+                {lang === 'hi' ? 'ग्राहक सहायता (Support):' : 'Customer Support:'}
+              </span>
+              <a
+                href="tel:+917905519804"
+                className="font-mono font-semibold text-blue-700 hover:underline"
+              >
+                7905519804
+              </a>
+              <a
+                href="mailto:anujkaithwar001@gmail.com"
+                className="font-mono text-slate-700 hover:underline"
+              >
+                anujkaithwar001@gmail.com
+              </a>
+            </div>
+            <a
+              href={`${getAppBasePath()}/support`}
+              onClick={(e) => {
+                e.preventDefault();
+                openSupportView();
+              }}
+              className="inline-flex items-center gap-1.5 font-semibold text-blue-700 hover:text-blue-800 hover:underline whitespace-nowrap shrink-0"
+            >
+              <LifeBuoy className="w-3.5 h-3.5" />
+              <span>{lang === 'hi' ? 'सपोर्ट पेज खोलें (/support)' : 'Customer Support (/support)'}</span>
+            </a>
+          </div>
+        </footer>
+      )}
 
       {/* Mobile Bottom Thumb-Zone Navigation (Admin View only — Public QR Scan shows single Print Studio page) */}
       {adminAccessAllowed && (

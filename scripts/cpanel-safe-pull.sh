@@ -14,13 +14,18 @@ if [ -f data/printflow.sqlite ]; then
 fi
 
 # Discard accidental local modifications on tracked build files (e.g. CRLF diffs)
-# Untracked/gitignored runtime files (data/, .env, node_modules/) remain completely untouched.
+# Untracked/gitignored runtime files (data/, uploads/, .env, node_modules/) remain untouched.
 git fetch origin "$BRANCH"
 git reset --hard "origin/$BRANCH"
 
+# Clean any leftover root-extracted ZIP artifacts so root .htaccess serves tracked dist/
+rm -f index.html sw.js registerSW.js workbox-*.js CPANEL-README.txt || true
+rm -rf assets || true
+
 mkdir -p data/uploads tmp
 chmod 755 api data data/uploads || true
+chmod 644 .htaccess api/index.php || true
 
-# Signal restart if Passenger is also used; PHP Shared Hosting picks up changes immediately
+# Signal restart if Passenger is used; Shared PHP Hosting picks up dist/ & api/ immediately
 touch tmp/restart.txt
-echo "Updated from origin/$BRANCH (PHP API + dist/ ready, data/ preserved, zero rebuild needed)."
+echo "Updated from origin/$BRANCH (PHP API + dist/ ready, data/ preserved, zero extract needed)."

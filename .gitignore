@@ -7,6 +7,8 @@ coverage/
 .env*
 !.env.example
 data/
+uploads/
+*.pre-update.*
 tmp/
 workspace/
 public/assets/aistudio/

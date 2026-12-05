@@ -3,4 +3,7 @@ deployment:
   tasks:
     - /bin/mkdir -p data/uploads tmp
     - /bin/chmod 755 api data data/uploads || true
+    - /bin/chmod 644 .htaccess api/index.php || true
+    - /bin/rm -f index.html sw.js registerSW.js workbox-*.js || true
+    - /bin/rm -rf assets || true
     - /bin/touch tmp/restart.txt
