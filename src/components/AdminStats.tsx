@@ -173,19 +173,21 @@ export const AdminStats: React.FC<AdminStatsProps> = ({
             ))}
           </div>
 
-          <select
-            value={shopFilter}
-            onChange={(e) => setShopFilter(e.target.value)}
-            aria-label={lang === 'hi' ? 'शॉप फ़िल्टर' : 'Filter by Shop'}
-            className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
-          >
-            <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
-            {shops.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.settings.shopName}
-              </option>
-            ))}
-          </select>
+          {shops.length > 1 && (
+            <select
+              value={shopFilter}
+              onChange={(e) => setShopFilter(e.target.value)}
+              aria-label={lang === 'hi' ? 'शॉप फ़िल्टर' : 'Filter by Shop'}
+              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+            >
+              <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
+              {shops.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.settings.shopName}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"

@@ -13,9 +13,13 @@ import multer from 'multer';
 import { PDFDocument } from 'pdf-lib';
 import QRCode from 'qrcode';
 import type {
+  AdminCustomerSummary,
+  AdminRole,
   AdSenseSettings,
   BusinessSettings,
   ColorMode,
+  CommissionOverviewResponse,
+  CommissionPayoutRecord,
   CustomerProfile,
   GatewayEnvironment,
   JobSource,
@@ -23,6 +27,7 @@ import type {
   LoyaltyEarnMode,
   PaperSize,
   PaymentGatewayProvider,
+  PlatformCommissionSettings,
   PricingBreakdown,
   PrinterConnectionType,
   PrintJob,
@@ -30,6 +35,7 @@ import type {
   PrintOrientation,
   PrintSides,
   PublicShopSummary,
+  ShopCommissionLedger,
   ShopConfig,
   SystemPrinterInfo,
   WhatsAppMessageLog,
@@ -81,22 +87,30 @@ interface AdminAuthRecord {
   updatedAt: string;
 }
 
+interface InternalShopConfig extends ShopConfig {
+  ownerAuth?: AdminAuthRecord | null;
+}
+
 interface CustomerAccountRecord {
   phone: string;
   name: string;
   pinSalt: string;
   pinHash: string;
+  registeredShopId?: string;
+  shopIds?: string[];
   createdAt: string;
   lastLoginAt: string;
 }
 
 interface StoreSchema {
-  shops: ShopConfig[];
+  shops: InternalShopConfig[];
   jobs: PrintJob[];
   whatsappLogs: WhatsAppMessageLog[];
   loyaltyAccounts: Record<string, LoyaltyAccount>;
   customerAccounts: Record<string, CustomerAccountRecord>;
   adminAuth: AdminAuthRecord | null;
+  platformSettings: PlatformCommissionSettings;
+  commissionPayouts: CommissionPayoutRecord[];
 }
 
 const DEFAULT_SETTINGS: BusinessSettings = {
@@ -257,9 +271,11 @@ function isShopPcAgentOnline(shop: ShopConfig): boolean {
   return Date.now() - ts < 25000;
 }
 
-function maskShopForAdmin(shop: ShopConfig): ShopConfig {
+function maskShopForAdmin(shop: InternalShopConfig): ShopConfig {
+  const { ownerAuth, ...safeShop } = shop;
   return {
-    ...shop,
+    ...safeShop,
+    ownerPasswordConfigured: Boolean(ownerAuth?.hash),
     pcAgentOnline: isShopPcAgentOnline(shop),
     settings: maskSettingsForAdmin(shop.settings),
   };
@@ -347,12 +363,13 @@ function loadStore(): StoreSchema {
     try {
       let shops: ShopConfig[] = [];
       if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
-        shops = parsed.shops.map((s) => ({
+        shops = (parsed.shops as InternalShopConfig[]).map((s) => ({
           id: s.id || crypto.randomUUID(),
           slug: s.slug || slugify(s.settings?.shopName || 'branch'),
           active: s.active !== false,
           createdAt: s.createdAt || new Date().toISOString(),
           agentKey: s.agentKey || crypto.randomBytes(24).toString('hex'),
+          ownerAuth: s.ownerAuth && s.ownerAuth.hash ? s.ownerAuth : null,
           settings: mergeSettings(s.settings),
           reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : undefined,
           registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : undefined,
@@ -392,6 +409,26 @@ function loadStore(): StoreSchema {
           ? ((parsed as Partial<StoreSchema>).customerAccounts as Record<string, CustomerAccountRecord>)
           : {};
 
+      const rawPlat = (parsed as Partial<StoreSchema>).platformSettings;
+      const platformSettings: PlatformCommissionSettings = {
+        adminCommissionUpiId: String(rawPlat?.adminCommissionUpiId || '').trim().slice(0, 80),
+        adminCommissionPayeeName:
+          String(rawPlat?.adminCommissionPayeeName || 'PrintFlow Main Admin').trim().slice(0, 80) ||
+          'PrintFlow Main Admin',
+        commissionNote: String(
+          rawPlat?.commissionNote ||
+            'Pay pending admin commission via UPI QR & submit UTR for verification.'
+        )
+          .trim()
+          .slice(0, 240),
+      };
+
+      const commissionPayouts: CommissionPayoutRecord[] = Array.isArray(
+        (parsed as Partial<StoreSchema>).commissionPayouts
+      )
+        ? ((parsed as Partial<StoreSchema>).commissionPayouts as CommissionPayoutRecord[])
+        : [];
+
       const migrated: StoreSchema = {
         shops,
         jobs,
@@ -399,6 +436,8 @@ function loadStore(): StoreSchema {
         loyaltyAccounts,
         customerAccounts,
         adminAuth: parsed.adminAuth || null,
+        platformSettings,
+        commissionPayouts,
       };
       saveStore(migrated);
       return migrated;
@@ -414,6 +453,12 @@ function loadStore(): StoreSchema {
     loyaltyAccounts: {},
     customerAccounts: {},
     adminAuth: null,
+    platformSettings: {
+      adminCommissionUpiId: '',
+      adminCommissionPayeeName: 'PrintFlow Main Admin',
+      commissionNote: 'Pay pending admin commission via UPI QR & submit UTR for verification.',
+    },
+    commissionPayouts: [],
   };
   saveStore(initial);
   return initial;
@@ -619,6 +664,15 @@ function sanitizeJobForPublic(job: PrintJob): PrintJob {
   };
 }
 
+interface AdminSessionInfo {
+  role: AdminRole;
+  shopId: string | null;
+}
+
+interface AdminAuthedRequest extends Request {
+  adminSession?: AdminSessionInfo;
+}
+
 function getEnvPasscode(): string {
   return (process.env.ADMIN_PASSCODE || '').trim();
 }
@@ -629,6 +683,13 @@ function hashPasscode(passcode: string, saltHex?: string): AdminAuthRecord {
   return { salt, hash: derived, updatedAt: new Date().toISOString() };
 }
 
+function verifyHashRecord(passcode: string, record: AdminAuthRecord | null | undefined): boolean {
+  if (!record || !record.salt || !record.hash) return false;
+  const candidate = crypto.scryptSync(passcode, record.salt, 64);
+  const stored = Buffer.from(record.hash, 'hex');
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+
 function verifyPasscode(passcode: string): boolean {
   const envPass = getEnvPasscode();
   if (envPass.length > 0) {
@@ -636,16 +697,15 @@ function verifyPasscode(passcode: string): boolean {
     const b = Buffer.from(envPass);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
-  if (!store.adminAuth) return false;
-  const candidate = crypto.scryptSync(passcode, store.adminAuth.salt, 64);
-  const stored = Buffer.from(store.adminAuth.hash, 'hex');
-  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+  return verifyHashRecord(passcode, store.adminAuth);
 }
 
-function signSessionToken(): string {
+function signSessionToken(role: AdminRole = 'super_admin', shopId: string | null = null): string {
   const payload = Buffer.from(
     JSON.stringify({
-      role: 'admin',
+      sub: 'admin_console',
+      role,
+      shopId: role === 'shop_owner' ? shopId : null,
       iat: Date.now(),
       exp: Date.now() + 1000 * 60 * 60 * 12,
     })
@@ -654,22 +714,32 @@ function signSessionToken(): string {
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string): boolean {
+function verifySessionToken(token: string): AdminSessionInfo | null {
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       role?: string;
+      shopId?: string | null;
       exp?: number;
     };
-    return decoded.role === 'admin' && typeof decoded.exp === 'number' && decoded.exp > Date.now();
+    if (typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) return null;
+    if (decoded.role === 'super_admin') {
+      return { role: 'super_admin', shopId: null };
+    }
+    if (decoded.role === 'shop_owner' && typeof decoded.shopId === 'string' && decoded.shopId) {
+      const ownsShop = store.shops.some((s) => s.id === decoded.shopId);
+      if (!ownsShop) return null;
+      return { role: 'shop_owner', shopId: decoded.shopId };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -681,13 +751,133 @@ function extractBearerToken(req: Request): string {
   return '';
 }
 
+function getAdminSession(req: Request): AdminSessionInfo {
+  const cached = (req as AdminAuthedRequest).adminSession;
+  if (cached) return cached;
+  return { role: 'super_admin', shopId: null };
+}
+
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
-  if (!token || !verifySessionToken(token)) {
-    res.status(401).json({ error: 'Unauthorized. Admin sign-in required.' });
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Unauthorized. Admin or Shop Owner sign-in required.' });
     return;
   }
+  (req as AdminAuthedRequest).adminSession = session;
   next();
+}
+
+function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Unauthorized. Main Admin sign-in required.' });
+    return;
+  }
+  if (session.role !== 'super_admin') {
+    res.status(403).json({ error: 'Forbidden. Only Main Admin has access to this control.' });
+    return;
+  }
+  (req as AdminAuthedRequest).adminSession = session;
+  next();
+}
+
+function resolveAuthorizedShopScope(
+  session: AdminSessionInfo,
+  requestedShopParam: string | undefined | null,
+  res: Response
+): string | null {
+  const cleaned = String(requestedShopParam || '').trim();
+  if (session.role === 'shop_owner') {
+    if (cleaned && cleaned !== 'all') {
+      const matched = store.shops.find((s) => s.id === cleaned || s.slug === cleaned);
+      if (!matched || matched.id !== session.shopId) {
+        res.status(403).json({ error: 'Access denied. You can only manage your own shop.' });
+        return null;
+      }
+    }
+    return session.shopId;
+  }
+  if (!cleaned || cleaned === 'all') return 'all';
+  return resolveShop(cleaned).id;
+}
+
+function linkCustomerPhoneToShop(rawPhone: string, shopId: string): void {
+  const phoneKey = normalizeTenDigitPhone(rawPhone);
+  if (!phoneKey || !shopId) return;
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return;
+  const list = Array.isArray(acct.shopIds) ? [...acct.shopIds] : [];
+  if (acct.registeredShopId && !list.includes(acct.registeredShopId)) {
+    list.push(acct.registeredShopId);
+  }
+  if (!list.includes(shopId)) {
+    list.push(shopId);
+  }
+  acct.shopIds = list;
+  if (!acct.registeredShopId) {
+    acct.registeredShopId = shopId;
+  }
+}
+
+function buildCommissionOverview(session: AdminSessionInfo): CommissionOverviewResponse {
+  const visibleShops =
+    session.role === 'shop_owner' && session.shopId
+      ? store.shops.filter((s) => s.id === session.shopId)
+      : store.shops;
+
+  const shopLedgers: ShopCommissionLedger[] = visibleShops.map((shop) => {
+    const shopPaidJobs = store.jobs.filter((j) => j.shopId === shop.id && j.paymentStatus === 'paid');
+    const grossRevenue = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).grossMoney, 0);
+    const commissionEarned = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).commission, 0);
+    const shopNetAmount = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).shopNet, 0);
+
+    const shopPayouts = store.commissionPayouts.filter((p) => p.shopId === shop.id);
+    const commissionSettled = shopPayouts
+      .filter((p) => p.status === 'verified')
+      .reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
+    const pendingCommissionSubmission = shopPayouts
+      .filter((p) => p.status === 'pending_verification')
+      .reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
+    const pendingDue = Math.max(0, Math.round((commissionEarned - commissionSettled) * 100) / 100);
+
+    return {
+      shopId: shop.id,
+      shopName: shop.settings.shopName,
+      shopSlug: shop.slug,
+      commissionPercent: Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0)),
+      grossRevenue: Math.round(grossRevenue * 100) / 100,
+      commissionEarned: Math.round(commissionEarned * 100) / 100,
+      commissionSettled: Math.round(commissionSettled * 100) / 100,
+      pendingCommissionSubmission: Math.round(pendingCommissionSubmission * 100) / 100,
+      pendingDue,
+      shopNetAmount: Math.round(shopNetAmount * 100) / 100,
+    };
+  });
+
+  const payouts =
+    session.role === 'shop_owner' && session.shopId
+      ? store.commissionPayouts.filter((p) => p.shopId === session.shopId)
+      : store.commissionPayouts;
+
+  const totals = shopLedgers.reduce(
+    (acc, s) => ({
+      grossRevenue: Math.round((acc.grossRevenue + s.grossRevenue) * 100) / 100,
+      commissionEarned: Math.round((acc.commissionEarned + s.commissionEarned) * 100) / 100,
+      commissionSettled: Math.round((acc.commissionSettled + s.commissionSettled) * 100) / 100,
+      pendingDue: Math.round((acc.pendingDue + s.pendingDue) * 100) / 100,
+    }),
+    { grossRevenue: 0, commissionEarned: 0, commissionSettled: 0, pendingDue: 0 }
+  );
+
+  return {
+    role: session.role,
+    platformSettings: store.platformSettings,
+    shops: shopLedgers,
+    payouts: payouts.slice(0, 100),
+    totals,
+  };
 }
 
 function normalizeTenDigitPhone(rawPhone: string): string {
@@ -1781,6 +1971,7 @@ async function startServer() {
     const phoneKey = normalizeTenDigitPhone(rawPhone);
     const name = String(req.body?.name || '').trim().slice(0, 60);
     const pin = String(req.body?.pin || '').trim();
+    const targetShop = resolveShop(String(req.body?.shopId || ''));
 
     if (!phoneKey) {
       res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
@@ -1806,6 +1997,8 @@ async function startServer() {
       name,
       pinSalt: salt,
       pinHash: hash,
+      registeredShopId: targetShop.id,
+      shopIds: [targetShop.id],
       createdAt: now,
       lastLoginAt: now,
     };
@@ -2038,6 +2231,7 @@ async function startServer() {
       }
 
       store.jobs.unshift(job);
+      linkCustomerPhoneToShop(job.customerPhone, job.shopId);
       saveStore(store);
       broadcastEvent('job_created', sanitizeJobForPublic(job));
 
@@ -2942,9 +3136,14 @@ async function startServer() {
   });
 
   app.post('/api/jobs/:id/browser-printed', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && job.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied for another shop.' });
       return;
     }
     if (job.paymentStatus !== 'paid') {
@@ -3163,6 +3362,7 @@ async function startServer() {
         };
 
         store.jobs.unshift(job);
+        linkCustomerPhoneToShop(job.customerPhone, job.shopId);
         const payLink = `${getAppBaseUrl(req)}/?shop=${matchedShop.slug}&job=${job.code}`;
         const replyText = `[${matchedShop.settings.shopName}] Job ${job.code} (PIN: ${job.pin}) ready! Total: INR ${job.pricingBreakdown.totalAmount}. Pay & auto-print here: ${payLink}`;
 
@@ -3314,6 +3514,7 @@ async function startServer() {
       };
 
       store.jobs.unshift(job);
+      linkCustomerPhoneToShop(job.customerPhone, job.shopId);
       store.whatsappLogs.unshift(outboundLog, inboundLog);
       saveStore(store);
 
@@ -3340,16 +3541,21 @@ async function startServer() {
 
   app.get('/api/whatsapp/logs', (req, res) => {
     const token = extractBearerToken(req);
-    const isAdmin = token ? verifySessionToken(token) : false;
+    const session = token ? verifySessionToken(token) : null;
     const shopParam = String(req.query.shop || '').trim();
     const targetShop = shopParam ? resolveShop(shopParam) : null;
     const filtered = targetShop
       ? store.whatsappLogs.filter((l) => l.shopId === targetShop.id)
       : store.whatsappLogs;
-    const logs = filtered.slice(0, 30).map((log) => ({
-      ...log,
-      phone: isAdmin ? log.phone : maskPhone(log.phone),
-    }));
+    const logs = filtered.slice(0, 30).map((log) => {
+      const canSeePhone =
+        session !== null &&
+        (session.role === 'super_admin' || (session.role === 'shop_owner' && log.shopId === session.shopId));
+      return {
+        ...log,
+        phone: canSeePhone ? log.phone : maskPhone(log.phone),
+      };
+    });
     res.json({ logs });
   });
 
@@ -3550,13 +3756,30 @@ async function startServer() {
     res.json({ ok: true, count: cleaned.length, syncedAt: now });
   });
 
-  // ---- Admin Auth Routes ----
+  // ---- Admin & Shop Owner Auth Routes ----
   app.get('/api/auth/status', (req, res) => {
     const envControlled = getEnvPasscode().length > 0;
     const configured = envControlled || store.adminAuth !== null;
     const token = extractBearerToken(req);
-    const authenticated = token ? verifySessionToken(token) : false;
-    res.json({ configured, envControlled, authenticated });
+    const session = token ? verifySessionToken(token) : null;
+    const activeShop =
+      session?.role === 'shop_owner' && session.shopId
+        ? store.shops.find((s) => s.id === session.shopId)
+        : null;
+    res.json({
+      configured,
+      envControlled,
+      authenticated: Boolean(session),
+      role: session?.role,
+      shopId: session?.shopId || null,
+      shopName: activeShop ? activeShop.settings.shopName : null,
+      shops: store.shops.map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        shopName: s.settings.shopName,
+        ownerPasswordConfigured: Boolean(s.ownerAuth?.hash),
+      })),
+    });
   });
 
   app.post('/api/auth/setup', (req, res) => {
@@ -3575,28 +3798,90 @@ async function startServer() {
     }
     store.adminAuth = hashPasscode(passcode);
     saveStore(store);
-    const token = signSessionToken();
-    res.status(201).json({ token });
+    const token = signSessionToken('super_admin', null);
+    res.status(201).json({ token, role: 'super_admin', shopId: null });
   });
 
   app.post('/api/auth/login', (req, res) => {
     const passcode = String(req.body?.passcode || '').trim();
-    if (!passcode || !verifyPasscode(passcode)) {
-      res.status(401).json({ error: 'Incorrect admin passcode.' });
+    const rawShopId = String(req.body?.shopId || '').trim();
+    const isShopLogin = rawShopId !== '' && rawShopId !== 'super_admin' && rawShopId !== 'all';
+
+    if (isShopLogin) {
+      const shop = store.shops.find((s) => s.id === rawShopId || s.slug === rawShopId);
+      if (!shop) {
+        res.status(404).json({ error: 'Selected shop not found.' });
+        return;
+      }
+      if (!shop.ownerAuth || !shop.ownerAuth.hash) {
+        res.status(403).json({
+          error:
+            'Shop owner password is not set for this branch yet. Ask Main Admin to set it in Multi-Shop Manager.',
+        });
+        return;
+      }
+      if (!passcode || !verifyHashRecord(passcode, shop.ownerAuth)) {
+        res.status(401).json({ error: 'Incorrect shop owner password.' });
+        return;
+      }
+      const token = signSessionToken('shop_owner', shop.id);
+      res.json({
+        token,
+        role: 'shop_owner',
+        shopId: shop.id,
+        shopName: shop.settings.shopName,
+      });
       return;
     }
-    const token = signSessionToken();
-    res.json({ token });
+
+    if (!passcode || !verifyPasscode(passcode)) {
+      res.status(401).json({ error: 'Incorrect Main Admin passcode.' });
+      return;
+    }
+    const token = signSessionToken('super_admin', null);
+    res.json({ token, role: 'super_admin', shopId: null });
   });
 
   app.post('/api/auth/change-passcode', requireAdmin, (req, res) => {
-    if (getEnvPasscode().length > 0) {
-      res.status(400).json({ error: 'Cannot change passcode while ADMIN_PASSCODE env variable is set.' });
-      return;
-    }
+    const session = getAdminSession(req);
     const newPasscode = String(req.body?.newPasscode || '').trim();
     if (newPasscode.length < 4 || newPasscode.length > 64) {
       res.status(400).json({ error: 'New passcode must be 4–64 characters.' });
+      return;
+    }
+
+    if (session.role === 'shop_owner') {
+      const shop = store.shops.find((s) => s.id === session.shopId);
+      if (!shop) {
+        res.status(404).json({ error: 'Shop not found.' });
+        return;
+      }
+      const currentPasscode = String(req.body?.currentPasscode || '').trim();
+      if (!currentPasscode || !verifyHashRecord(currentPasscode, shop.ownerAuth)) {
+        res.status(401).json({ error: 'Current shop owner password is incorrect.' });
+        return;
+      }
+      shop.ownerAuth = hashPasscode(newPasscode);
+      saveStore(store);
+      res.json({ ok: true });
+      return;
+    }
+
+    const targetShopId = String(req.body?.shopId || '').trim();
+    if (targetShopId) {
+      const shop = store.shops.find((s) => s.id === targetShopId || s.slug === targetShopId);
+      if (!shop) {
+        res.status(404).json({ error: 'Target shop not found.' });
+        return;
+      }
+      shop.ownerAuth = hashPasscode(newPasscode);
+      saveStore(store);
+      res.json({ ok: true, shop: maskShopForAdmin(shop) });
+      return;
+    }
+
+    if (getEnvPasscode().length > 0) {
+      res.status(400).json({ error: 'Cannot change Main Admin passcode while ADMIN_PASSCODE env variable is set.' });
       return;
     }
     store.adminAuth = hashPasscode(newPasscode);
@@ -3604,12 +3889,20 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // ---- Protected Admin APIs (Multi-Shop & Queue) ----
+  // ---- Protected Admin APIs (Multi-Shop & Role-Scoped Queue) ----
   app.get('/api/admin/jobs', requireAdmin, (req, res) => {
-    const shopFilter = String(req.query.shopId || '').trim();
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+
+    const visibleShops =
+      session.role === 'shop_owner' && session.shopId
+        ? store.shops.filter((s) => s.id === session.shopId)
+        : store.shops;
+
     const scopedJobs =
-      shopFilter && shopFilter !== 'all'
-        ? store.jobs.filter((j) => j.shopId === shopFilter)
+      effectiveScope !== 'all'
+        ? store.jobs.filter((j) => j.shopId === effectiveScope)
         : store.jobs;
 
     const paidJobs = scopedJobs.filter((j) => j.paymentStatus === 'paid');
@@ -3620,11 +3913,16 @@ async function startServer() {
       .filter((j) => j.printStatus === 'completed')
       .reduce((acc, j) => acc + j.printablePages * j.options.copies, 0);
 
-    const activeShop = shopFilter && shopFilter !== 'all' ? resolveShop(shopFilter) : store.shops[0];
+    const activeShop =
+      effectiveScope !== 'all'
+        ? resolveShop(effectiveScope)
+        : visibleShops[0] || store.shops[0];
 
     res.json({
+      role: session.role,
+      scopedShopId: session.shopId,
       jobs: scopedJobs,
-      shops: store.shops.map(maskShopForAdmin),
+      shops: visibleShops.map(maskShopForAdmin),
       stats: {
         totalJobs: scopedJobs.length,
         paidJobs: paidJobs.length,
@@ -3640,10 +3938,206 @@ async function startServer() {
     });
   });
 
+  // Shop-Scoped Customer Directory (only shows customers of the authorized shop)
+  app.get('/api/admin/customers', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+
+    const targetShopIds =
+      effectiveScope === 'all' ? store.shops.map((s) => s.id) : [effectiveScope];
+    const targetShopSet = new Set(targetShopIds);
+    const shopNameMap = new Map(store.shops.map((s) => [s.id, s.settings.shopName]));
+
+    type CustomerRowAcc = AdminCustomerSummary;
+    const customerMap = new Map<string, CustomerRowAcc>();
+
+    // 1. Seed from registered customerAccounts bound to target shop(s)
+    for (const [phoneKey, acct] of Object.entries(store.customerAccounts)) {
+      const boundIds = new Set<string>();
+      if (acct.registeredShopId && targetShopSet.has(acct.registeredShopId)) {
+        boundIds.add(acct.registeredShopId);
+      }
+      if (Array.isArray(acct.shopIds)) {
+        for (const sid of acct.shopIds) {
+          if (targetShopSet.has(sid)) boundIds.add(sid);
+        }
+      }
+      if (boundIds.size === 0 && !acct.registeredShopId && (!acct.shopIds || acct.shopIds.length === 0)) {
+        // Legacy fallback: infer from jobs belonging to target shops
+        for (const j of store.jobs) {
+          if (targetShopSet.has(j.shopId) && normalizeTenDigitPhone(j.customerPhone) === phoneKey) {
+            boundIds.add(j.shopId);
+          }
+        }
+      }
+
+      for (const sid of boundIds) {
+        const key = `${sid}::${phoneKey}`;
+        const loy = store.loyaltyAccounts[phoneKey];
+        customerMap.set(key, {
+          phone: phoneKey,
+          name: acct.name || loy?.customerName || 'Registered Customer',
+          shopId: sid,
+          shopName: shopNameMap.get(sid) || sid,
+          registered: true,
+          loyaltyPoints: loy?.points || 0,
+          totalJobs: 0,
+          paidJobs: 0,
+          totalSpent: 0,
+          lastJobAt: acct.lastLoginAt || acct.createdAt || '',
+        });
+      }
+    }
+
+    // 2. Aggregate jobs belonging strictly to target shops
+    for (const job of store.jobs) {
+      if (!targetShopSet.has(job.shopId)) continue;
+      const phoneKey = normalizeTenDigitPhone(job.customerPhone) || normalizePhoneKey(job.customerPhone);
+      if (!phoneKey) continue;
+      const key = `${job.shopId}::${phoneKey}`;
+      let row = customerMap.get(key);
+      if (!row) {
+        const loy = store.loyaltyAccounts[phoneKey];
+        const acct = store.customerAccounts[phoneKey];
+        row = {
+          phone: phoneKey,
+          name: job.customerName || acct?.name || loy?.customerName || 'Walk-in Customer',
+          shopId: job.shopId,
+          shopName: shopNameMap.get(job.shopId) || job.shopName || job.shopId,
+          registered: Boolean(acct),
+          loyaltyPoints: loy?.points || 0,
+          totalJobs: 0,
+          paidJobs: 0,
+          totalSpent: 0,
+          lastJobAt: job.createdAt || '',
+        };
+        customerMap.set(key, row);
+      }
+      row.totalJobs += 1;
+      if (job.paymentStatus === 'paid') {
+        row.paidJobs += 1;
+        row.totalSpent = Math.round((row.totalSpent + getJobCommissionMetrics(job).grossMoney) * 100) / 100;
+      }
+      if (job.createdAt && (!row.lastJobAt || job.createdAt > row.lastJobAt)) {
+        row.lastJobAt = job.createdAt;
+      }
+      if (job.customerName && job.customerName !== 'Walk-in Customer' && row.name === 'Walk-in Customer') {
+        row.name = job.customerName;
+      }
+    }
+
+    const customers = Array.from(customerMap.values()).sort((a, b) =>
+      (b.lastJobAt || '').localeCompare(a.lastJobAt || '')
+    );
+
+    res.json({
+      role: session.role,
+      scope: effectiveScope,
+      customers,
+    });
+  });
+
+  // Admin Commission Overview & Payout Settlement Ledger
+  app.get('/api/admin/commission', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    res.json(buildCommissionOverview(session));
+  });
+
+  app.put('/api/admin/commission/settings', requireSuperAdmin, (req, res) => {
+    const body = req.body as Partial<PlatformCommissionSettings>;
+    store.platformSettings = {
+      adminCommissionUpiId: String(
+        body.adminCommissionUpiId ?? store.platformSettings.adminCommissionUpiId ?? ''
+      )
+        .trim()
+        .slice(0, 80),
+      adminCommissionPayeeName:
+        String(
+          body.adminCommissionPayeeName ?? store.platformSettings.adminCommissionPayeeName ?? 'PrintFlow Main Admin'
+        )
+          .trim()
+          .slice(0, 80) || 'PrintFlow Main Admin',
+      commissionNote: String(body.commissionNote ?? store.platformSettings.commissionNote ?? '')
+        .trim()
+        .slice(0, 240),
+    };
+    saveStore(store);
+    res.json(buildCommissionOverview(getAdminSession(req)));
+  });
+
+  app.post('/api/admin/commission/payouts', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+    if (!effectiveScope) return;
+    if (effectiveScope === 'all') {
+      res.status(400).json({ error: 'Please select a specific shop for commission settlement.' });
+      return;
+    }
+    const shop = resolveShop(effectiveScope);
+    const amount = Math.round((Number(req.body?.amount || 0) || 0) * 100) / 100;
+    if (amount <= 0) {
+      res.status(400).json({ error: 'Settlement amount must be greater than ₹0.' });
+      return;
+    }
+    const utrNumber = String(req.body?.utrNumber || '').trim().slice(0, 64);
+    const note = String(req.body?.note || '').trim().slice(0, 200);
+    if (session.role === 'shop_owner' && utrNumber.length < 4) {
+      res.status(400).json({ error: 'Please enter the UPI UTR / Transaction Reference ID.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const immediateVerify = session.role === 'super_admin' && req.body?.markVerified !== false;
+    const payout: CommissionPayoutRecord = {
+      id: crypto.randomUUID(),
+      shopId: shop.id,
+      shopName: shop.settings.shopName,
+      amount,
+      utrNumber: utrNumber || (immediateVerify ? `SETTLED-${Date.now().toString().slice(-6)}` : ''),
+      note,
+      status: immediateVerify ? 'verified' : 'pending_verification',
+      submittedByRole: session.role,
+      createdAt: now,
+      verifiedAt: immediateVerify ? now : undefined,
+    };
+
+    store.commissionPayouts.unshift(payout);
+    saveStore(store);
+    res.status(201).json({ payout, overview: buildCommissionOverview(session) });
+  });
+
+  app.post('/api/admin/commission/payouts/:id/verify', requireSuperAdmin, (req, res) => {
+    const payout = store.commissionPayouts.find((p) => p.id === req.params.id);
+    if (!payout) {
+      res.status(404).json({ error: 'Commission payout record not found.' });
+      return;
+    }
+    const action = String(req.body?.action || 'verify');
+    if (action === 'reject') {
+      payout.status = 'rejected';
+      payout.rejectionReason = String(req.body?.reason || 'Not received / mismatched UTR').trim().slice(0, 160);
+      payout.verifiedAt = new Date().toISOString();
+    } else {
+      payout.status = 'verified';
+      payout.verifiedAt = new Date().toISOString();
+      payout.rejectionReason = undefined;
+    }
+    saveStore(store);
+    res.json({ payout, overview: buildCommissionOverview(getAdminSession(req)) });
+  });
+
   app.get('/api/admin/analytics', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const rawDays = Number(req.query.days || 14);
     const days = rawDays === 7 || rawDays === 30 ? rawDays : 14;
-    const shopFilter = String(req.query.shopId || 'all').trim() || 'all';
+    const shopFilter = resolveAuthorizedShopScope(session, String(req.query.shopId || 'all'), res);
+    if (!shopFilter) return;
+
+    const visibleShops =
+      session.role === 'shop_owner' && session.shopId
+        ? store.shops.filter((s) => s.id === session.shopId)
+        : store.shops;
 
     const palette = ['#2563eb', '#059669', '#d97706', '#7c3aed', '#dc2626', '#0891b2'];
 
@@ -3689,7 +4183,7 @@ async function startServer() {
         revenue: 0,
       });
       const trendEntry: Record<string, number | string> = { dateKey, label };
-      for (const shop of store.shops) {
+      for (const shop of visibleShops) {
         trendEntry[shop.id] = 0;
       }
       trendBuckets.push(trendEntry);
@@ -3721,7 +4215,7 @@ async function startServer() {
         whatsappJobs: number;
       }
     >();
-    for (const shop of store.shops) {
+    for (const shop of visibleShops) {
       shopAccumulator.set(shop.id, {
         totalRevenue: 0,
         totalCommission: 0,
@@ -3741,6 +4235,7 @@ async function startServer() {
     let summaryColorPages = 0;
 
     for (const job of store.jobs) {
+      if (session.role === 'shop_owner' && job.shopId !== session.shopId) continue;
       const createdDate = new Date(job.createdAt);
       if (Number.isNaN(createdDate.getTime())) continue;
 
@@ -3759,7 +4254,6 @@ async function startServer() {
       const metrics = getJobCommissionMetrics(job);
       const amount = metrics.grossMoney;
 
-      // Update per-shop totals and multi-shop revenue trend (for jobs inside the selected day window)
       if (createdBucketIdx !== undefined) {
         const sAcc = shopAccumulator.get(job.shopId);
         if (sAcc) {
@@ -3782,7 +4276,6 @@ async function startServer() {
         }
       }
 
-      // Scoped metrics (All Shops or single shop filter)
       const matchesScope = shopFilter === 'all' || job.shopId === shopFilter;
       if (!matchesScope) continue;
 
@@ -3829,7 +4322,7 @@ async function startServer() {
       0
     );
 
-    const shopsMeta = store.shops.map((shop, idx) => {
+    const shopsMeta = visibleShops.map((shop, idx) => {
       const acc = shopAccumulator.get(shop.id) || {
         totalRevenue: 0,
         totalCommission: 0,
@@ -3885,7 +4378,7 @@ async function startServer() {
           summaryPaidJobs > 0 ? Math.round((summaryRevenue / summaryPaidJobs) * 100) / 100 : 0,
         peakHourLabel: busiestHour && busiestHour.jobsCount > 0 ? busiestHour.hourLabel : '—',
         peakHourJobs: busiestHour ? busiestHour.jobsCount : 0,
-        topShopName: topShop && topShop.totalRevenue > 0 ? topShop.name : store.shops[0]?.settings.shopName || '—',
+        topShopName: topShop && topShop.totalRevenue > 0 ? topShop.name : visibleShops[0]?.settings.shopName || '—',
         topShopRevenue: topShop ? topShop.totalRevenue : 0,
       },
       dailyVolume: dayBuckets,
@@ -3895,8 +4388,8 @@ async function startServer() {
     });
   });
 
-  // Admin-Only: Create New Shop / Branch
-  app.post('/api/admin/shops', requireAdmin, (req, res) => {
+  // Main Admin-Only: Create New Shop / Branch
+  app.post('/api/admin/shops', requireSuperAdmin, (req, res) => {
     const body = req.body as {
       shopName?: string;
       shopAddress?: string;
@@ -3908,11 +4401,19 @@ async function startServer() {
       colorPerPage?: number;
       bwPrinterName?: string;
       colorPrinterName?: string;
+      ownerPassword?: string;
+      commissionPercent?: number;
     };
 
     const name = String(body.shopName || '').trim().slice(0, 80);
     if (!name) {
       res.status(400).json({ error: 'Shop name is required.' });
+      return;
+    }
+
+    const ownerPassword = String(body.ownerPassword || '').trim();
+    if (ownerPassword && (ownerPassword.length < 4 || ownerPassword.length > 64)) {
+      res.status(400).json({ error: 'Shop owner password must be 4–64 characters.' });
       return;
     }
 
@@ -3923,12 +4424,13 @@ async function startServer() {
       uniqueSlug = `${baseSlug}-${counter++}`;
     }
 
-    const newShop: ShopConfig = {
+    const newShop: InternalShopConfig = {
       id: `shop-${crypto.randomUUID().slice(0, 8)}`,
       slug: uniqueSlug,
       active: true,
       createdAt: new Date().toISOString(),
       agentKey: crypto.randomBytes(24).toString('hex'),
+      ownerAuth: ownerPassword ? hashPasscode(ownerPassword) : null,
       settings: mergeSettings({
         shopName: name,
         shopTagline: String(body.shopTagline || DEFAULT_SETTINGS.shopTagline).trim().slice(0, 120),
@@ -3942,6 +4444,7 @@ async function startServer() {
           ...DEFAULT_SETTINGS.payment,
           upiId: String(body.upiId || 'printflow@upi').trim().slice(0, 80),
           upiPayeeName: String(body.upiPayeeName || name).trim().slice(0, 80),
+          commissionPercent: Math.min(50, Math.max(0, Number(body.commissionPercent ?? 0) || 0)),
         },
         printers: {
           ...DEFAULT_SETTINGS.printers,
@@ -3961,11 +4464,54 @@ async function startServer() {
     res.status(201).json({ shop: maskShopForAdmin(newShop) });
   });
 
-  // Admin-Only: Update Shop Active Status or Rotate Agent Key
-  app.post('/api/admin/shops/:id/rotate-agent-key', requireAdmin, (req, res) => {
+  // Set / Reset / Change Shop Owner Password
+  app.post('/api/admin/shops/:id/owner-password', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const shop = store.shops.find((s) => s.id === req.params.id);
     if (!shop) {
       res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && shop.id !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. You can only change your own shop password.' });
+      return;
+    }
+
+    if (session.role === 'super_admin' && req.body?.remove === true) {
+      shop.ownerAuth = null;
+      saveStore(store);
+      res.json({ ok: true, shop: maskShopForAdmin(shop) });
+      return;
+    }
+
+    if (session.role === 'shop_owner') {
+      const currentPassword = String(req.body?.currentPassword || '').trim();
+      if (!currentPassword || !verifyHashRecord(currentPassword, shop.ownerAuth)) {
+        res.status(401).json({ error: 'Current shop owner password is incorrect.' });
+        return;
+      }
+    }
+
+    const newPassword = String(req.body?.newPassword || '').trim();
+    if (newPassword.length < 4 || newPassword.length > 64) {
+      res.status(400).json({ error: 'Shop owner password must be 4–64 characters.' });
+      return;
+    }
+    shop.ownerAuth = hashPasscode(newPassword);
+    saveStore(store);
+    res.json({ ok: true, shop: maskShopForAdmin(shop) });
+  });
+
+  // Update Shop Active Status or Rotate Agent Key
+  app.post('/api/admin/shops/:id/rotate-agent-key', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const shop = store.shops.find((s) => s.id === req.params.id);
+    if (!shop) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && shop.id !== session.shopId) {
+      res.status(403).json({ error: 'Access denied for another shop.' });
       return;
     }
     shop.agentKey = crypto.randomBytes(24).toString('hex');
@@ -3973,7 +4519,7 @@ async function startServer() {
     res.json({ shop: maskShopForAdmin(shop) });
   });
 
-  app.patch('/api/admin/shops/:id/toggle', requireAdmin, (req, res) => {
+  app.patch('/api/admin/shops/:id/toggle', requireSuperAdmin, (req, res) => {
     const shop = store.shops.find((s) => s.id === req.params.id);
     if (!shop) {
       res.status(404).json({ error: 'Shop not found.' });
@@ -3990,7 +4536,7 @@ async function startServer() {
     res.json({ shop: maskShopForAdmin(shop) });
   });
 
-  app.delete('/api/admin/shops/:id', requireAdmin, (req, res) => {
+  app.delete('/api/admin/shops/:id', requireSuperAdmin, (req, res) => {
     if (store.shops.length <= 1) {
       res.status(400).json({ error: 'Cannot delete the only remaining shop.' });
       return;
@@ -4007,9 +4553,14 @@ async function startServer() {
   });
 
   app.post('/api/admin/jobs/:id/action', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const job = store.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && job.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Job belongs to another shop.' });
       return;
     }
 
@@ -4124,13 +4675,16 @@ async function startServer() {
   // Admin / Shop Owner Free Print Portal (Zero-Payment Direct Counter Print)
   app.post('/api/admin/jobs/free-print', requireAdmin, upload.single('file'), async (req, res) => {
     try {
+      const session = getAdminSession(req);
       const file = req.file;
       if (!file) {
         res.status(400).json({ error: 'Please select a document or image file to print.' });
         return;
       }
 
-      const shop = resolveShop(String(req.body?.shopId || ''));
+      const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+      if (!effectiveScope) return;
+      const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
       const settings = shop.settings;
       const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
       if (file.size > maxBytes) {
@@ -4233,6 +4787,7 @@ async function startServer() {
       }
 
       store.jobs.unshift(job);
+      linkCustomerPhoneToShop(job.customerPhone, job.shopId);
       saveStore(store);
       broadcastEvent('job_created', sanitizeJobForPublic(job));
 
@@ -4248,9 +4803,14 @@ async function startServer() {
   });
 
   app.delete('/api/admin/jobs/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const idx = store.jobs.findIndex((j) => j.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && store.jobs[idx].shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Job belongs to another shop.' });
       return;
     }
     const [removed] = store.jobs.splice(idx, 1);
@@ -4270,9 +4830,27 @@ async function startServer() {
   });
 
   app.put('/api/admin/settings', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
     const body = req.body as Partial<BusinessSettings> & { shopId?: string };
-    const shop = resolveShop(body.shopId);
+    const effectiveScope = resolveAuthorizedShopScope(session, body.shopId, res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const current = shop.settings;
+
+    // Shop owners cannot alter commissionPercent or global AdSense publisher settings
+    const nextCommissionPercent =
+      session.role === 'super_admin'
+        ? Math.min(
+            50,
+            Math.max(
+              0,
+              Math.round(
+                (Number(body.payment?.commissionPercent ?? current.payment.commissionPercent ?? 0) || 0) *
+                  100
+              ) / 100
+            )
+          )
+        : current.payment.commissionPercent ?? 0;
 
     const updated: BusinessSettings = {
       shopName:
@@ -4306,16 +4884,7 @@ async function startServer() {
           body.payment?.upiQrEnabled !== undefined
             ? Boolean(body.payment.upiQrEnabled)
             : current.payment.upiQrEnabled !== false,
-        commissionPercent: Math.min(
-          50,
-          Math.max(
-            0,
-            Math.round(
-              (Number(body.payment?.commissionPercent ?? current.payment.commissionPercent ?? 0) || 0) *
-                100
-            ) / 100
-          )
-        ),
+        commissionPercent: nextCommissionPercent,
         autoPrintOnPayment: Boolean(body.payment?.autoPrintOnPayment ?? current.payment.autoPrintOnPayment),
         sandboxInstantPayEnabled: Boolean(
           body.payment?.sandboxInstantPayEnabled ?? current.payment.sandboxInstantPayEnabled
@@ -4435,22 +5004,25 @@ async function startServer() {
             : 'per_rupee',
         earnRate: Math.max(0, Math.min(1000, Number(body.loyalty?.earnRate ?? current.loyalty.earnRate) || 0)),
       },
-      adsense: (() => {
-        const rawAd = (body.adsense || current.adsense) as Partial<AdSenseSettings>;
-        const pubId = String(rawAd.publisherId ?? '').trim().slice(0, 32);
-        const topSlot = String(rawAd.topBannerSlotId ?? '').trim().slice(0, 24);
-        const bottomSlot = String(rawAd.bottomBannerSlotId ?? '').trim().slice(0, 24);
-        const enabled = Boolean(rawAd.enabled);
-        const fmt: AdSenseSettings['adFormat'] =
-          rawAd.adFormat === 'horizontal' || rawAd.adFormat === 'rectangle' ? rawAd.adFormat : 'auto';
-        return {
-          enabled,
-          publisherId: pubId,
-          topBannerSlotId: topSlot,
-          bottomBannerSlotId: bottomSlot,
-          adFormat: fmt,
-        };
-      })(),
+      adsense:
+        session.role === 'super_admin'
+          ? (() => {
+              const rawAd = (body.adsense || current.adsense) as Partial<AdSenseSettings>;
+              const pubId = String(rawAd.publisherId ?? '').trim().slice(0, 32);
+              const topSlot = String(rawAd.topBannerSlotId ?? '').trim().slice(0, 24);
+              const bottomSlot = String(rawAd.bottomBannerSlotId ?? '').trim().slice(0, 24);
+              const enabled = Boolean(rawAd.enabled);
+              const fmt: AdSenseSettings['adFormat'] =
+                rawAd.adFormat === 'horizontal' || rawAd.adFormat === 'rectangle' ? rawAd.adFormat : 'auto';
+              return {
+                enabled,
+                publisherId: pubId,
+                topBannerSlotId: topSlot,
+                bottomBannerSlotId: bottomSlot,
+                adFormat: fmt,
+              };
+            })()
+          : current.adsense,
     };
 
     if (updated.adsense.publisherId && !/^ca-pub-\d{10,20}$/i.test(updated.adsense.publisherId)) {
@@ -4477,7 +5049,10 @@ async function startServer() {
 
   // Admin-Only: Detect System Installed Printers (Server OS CUPS/Windows + Admin PC Registered + Windows Agent)
   app.get('/api/admin/printers/system', requireAdmin, async (req, res) => {
-    const shop = resolveShop(String(req.query.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const osPrinters = await detectOsInstalledPrinters();
     const agentPrinters = Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : [];
     const registeredPrinters = Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [];
@@ -4509,7 +5084,10 @@ async function startServer() {
 
   // Admin-Only: Register USB / Wi-Fi / LAN / Manual Printer Picked Up by Admin PC
   app.post('/api/admin/printers/register', requireAdmin, (req, res) => {
-    const shop = resolveShop(String(req.body?.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const name = String(req.body?.name || '').trim().slice(0, 120);
     if (!name) {
       res.status(400).json({ error: 'Printer name is required.' });
@@ -4563,7 +5141,14 @@ async function startServer() {
 
   // Admin-Only: Remove Admin PC Registered Printer
   app.delete('/api/admin/printers/register', requireAdmin, (req, res) => {
-    const shop = resolveShop(String(req.query.shopId || req.body?.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(
+      session,
+      String(req.query.shopId || req.body?.shopId || ''),
+      res
+    );
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const name = String(req.query.name || req.body?.name || '').trim().toLowerCase();
     if (!name) {
       res.status(400).json({ error: 'Printer name is required.' });
@@ -4693,7 +5278,10 @@ async function startServer() {
 
   // Admin-Only: Send Real Test Print to Network Printer (IPP / RAW TCP 9100)
   app.post('/api/admin/printers/test-print', requireAdmin, async (req, res) => {
-    const shop = resolveShop(String(req.body?.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const target = String(req.body?.endpoint || shop.settings.printers.ippEndpoint || '').trim();
     if (!target) {
       res.status(400).json({ ok: false, error: 'Enter a Network Printer IP or IPP URL first (e.g. 192.168.1.50 or http://192.168.1.50:631/ipp/print).' });
@@ -4736,7 +5324,10 @@ async function startServer() {
 
   // Admin-Only: Test Payment Gateway Credentials
   app.post('/api/admin/gateways/test', requireAdmin, async (req, res) => {
-    const shop = resolveShop(String(req.body?.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const gateway = String(req.body?.gateway || 'cashfree') as PaymentGatewayProvider;
     const payCfg = shop.settings.payment;
     const env: GatewayEnvironment =
@@ -4942,7 +5533,7 @@ async function startServer() {
     return Buffer.concat([...localParts, ...centralParts, eocd]);
   };
 
-  app.get('/api/admin/cpanel-package', requireAdmin, (req, res) => {
+  app.get('/api/admin/cpanel-package', requireSuperAdmin, (req, res) => {
     const mode = String(req.query.mode || 'npm-full');
     const distDir = path.resolve(ROOT_DIR, 'dist');
     const distIndex = path.resolve(distDir, 'index.html');
@@ -5152,7 +5743,10 @@ async function startServer() {
 
   // Download pre-configured Windows Installation Client (.ps1) or 1-Click Printer Pickup (.cmd) for a specific shop
   app.get('/api/admin/clients/windows', requireAdmin, (req, res) => {
-    const shop = resolveShop(String(req.query.shopId || ''));
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const baseUrl = resolveClientServerUrl(req.query.serverUrl, getAppBaseUrl(req));
     const mode = String(req.query.mode || 'installer');
 
@@ -5304,8 +5898,11 @@ async function startServer() {
 
   // Download pre-configured Android Client MainActivity.kt (or build manifest) for a specific shop
   app.get('/api/admin/clients/android', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
     const fileType = String(req.query.file || 'activity');
-    const shop = resolveShop(String(req.query.shopId || ''));
+    const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
     const baseUrl = getAppBaseUrl(req);
     const shopUrl = `${baseUrl}/?shop=${encodeURIComponent(shop.slug)}`;
 

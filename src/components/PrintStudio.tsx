@@ -465,6 +465,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               name: custAuthName.trim(),
               phone: custAuthPhone.trim(),
               pin: custAuthPin.trim(),
+              shopId: config.shopId,
             }
           : {
               phone: custAuthPhone.trim(),

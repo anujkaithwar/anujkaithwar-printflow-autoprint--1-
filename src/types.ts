@@ -1,6 +1,7 @@
 export type Language = 'hi' | 'en';
 
 export type AppTab = 'print' | 'whatsapp' | 'kiosk' | 'admin' | 'support';
+export type AdminRole = 'super_admin' | 'shop_owner';
 
 export type ColorMode = 'bw' | 'color';
 export type PaperSize = 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
@@ -274,6 +275,7 @@ export interface ShopConfig {
   active: boolean;
   createdAt: string;
   agentKey: string;
+  ownerPasswordConfigured?: boolean;
   settings: BusinessSettings;
   reportedPrinters?: SystemPrinterInfo[];
   registeredPrinters?: SystemPrinterInfo[];
@@ -342,6 +344,76 @@ export interface AuthStatus {
   configured: boolean;
   envControlled: boolean;
   authenticated: boolean;
+  role?: AdminRole;
+  shopId?: string | null;
+  shopName?: string | null;
+  shops?: Array<{
+    id: string;
+    slug: string;
+    shopName: string;
+    ownerPasswordConfigured: boolean;
+  }>;
+}
+
+export interface AdminCustomerSummary {
+  phone: string;
+  name: string;
+  shopId: string;
+  shopName: string;
+  registered: boolean;
+  loyaltyPoints: number;
+  totalJobs: number;
+  paidJobs: number;
+  totalSpent: number;
+  lastJobAt: string;
+}
+
+export interface PlatformCommissionSettings {
+  adminCommissionUpiId: string;
+  adminCommissionPayeeName: string;
+  commissionNote: string;
+}
+
+export type CommissionPayoutStatus = 'pending_verification' | 'verified' | 'rejected';
+
+export interface CommissionPayoutRecord {
+  id: string;
+  shopId: string;
+  shopName: string;
+  amount: number;
+  utrNumber: string;
+  note?: string;
+  status: CommissionPayoutStatus;
+  submittedByRole: AdminRole;
+  createdAt: string;
+  verifiedAt?: string;
+  rejectionReason?: string;
+}
+
+export interface ShopCommissionLedger {
+  shopId: string;
+  shopName: string;
+  shopSlug: string;
+  commissionPercent: number;
+  grossRevenue: number;
+  commissionEarned: number;
+  commissionSettled: number;
+  pendingCommissionSubmission: number;
+  pendingDue: number;
+  shopNetAmount: number;
+}
+
+export interface CommissionOverviewResponse {
+  role: AdminRole;
+  platformSettings: PlatformCommissionSettings;
+  shops: ShopCommissionLedger[];
+  payouts: CommissionPayoutRecord[];
+  totals: {
+    grossRevenue: number;
+    commissionEarned: number;
+    commissionSettled: number;
+    pendingDue: number;
+  };
 }
 
 export interface IntegrationStatus {

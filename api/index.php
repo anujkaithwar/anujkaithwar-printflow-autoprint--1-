@@ -182,33 +182,53 @@ function base64UrlDecode(string $data): string
     return $decoded === false ? '' : $decoded;
 }
 
-function signSessionToken(): string
+function signSessionToken(string $role = 'super_admin', ?string $shopId = null): string
 {
     $payload = base64UrlEncode((string) json_encode([
-        'role' => 'admin',
+        'role' => $role,
+        'shopId' => $role === 'shop_owner' ? $shopId : null,
         'iat' => time(),
-        'exp' => time() + 604800,
+        'exp' => time() + (60 * 60 * 12),
     ]));
     $sig = base64UrlEncode(hash_hmac('sha256', $payload, PF_SESSION_SECRET, true));
     return $payload . '.' . $sig;
 }
 
-function verifySessionToken(string $token): bool
+function verifySessionToken(string $token, ?array $state = null): ?array
 {
     $parts = explode('.', $token);
     if (count($parts) !== 2) {
-        return false;
+        return null;
     }
     [$payload, $sig] = $parts;
     $expected = base64UrlEncode(hash_hmac('sha256', $payload, PF_SESSION_SECRET, true));
     if (!hash_equals($expected, $sig)) {
-        return false;
+        return null;
     }
     $decoded = json_decode(base64UrlDecode($payload), true);
-    if (!is_array($decoded)) {
-        return false;
+    if (!is_array($decoded) || ((int) ($decoded['exp'] ?? 0)) <= time()) {
+        return null;
     }
-    return ($decoded['role'] ?? '') === 'admin' && ((int) ($decoded['exp'] ?? 0)) > time();
+    $role = (string) ($decoded['role'] ?? '');
+    if ($role === 'super_admin') {
+        return ['role' => 'super_admin', 'shopId' => null];
+    }
+    if ($role === 'shop_owner' && !empty($decoded['shopId']) && is_string($decoded['shopId'])) {
+        if ($state !== null && is_array($state['shops'] ?? null)) {
+            $found = false;
+            foreach ($state['shops'] as $s) {
+                if (($s['id'] ?? '') === $decoded['shopId']) {
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found) {
+                return null;
+            }
+        }
+        return ['role' => 'shop_owner', 'shopId' => $decoded['shopId']];
+    }
+    return null;
 }
 
 function getEnvPasscode(): string
@@ -228,13 +248,8 @@ function hashPasscodeRecord(string $passcode): array
     ];
 }
 
-function verifyPasscodeRecord(string $passcode, array $state): bool
+function verifyHashRecordPhp(string $passcode, ?array $auth): bool
 {
-    $envCode = getEnvPasscode();
-    if ($envCode !== '') {
-        return hash_equals($envCode, $passcode);
-    }
-    $auth = $state['adminAuth'] ?? null;
     if (!is_array($auth) || empty($auth['hash'])) {
         return false;
     }
@@ -250,17 +265,173 @@ function verifyPasscodeRecord(string $passcode, array $state): bool
     if (hash_equals($expected, $calc)) {
         return true;
     }
-    // Also support 128-hex pbkdf2 if stored with 64 bytes
     $calcLong = hash_pbkdf2('sha256', $passcode, $salt, 100000, 128);
     return hash_equals($expected, $calcLong);
 }
 
-function requireAdmin(): void
+function verifyPasscodeRecord(string $passcode, array $state): bool
 {
-    $token = getBearerToken();
-    if ($token === '' || !verifySessionToken($token)) {
-        sendJson(['error' => 'Unauthorized. Admin sign-in required.'], 401);
+    $envCode = getEnvPasscode();
+    if ($envCode !== '') {
+        return hash_equals($envCode, $passcode);
     }
+    return verifyHashRecordPhp($passcode, is_array($state['adminAuth'] ?? null) ? $state['adminAuth'] : null);
+}
+
+function requireAdmin(): array
+{
+    global $state;
+    $token = getBearerToken();
+    $session = $token !== '' ? verifySessionToken($token, is_array($state ?? null) ? $state : null) : null;
+    if ($session === null) {
+        sendJson(['error' => 'Unauthorized. Admin or Shop Owner sign-in required.'], 401);
+    }
+    return $session;
+}
+
+function requireSuperAdmin(): array
+{
+    $session = requireAdmin();
+    if (($session['role'] ?? '') !== 'super_admin') {
+        sendJson(['error' => 'Forbidden. Only Main Admin has access to this control.'], 403);
+    }
+    return $session;
+}
+
+function resolveAuthorizedShopScopePhp(array $session, array $state, string $requestedShopParam): string
+{
+    $cleaned = trim($requestedShopParam);
+    if (($session['role'] ?? '') === 'shop_owner') {
+        $ownShopId = (string) ($session['shopId'] ?? '');
+        if ($cleaned !== '' && $cleaned !== 'all') {
+            $matchedId = '';
+            foreach ($state['shops'] as $s) {
+                if (($s['id'] ?? '') === $cleaned || strcasecmp((string) ($s['slug'] ?? ''), $cleaned) === 0) {
+                    $matchedId = (string) $s['id'];
+                    break;
+                }
+            }
+            if ($matchedId === '' || $matchedId !== $ownShopId) {
+                sendJson(['error' => 'Access denied. You can only manage your own shop.'], 403);
+            }
+        }
+        return $ownShopId;
+    }
+    if ($cleaned === '' || $cleaned === 'all') {
+        return 'all';
+    }
+    $shop = resolveShop($state, $cleaned);
+    return (string) $shop['id'];
+}
+
+function defaultPlatformSettingsPhp(): array
+{
+    return [
+        'adminCommissionUpiId' => '',
+        'adminCommissionPayeeName' => 'PrintFlow Main Admin',
+        'commissionNote' => 'Pay your pending platform commission via UPI & submit UTR for Main Admin verification.',
+    ];
+}
+
+function linkCustomerPhoneToShopPhp(array &$state, string $rawPhone, string $shopId): void
+{
+    $phoneKey = normalizeTenDigitPhone($rawPhone);
+    if ($phoneKey === '' || $shopId === '' || !isset($state['customerAccounts'][$phoneKey]) || !is_array($state['customerAccounts'][$phoneKey])) {
+        return;
+    }
+    $acct =& $state['customerAccounts'][$phoneKey];
+    $list = is_array($acct['shopIds'] ?? null) ? array_values($acct['shopIds']) : [];
+    if (!empty($acct['registeredShopId']) && !in_array($acct['registeredShopId'], $list, true)) {
+        $list[] = (string) $acct['registeredShopId'];
+    }
+    if (!in_array($shopId, $list, true)) {
+        $list[] = $shopId;
+    }
+    $acct['shopIds'] = $list;
+    if (empty($acct['registeredShopId'])) {
+        $acct['registeredShopId'] = $shopId;
+    }
+}
+
+function buildCommissionOverviewPhp(array $state, array $session): array
+{
+    $visibleShops = (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId']))
+        ? array_values(array_filter($state['shops'], static fn($s) => ($s['id'] ?? '') === $session['shopId']))
+        : $state['shops'];
+
+    $payoutsAll = is_array($state['commissionPayouts'] ?? null) ? $state['commissionPayouts'] : [];
+    $shopLedgers = [];
+    $totGross = 0.0;
+    $totEarned = 0.0;
+    $totSettled = 0.0;
+    $totPendingDue = 0.0;
+
+    foreach ($visibleShops as $shop) {
+        $sid = (string) $shop['id'];
+        $gross = 0.0;
+        $earned = 0.0;
+        $net = 0.0;
+        foreach ($state['jobs'] as $j) {
+            if (($j['shopId'] ?? '') === $sid && ($j['paymentStatus'] ?? '') === 'paid') {
+                $m = getJobCommissionMetricsPhp($j);
+                $gross += $m['grossMoney'];
+                $earned += $m['commission'];
+                $net += $m['shopNet'];
+            }
+        }
+        $settled = 0.0;
+        $pendingSub = 0.0;
+        foreach ($payoutsAll as $p) {
+            if (($p['shopId'] ?? '') !== $sid) {
+                continue;
+            }
+            $amt = max(0.0, (float) ($p['amount'] ?? 0));
+            if (($p['status'] ?? '') === 'verified') {
+                $settled += $amt;
+            } elseif (($p['status'] ?? '') === 'pending_verification') {
+                $pendingSub += $amt;
+            }
+        }
+        $pendingDue = max(0.0, round($earned - $settled, 2));
+        $rGross = round($gross, 2);
+        $rEarned = round($earned, 2);
+        $rSettled = round($settled, 2);
+
+        $totGross = round($totGross + $rGross, 2);
+        $totEarned = round($totEarned + $rEarned, 2);
+        $totSettled = round($totSettled + $rSettled, 2);
+        $totPendingDue = round($totPendingDue + $pendingDue, 2);
+
+        $shopLedgers[] = [
+            'shopId' => $sid,
+            'shopName' => $shop['settings']['shopName'],
+            'shopSlug' => $shop['slug'],
+            'commissionPercent' => min(50.0, max(0.0, (float) ($shop['settings']['payment']['commissionPercent'] ?? 0))),
+            'grossRevenue' => $rGross,
+            'commissionEarned' => $rEarned,
+            'commissionSettled' => $rSettled,
+            'pendingCommissionSubmission' => round($pendingSub, 2),
+            'pendingDue' => $pendingDue,
+            'shopNetAmount' => round($net, 2),
+        ];
+    }
+
+    $visiblePayouts = (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId']))
+        ? array_values(array_filter($payoutsAll, static fn($p) => ($p['shopId'] ?? '') === $session['shopId']))
+        : $payoutsAll;
+
+    return [
+        'role' => $session['role'],
+        'platformSettings' => array_merge(defaultPlatformSettingsPhp(), is_array($state['platformSettings'] ?? null) ? $state['platformSettings'] : []),
+        'shops' => $shopLedgers,
+        'payouts' => array_slice($visiblePayouts, 0, 100),
+        'totals' => [
+            'grossRevenue' => $totGross,
+            'commissionEarned' => $totEarned,
+            'commissionSettled' => $totSettled,
+            'pendingDue' => $totPendingDue,
+        ],
+    ];
 }
 
 function uuidv4(): string
@@ -378,6 +549,7 @@ function createDefaultShop(?array $overrides = null): array
         'active' => true,
         'createdAt' => gmdate('c'),
         'agentKey' => bin2hex(random_bytes(24)),
+        'ownerAuth' => null,
         'settings' => mergeSettings($overrides),
     ];
 }
@@ -394,6 +566,7 @@ function normalizeState(array $parsed): array
             $s['active'] = array_key_exists('active', $s) ? (bool) $s['active'] : true;
             $s['createdAt'] = (string) ($s['createdAt'] ?? gmdate('c'));
             $s['agentKey'] = (string) ($s['agentKey'] ?? bin2hex(random_bytes(24)));
+            $s['ownerAuth'] = is_array($s['ownerAuth'] ?? null) ? $s['ownerAuth'] : null;
             $s['settings'] = mergeSettings(is_array($s['settings'] ?? null) ? $s['settings'] : null);
             return $s;
         }, $parsed['shops']))
@@ -406,6 +579,8 @@ function normalizeState(array $parsed): array
         'loyaltyAccounts' => is_array($parsed['loyaltyAccounts'] ?? null) ? $parsed['loyaltyAccounts'] : [],
         'customerAccounts' => is_array($parsed['customerAccounts'] ?? null) ? $parsed['customerAccounts'] : [],
         'adminAuth' => is_array($parsed['adminAuth'] ?? null) ? $parsed['adminAuth'] : null,
+        'platformSettings' => array_merge(defaultPlatformSettingsPhp(), is_array($parsed['platformSettings'] ?? null) ? $parsed['platformSettings'] : []),
+        'commissionPayouts' => is_array($parsed['commissionPayouts'] ?? null) ? array_values($parsed['commissionPayouts']) : [],
     ];
 }
 
@@ -581,6 +756,9 @@ function isShopPcAgentOnlinePhp(array $shop): bool
 
 function maskShopForAdmin(array $shop): array
 {
+    $ownerAuth = $shop['ownerAuth'] ?? null;
+    unset($shop['ownerAuth']);
+    $shop['ownerPasswordConfigured'] = is_array($ownerAuth) && !empty($ownerAuth['hash']);
     $shop['settings'] = maskSettingsForAdmin($shop['settings']);
     $shop['pcAgentOnline'] = isShopPcAgentOnlinePhp($shop);
     return $shop;
@@ -1667,6 +1845,10 @@ if ($route === '/api/customer/register' && $method === 'POST') {
         sendJson(['error' => 'This mobile number is already registered. Please sign in with your PIN.'], 409);
     }
 
+    $rawShopId = trim((string) ($body['shopId'] ?? ''));
+    $boundShop = $rawShopId !== '' ? resolveShop($state, $rawShopId) : null;
+    $boundShopId = $boundShop ? (string) $boundShop['id'] : null;
+
     $hashed = hashCustomerPinPhp($pin);
     $now = gmdate('c');
     $state['customerAccounts'][$phoneKey] = [
@@ -1674,6 +1856,8 @@ if ($route === '/api/customer/register' && $method === 'POST') {
         'name' => $name,
         'pinSalt' => $hashed['salt'],
         'pinHash' => $hashed['hash'],
+        'registeredShopId' => $boundShopId,
+        'shopIds' => $boundShopId ? [$boundShopId] : [],
         'createdAt' => $now,
         'lastLoginAt' => $now,
     ];
@@ -1859,6 +2043,7 @@ if ($route === '/api/jobs' && $method === 'POST') {
     ];
 
     array_unshift($state['jobs'], $job);
+    linkCustomerPhoneToShopPhp($state, $rawCustomerPhone, (string) $shop['id']);
     saveState($pdo, $state);
     sendJson(['job' => sanitizeJobForPublic($job), 'qrDataUrl' => ''], 201);
 }
@@ -2005,7 +2190,7 @@ if (preg_match('#^/api/jobs/([^/]+)/print-subset$#', $route, $m) && $method === 
         sendJson(['error' => 'Print job not found.'], 404);
     }
     $bearer = getBearerToken();
-    $isAdminReq = ($bearer !== '' && verifySessionToken($bearer));
+    $isAdminReq = ($bearer !== '' && verifySessionToken($bearer, $state) !== null);
     if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid' && !$isAdminReq) {
         sendJson(['error' => 'Print subset cannot be modified after payment.'], 400);
     }
@@ -2483,7 +2668,7 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
 
 // 12b. Browser Print Confirmation (Admin / Shop Owner Counter Browser only)
 if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
     $jobId = $m[1];
     $jobIdx = -1;
     foreach ($state['jobs'] as $idx => $j) {
@@ -2494,6 +2679,9 @@ if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method =
     }
     if ($jobIdx < 0) {
         sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jobIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
     }
     if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') !== 'paid') {
         sendJson(['error' => 'Payment must be verified before confirming print.'], 400);
@@ -2758,6 +2946,7 @@ if ($route === '/api/webhook/whatsapp' && $method === 'POST') {
             'loyaltyAwarded' => false,
         ];
         array_unshift($state['jobs'], $job);
+        linkCustomerPhoneToShopPhp($state, $senderPhone, (string) $shop['id']);
         $payLink = getAppBaseUrl() . '/?shop=' . urlencode((string) $shop['slug']) . '&job=' . urlencode($code);
         array_unshift($state['whatsappLogs'], [
             'id' => uuidv4(),
@@ -2837,6 +3026,7 @@ if ($route === '/api/whatsapp/simulate' && $method === 'POST') {
     $replyText = "[{$shop['settings']['shopName']}] Job {$code} (PIN: {$pin}) · {$detectedPages}p · {$modeLabel} × {$options['copies']} · Total ₹{$pricing['totalAmount']}. Scan QR or open {$payLink} to pay & auto-print.";
 
     array_unshift($state['jobs'], $job);
+    linkCustomerPhoneToShopPhp($state, $senderPhone, (string) $shop['id']);
     array_unshift($state['whatsappLogs'], [
         'id' => uuidv4(),
         'shopId' => $shop['id'],
@@ -2867,14 +3057,16 @@ if ($route === '/api/whatsapp/simulate' && $method === 'POST') {
 
 if ($route === '/api/whatsapp/logs' && $method === 'GET') {
     $token = getBearerToken();
-    $isAdmin = $token !== '' && verifySessionToken($token);
+    $session = $token !== '' ? verifySessionToken($token, $state) : null;
     $shopParam = trim((string) ($_GET['shop'] ?? ''));
     $targetShop = $shopParam !== '' ? resolveShop($state, $shopParam) : null;
     $filtered = $targetShop
         ? array_values(array_filter($state['whatsappLogs'], static fn($l) => ($l['shopId'] ?? '') === $targetShop['id']))
         : $state['whatsappLogs'];
-    $logs = array_map(static function ($log) use ($isAdmin) {
-        if (!$isAdmin) {
+    $logs = array_map(static function ($log) use ($session) {
+        $canSee = $session !== null
+            && (($session['role'] ?? '') === 'super_admin' || (($session['role'] ?? '') === 'shop_owner' && ($log['shopId'] ?? '') === ($session['shopId'] ?? '')));
+        if (!$canSee) {
             $log['phone'] = maskPhone((string) ($log['phone'] ?? ''));
         }
         return $log;
@@ -3133,13 +3325,34 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
     sendJson(['ok' => true, 'count' => count($cleaned), 'syncedAt' => $now]);
 }
 
-// 18. Admin Auth Routes
+// 18. Admin & Shop Owner Auth Routes
 if ($route === '/api/auth/status' && $method === 'GET') {
     $envControlled = getEnvPasscode() !== '';
     $configured = $envControlled || ($state['adminAuth'] !== null);
     $token = getBearerToken();
-    $authenticated = $token !== '' && verifySessionToken($token);
-    sendJson(['configured' => $configured, 'envControlled' => $envControlled, 'authenticated' => $authenticated]);
+    $session = $token !== '' ? verifySessionToken($token, $state) : null;
+    $activeShopName = null;
+    $shopMetaList = [];
+    foreach ($state['shops'] as $s) {
+        if ($session !== null && ($session['role'] ?? '') === 'shop_owner' && ($s['id'] ?? '') === ($session['shopId'] ?? '')) {
+            $activeShopName = $s['settings']['shopName'];
+        }
+        $shopMetaList[] = [
+            'id' => $s['id'],
+            'slug' => $s['slug'],
+            'shopName' => $s['settings']['shopName'],
+            'ownerPasswordConfigured' => is_array($s['ownerAuth'] ?? null) && !empty($s['ownerAuth']['hash']),
+        ];
+    }
+    sendJson([
+        'configured' => $configured,
+        'envControlled' => $envControlled,
+        'authenticated' => $session !== null,
+        'role' => $session['role'] ?? null,
+        'shopId' => $session['shopId'] ?? null,
+        'shopName' => $activeShopName,
+        'shops' => $shopMetaList,
+    ]);
 }
 
 if ($route === '/api/auth/setup' && $method === 'POST') {
@@ -3156,39 +3369,100 @@ if ($route === '/api/auth/setup' && $method === 'POST') {
     }
     $state['adminAuth'] = hashPasscodeRecord($passcode);
     saveState($pdo, $state);
-    sendJson(['token' => signSessionToken()], 201);
+    sendJson(['token' => signSessionToken('super_admin', null), 'role' => 'super_admin', 'shopId' => null], 201);
 }
 
 if ($route === '/api/auth/login' && $method === 'POST') {
     $body = getJsonBody();
     $passcode = trim((string) ($body['passcode'] ?? ''));
-    if ($passcode === '' || !verifyPasscodeRecord($passcode, $state)) {
-        sendJson(['error' => 'Incorrect admin passcode.'], 401);
+    $rawShopId = trim((string) ($body['shopId'] ?? ''));
+    $isShopLogin = $rawShopId !== '' && $rawShopId !== 'super_admin' && $rawShopId !== 'all';
+
+    if ($isShopLogin) {
+        $matchedShop = null;
+        foreach ($state['shops'] as $s) {
+            if (($s['id'] ?? '') === $rawShopId || strcasecmp((string) ($s['slug'] ?? ''), $rawShopId) === 0) {
+                $matchedShop = $s;
+                break;
+            }
+        }
+        if ($matchedShop === null) {
+            sendJson(['error' => 'Selected shop not found.'], 404);
+        }
+        $ownerAuth = is_array($matchedShop['ownerAuth'] ?? null) ? $matchedShop['ownerAuth'] : null;
+        if ($ownerAuth === null || empty($ownerAuth['hash'])) {
+            sendJson(['error' => 'Shop owner password is not set for this branch yet. Ask Main Admin to set it in Multi-Shop Manager.'], 403);
+        }
+        if ($passcode === '' || !verifyHashRecordPhp($passcode, $ownerAuth)) {
+            sendJson(['error' => 'Incorrect shop owner password.'], 401);
+        }
+        sendJson([
+            'token' => signSessionToken('shop_owner', (string) $matchedShop['id']),
+            'role' => 'shop_owner',
+            'shopId' => (string) $matchedShop['id'],
+            'shopName' => $matchedShop['settings']['shopName'],
+        ]);
     }
-    sendJson(['token' => signSessionToken()]);
+
+    if ($passcode === '' || !verifyPasscodeRecord($passcode, $state)) {
+        sendJson(['error' => 'Incorrect Main Admin passcode.'], 401);
+    }
+    sendJson(['token' => signSessionToken('super_admin', null), 'role' => 'super_admin', 'shopId' => null]);
 }
 
 if ($route === '/api/auth/change-passcode' && $method === 'POST') {
-    requireAdmin();
-    if (getEnvPasscode() !== '') {
-        sendJson(['error' => 'Cannot change passcode while ADMIN_PASSCODE env variable is set.'], 400);
-    }
+    $session = requireAdmin();
     $body = getJsonBody();
     $newPass = trim((string) ($body['newPasscode'] ?? ''));
     if (strlen($newPass) < 4 || strlen($newPass) > 64) {
         sendJson(['error' => 'New passcode must be 4–64 characters.'], 400);
+    }
+
+    if (($session['role'] ?? '') === 'shop_owner') {
+        $ownId = (string) ($session['shopId'] ?? '');
+        $currentPass = trim((string) ($body['currentPasscode'] ?? ''));
+        foreach ($state['shops'] as $idx => $s) {
+            if (($s['id'] ?? '') === $ownId) {
+                if ($currentPass === '' || !verifyHashRecordPhp($currentPass, is_array($s['ownerAuth'] ?? null) ? $s['ownerAuth'] : null)) {
+                    sendJson(['error' => 'Current shop owner password is incorrect.'], 401);
+                }
+                $state['shops'][$idx]['ownerAuth'] = hashPasscodeRecord($newPass);
+                saveState($pdo, $state);
+                sendJson(['ok' => true]);
+            }
+        }
+        sendJson(['error' => 'Shop not found.'], 404);
+    }
+
+    $targetShopId = trim((string) ($body['shopId'] ?? ''));
+    if ($targetShopId !== '') {
+        foreach ($state['shops'] as $idx => $s) {
+            if (($s['id'] ?? '') === $targetShopId || strcasecmp((string) ($s['slug'] ?? ''), $targetShopId) === 0) {
+                $state['shops'][$idx]['ownerAuth'] = hashPasscodeRecord($newPass);
+                saveState($pdo, $state);
+                sendJson(['ok' => true, 'shop' => maskShopForAdmin($state['shops'][$idx])]);
+            }
+        }
+        sendJson(['error' => 'Target shop not found.'], 404);
+    }
+
+    if (getEnvPasscode() !== '') {
+        sendJson(['error' => 'Cannot change Main Admin passcode while ADMIN_PASSCODE env variable is set.'], 400);
     }
     $state['adminAuth'] = hashPasscodeRecord($newPass);
     saveState($pdo, $state);
     sendJson(['ok' => true]);
 }
 
-// 19. Admin Jobs & Stats
+// 19. Admin Jobs & Stats (Role-Scoped)
 if ($route === '/api/admin/jobs' && $method === 'GET') {
-    requireAdmin();
-    $shopFilter = trim((string) ($_GET['shopId'] ?? ''));
-    $scoped = ($shopFilter !== '' && $shopFilter !== 'all')
-        ? array_values(array_filter($state['jobs'], static fn($j) => ($j['shopId'] ?? '') === $shopFilter))
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $visibleShops = (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId']))
+        ? array_values(array_filter($state['shops'], static fn($s) => ($s['id'] ?? '') === $session['shopId']))
+        : $state['shops'];
+    $scoped = ($effectiveScope !== 'all')
+        ? array_values(array_filter($state['jobs'], static fn($j) => ($j['shopId'] ?? '') === $effectiveScope))
         : $state['jobs'];
     $paid = array_filter($scoped, static fn($j) => ($j['paymentStatus'] ?? '') === 'paid');
     $rev = array_reduce($paid, static fn($a, $j) => $a + getJobCommissionMetricsPhp($j)['grossMoney'], 0.0);
@@ -3199,10 +3473,12 @@ if ($route === '/api/admin/jobs' && $method === 'GET') {
         static fn($a, $j) => $a + ((int) ($j['printablePages'] ?? 1) * max(1, (int) ($j['options']['copies'] ?? 1))),
         0
     );
-    $activeShop = ($shopFilter !== '' && $shopFilter !== 'all') ? resolveShop($state, $shopFilter) : $state['shops'][0];
+    $activeShop = ($effectiveScope !== 'all') ? resolveShop($state, $effectiveScope) : ($visibleShops[0] ?? $state['shops'][0]);
     sendJson([
+        'role' => $session['role'],
+        'scopedShopId' => $session['shopId'] ?? null,
         'jobs' => $scoped,
-        'shops' => array_map('maskShopForAdmin', $state['shops']),
+        'shops' => array_map('maskShopForAdmin', $visibleShops),
         'stats' => [
             'totalJobs' => count($scoped),
             'paidJobs' => count($paid),
@@ -3218,12 +3494,207 @@ if ($route === '/api/admin/jobs' && $method === 'GET') {
     ]);
 }
 
-// 20. Admin Analytics
+// 19b. Shop-Scoped Customer Directory
+if ($route === '/api/admin/customers' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $targetShopIds = ($effectiveScope === 'all')
+        ? array_map(static fn($s) => (string) $s['id'], $state['shops'])
+        : [$effectiveScope];
+    $targetShopSet = array_flip($targetShopIds);
+    $shopNameMap = [];
+    foreach ($state['shops'] as $sh) {
+        $shopNameMap[(string) $sh['id']] = (string) $sh['settings']['shopName'];
+    }
+
+    $customerMap = [];
+    foreach (($state['customerAccounts'] ?? []) as $phoneKey => $acct) {
+        if (!is_array($acct)) {
+            continue;
+        }
+        $boundIds = [];
+        $regSid = (string) ($acct['registeredShopId'] ?? '');
+        if ($regSid !== '' && isset($targetShopSet[$regSid])) {
+            $boundIds[$regSid] = true;
+        }
+        foreach ((array) ($acct['shopIds'] ?? []) as $sid) {
+            $sidStr = (string) $sid;
+            if (isset($targetShopSet[$sidStr])) {
+                $boundIds[$sidStr] = true;
+            }
+        }
+        if (count($boundIds) === 0 && $regSid === '' && empty($acct['shopIds'])) {
+            foreach ($state['jobs'] as $j) {
+                $jsid = (string) ($j['shopId'] ?? '');
+                if (isset($targetShopSet[$jsid]) && normalizeTenDigitPhone((string) ($j['customerPhone'] ?? '')) === (string) $phoneKey) {
+                    $boundIds[$jsid] = true;
+                }
+            }
+        }
+        $loy = $state['loyaltyAccounts'][$phoneKey] ?? null;
+        foreach (array_keys($boundIds) as $sid) {
+            $k = $sid . '::' . $phoneKey;
+            $customerMap[$k] = [
+                'phone' => (string) $phoneKey,
+                'name' => (string) ($acct['name'] ?: ($loy['customerName'] ?? 'Registered Customer')),
+                'shopId' => $sid,
+                'shopName' => $shopNameMap[$sid] ?? $sid,
+                'registered' => true,
+                'loyaltyPoints' => is_array($loy) ? (int) ($loy['points'] ?? 0) : 0,
+                'totalJobs' => 0,
+                'paidJobs' => 0,
+                'totalSpent' => 0.0,
+                'lastJobAt' => (string) ($acct['lastLoginAt'] ?? $acct['createdAt'] ?? ''),
+            ];
+        }
+    }
+
+    foreach ($state['jobs'] as $job) {
+        $jsid = (string) ($job['shopId'] ?? '');
+        if (!isset($targetShopSet[$jsid])) {
+            continue;
+        }
+        $phoneKey = normalizeTenDigitPhone((string) ($job['customerPhone'] ?? '')) ?: normalizePhoneKey((string) ($job['customerPhone'] ?? ''));
+        if ($phoneKey === '') {
+            continue;
+        }
+        $k = $jsid . '::' . $phoneKey;
+        if (!isset($customerMap[$k])) {
+            $loy = $state['loyaltyAccounts'][$phoneKey] ?? null;
+            $acct = $state['customerAccounts'][$phoneKey] ?? null;
+            $customerMap[$k] = [
+                'phone' => $phoneKey,
+                'name' => (string) ($job['customerName'] ?: ($acct['name'] ?? ($loy['customerName'] ?? 'Walk-in Customer'))),
+                'shopId' => $jsid,
+                'shopName' => $shopNameMap[$jsid] ?? (string) ($job['shopName'] ?? $jsid),
+                'registered' => is_array($acct),
+                'loyaltyPoints' => is_array($loy) ? (int) ($loy['points'] ?? 0) : 0,
+                'totalJobs' => 0,
+                'paidJobs' => 0,
+                'totalSpent' => 0.0,
+                'lastJobAt' => (string) ($job['createdAt'] ?? ''),
+            ];
+        }
+        $customerMap[$k]['totalJobs'] += 1;
+        if (($job['paymentStatus'] ?? '') === 'paid') {
+            $customerMap[$k]['paidJobs'] += 1;
+            $customerMap[$k]['totalSpent'] = round($customerMap[$k]['totalSpent'] + getJobCommissionMetricsPhp($job)['grossMoney'], 2);
+        }
+        $jc = (string) ($job['createdAt'] ?? '');
+        if ($jc !== '' && ($customerMap[$k]['lastJobAt'] === '' || strcmp($jc, $customerMap[$k]['lastJobAt']) > 0)) {
+            $customerMap[$k]['lastJobAt'] = $jc;
+        }
+        if (!empty($job['customerName']) && $job['customerName'] !== 'Walk-in Customer' && $customerMap[$k]['name'] === 'Walk-in Customer') {
+            $customerMap[$k]['name'] = (string) $job['customerName'];
+        }
+    }
+
+    $customers = array_values($customerMap);
+    usort($customers, static fn($a, $b) => strcmp((string) ($b['lastJobAt'] ?? ''), (string) ($a['lastJobAt'] ?? '')));
+
+    sendJson([
+        'role' => $session['role'],
+        'scope' => $effectiveScope,
+        'customers' => $customers,
+    ]);
+}
+
+// 19c. Commission Ledger, Main Admin UPI Settings & Payout Verification
+if ($route === '/api/admin/commission' && $method === 'GET') {
+    $session = requireAdmin();
+    sendJson(buildCommissionOverviewPhp($state, $session));
+}
+
+if ($route === '/api/admin/commission/settings' && $method === 'PUT') {
+    $session = requireSuperAdmin();
+    $body = getJsonBody();
+    $cur = array_merge(defaultPlatformSettingsPhp(), is_array($state['platformSettings'] ?? null) ? $state['platformSettings'] : []);
+    $state['platformSettings'] = [
+        'adminCommissionUpiId' => substr(trim((string) ($body['adminCommissionUpiId'] ?? $cur['adminCommissionUpiId'])), 0, 80),
+        'adminCommissionPayeeName' => substr(trim((string) ($body['adminCommissionPayeeName'] ?? $cur['adminCommissionPayeeName'])), 0, 80) ?: 'PrintFlow Main Admin',
+        'commissionNote' => substr(trim((string) ($body['commissionNote'] ?? $cur['commissionNote'])), 0, 240),
+    ];
+    saveState($pdo, $state);
+    sendJson(buildCommissionOverviewPhp($state, $session));
+}
+
+if ($route === '/api/admin/commission/payouts' && $method === 'POST') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+    if ($effectiveScope === 'all') {
+        sendJson(['error' => 'Please select a specific shop for commission settlement.'], 400);
+    }
+    $shop = resolveShop($state, $effectiveScope);
+    $amount = round((float) ($body['amount'] ?? 0), 2);
+    if ($amount <= 0.0) {
+        sendJson(['error' => 'Settlement amount must be greater than ₹0.'], 400);
+    }
+    $utr = substr(trim((string) ($body['utrNumber'] ?? '')), 0, 64);
+    $note = substr(trim((string) ($body['note'] ?? '')), 0, 200);
+    if (($session['role'] ?? '') === 'shop_owner' && strlen($utr) < 4) {
+        sendJson(['error' => 'Please enter the UPI UTR / Transaction Reference ID.'], 400);
+    }
+    $now = gmdate('c');
+    $immediateVerify = ($session['role'] ?? '') === 'super_admin' && (($body['markVerified'] ?? true) !== false);
+    $payout = [
+        'id' => uuidv4(),
+        'shopId' => $shop['id'],
+        'shopName' => $shop['settings']['shopName'],
+        'amount' => $amount,
+        'utrNumber' => $utr !== '' ? $utr : ($immediateVerify ? ('SETTLED-' . substr((string) time(), -6)) : ''),
+        'note' => $note,
+        'status' => $immediateVerify ? 'verified' : 'pending_verification',
+        'submittedByRole' => $session['role'],
+        'createdAt' => $now,
+    ];
+    if ($immediateVerify) {
+        $payout['verifiedAt'] = $now;
+    }
+    if (!is_array($state['commissionPayouts'] ?? null)) {
+        $state['commissionPayouts'] = [];
+    }
+    array_unshift($state['commissionPayouts'], $payout);
+    saveState($pdo, $state);
+    sendJson(['payout' => $payout, 'overview' => buildCommissionOverviewPhp($state, $session)], 201);
+}
+
+if (preg_match('#^/api/admin/commission/payouts/([^/]+)/verify$#', $route, $m) && $method === 'POST') {
+    $session = requireSuperAdmin();
+    $pIdx = -1;
+    foreach (($state['commissionPayouts'] ?? []) as $idx => $p) {
+        if (($p['id'] ?? '') === $m[1]) {
+            $pIdx = $idx;
+            break;
+        }
+    }
+    if ($pIdx < 0) {
+        sendJson(['error' => 'Commission payout record not found.'], 404);
+    }
+    $body = getJsonBody();
+    $action = (string) ($body['action'] ?? 'verify');
+    if ($action === 'reject') {
+        $state['commissionPayouts'][$pIdx]['status'] = 'rejected';
+        $state['commissionPayouts'][$pIdx]['rejectionReason'] = substr(trim((string) ($body['reason'] ?? 'Not received / mismatched UTR')), 0, 160);
+        $state['commissionPayouts'][$pIdx]['verifiedAt'] = gmdate('c');
+    } else {
+        $state['commissionPayouts'][$pIdx]['status'] = 'verified';
+        $state['commissionPayouts'][$pIdx]['verifiedAt'] = gmdate('c');
+        unset($state['commissionPayouts'][$pIdx]['rejectionReason']);
+    }
+    saveState($pdo, $state);
+    sendJson(['payout' => $state['commissionPayouts'][$pIdx], 'overview' => buildCommissionOverviewPhp($state, $session)]);
+}
+
+// 20. Admin Analytics (Role-Scoped)
 if ($route === '/api/admin/analytics' && $method === 'GET') {
-    requireAdmin();
+    $session = requireAdmin();
     $rawDays = (int) ($_GET['days'] ?? 14);
     $days = ($rawDays === 7 || $rawDays === 30) ? $rawDays : 14;
-    $shopFilter = trim((string) ($_GET['shopId'] ?? 'all')) ?: 'all';
+    $shopFilter = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? 'all'));
+    $visibleShops = (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId']))
+        ? array_values(array_filter($state['shops'], static fn($s) => ($s['id'] ?? '') === $session['shopId']))
+        : $state['shops'];
     $palette = ['#2563eb', '#059669', '#d97706', '#7c3aed', '#dc2626', '#0891b2'];
 
     $dayBuckets = [];
@@ -3246,7 +3717,7 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
             'revenue' => 0.0,
         ];
         $tEntry = ['dateKey' => $dateKey, 'label' => $label];
-        foreach ($state['shops'] as $sh) {
+        foreach ($visibleShops as $sh) {
             $tEntry[$sh['id']] = 0.0;
         }
         $trendBuckets[] = $tEntry;
@@ -3268,7 +3739,7 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
     }
 
     $shopAcc = [];
-    foreach ($state['shops'] as $sh) {
+    foreach ($visibleShops as $sh) {
         $shopAcc[$sh['id']] = ['totalRevenue' => 0.0, 'totalCommission' => 0.0, 'shopNetAmount' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
     }
 
@@ -3281,6 +3752,10 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
     $sumColor = 0;
 
     foreach ($state['jobs'] as $job) {
+        $sId = (string) ($job['shopId'] ?? '');
+        if (($session['role'] ?? '') === 'shop_owner' && $sId !== ($session['shopId'] ?? '')) {
+            continue;
+        }
         $cTs = strtotime((string) ($job['createdAt'] ?? ''));
         if ($cTs === false) {
             continue;
@@ -3297,7 +3772,6 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
         $isPaid = ($job['paymentStatus'] ?? '') === 'paid';
         $metrics = getJobCommissionMetricsPhp($job);
         $amount = $metrics['grossMoney'];
-        $sId = (string) ($job['shopId'] ?? '');
 
         if ($cIdx !== null && isset($shopAcc[$sId])) {
             $shopAcc[$sId]['totalJobs'] += 1;
@@ -3358,7 +3832,7 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
 
     $totalAllRev = array_reduce($shopAcc, static fn($s, $x) => $s + $x['totalRevenue'], 0.0);
     $shopsMeta = [];
-    foreach ($state['shops'] as $idx => $sh) {
+    foreach ($visibleShops as $idx => $sh) {
         $acc = $shopAcc[$sh['id']] ?? ['totalRevenue' => 0.0, 'totalCommission' => 0.0, 'shopNetAmount' => 0.0, 'totalJobs' => 0, 'totalPages' => 0, 'whatsappJobs' => 0];
         $rRev = round((float) $acc['totalRevenue'], 2);
         $shopsMeta[] = [
@@ -3402,7 +3876,7 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
             'avgOrderValue' => $sumPaid > 0 ? round($sumRev / $sumPaid, 2) : 0,
             'peakHourLabel' => $busiest['jobsCount'] > 0 ? $busiest['hourLabel'] : '—',
             'peakHourJobs' => $busiest['jobsCount'],
-            'topShopName' => ($topShop && $topShop['totalRevenue'] > 0) ? $topShop['name'] : ($state['shops'][0]['settings']['shopName'] ?? '—'),
+            'topShopName' => ($topShop && $topShop['totalRevenue'] > 0) ? $topShop['name'] : ($visibleShops[0]['settings']['shopName'] ?? '—'),
             'topShopRevenue' => $topShop ? $topShop['totalRevenue'] : 0,
         ],
         'dailyVolume' => $dayBuckets,
@@ -3412,13 +3886,17 @@ if ($route === '/api/admin/analytics' && $method === 'GET') {
     ]);
 }
 
-// 21. Admin Shops CRUD
+// 21. Admin Shops CRUD (Main Admin Only for Create/Toggle/Delete)
 if ($route === '/api/admin/shops' && $method === 'POST') {
-    requireAdmin();
+    requireSuperAdmin();
     $body = getJsonBody();
     $name = substr(trim((string) ($body['shopName'] ?? '')), 0, 80);
     if ($name === '') {
         sendJson(['error' => 'Shop name is required.'], 400);
+    }
+    $ownerPass = trim((string) ($body['ownerPassword'] ?? ''));
+    if ($ownerPass !== '' && (strlen($ownerPass) < 4 || strlen($ownerPass) > 64)) {
+        sendJson(['error' => 'Shop owner password must be 4–64 characters.'], 400);
     }
     $baseSlug = trim((string) preg_replace('/[^a-z0-9]+/', '-', strtolower($name)), '-');
     if ($baseSlug === '') {
@@ -3437,6 +3915,7 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
         'active' => true,
         'createdAt' => gmdate('c'),
         'agentKey' => bin2hex(random_bytes(24)),
+        'ownerAuth' => $ownerPass !== '' ? hashPasscodeRecord($ownerPass) : null,
         'settings' => mergeSettings([
             'shopName' => $name,
             'shopTagline' => substr(trim((string) ($body['shopTagline'] ?? $def['shopTagline'])), 0, 120),
@@ -3448,6 +3927,7 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
             'payment' => array_merge($def['payment'], [
                 'upiId' => substr(trim((string) ($body['upiId'] ?? 'printflow@upi')), 0, 80),
                 'upiPayeeName' => substr(trim((string) ($body['upiPayeeName'] ?? $name)), 0, 80),
+                'commissionPercent' => min(50.0, max(0.0, round((float) ($body['commissionPercent'] ?? 0), 2))),
             ]),
             'printers' => array_merge($def['printers'], [
                 'bwPrinterName' => substr(trim((string) ($body['bwPrinterName'] ?? $def['printers']['bwPrinterName'])), 0, 80),
@@ -3463,10 +3943,50 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
     sendJson(['shop' => maskShopForAdmin($newShop)], 201);
 }
 
-if (preg_match('#^/api/admin/shops/([^/]+)/rotate-agent-key$#', $route, $m) && $method === 'POST') {
-    requireAdmin();
+if (preg_match('#^/api/admin/shops/([^/]+)/owner-password$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    $targetIdx = -1;
     foreach ($state['shops'] as $idx => $s) {
         if (($s['id'] ?? '') === $m[1]) {
+            $targetIdx = $idx;
+            break;
+        }
+    }
+    if ($targetIdx < 0) {
+        sendJson(['error' => 'Shop not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && $state['shops'][$targetIdx]['id'] !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied. You can only change your own shop password.'], 403);
+    }
+    $body = getJsonBody();
+    if (($session['role'] ?? '') === 'super_admin' && !empty($body['remove'])) {
+        $state['shops'][$targetIdx]['ownerAuth'] = null;
+        saveState($pdo, $state);
+        sendJson(['ok' => true, 'shop' => maskShopForAdmin($state['shops'][$targetIdx])]);
+    }
+    if (($session['role'] ?? '') === 'shop_owner') {
+        $curPass = trim((string) ($body['currentPassword'] ?? ''));
+        $curAuth = is_array($state['shops'][$targetIdx]['ownerAuth'] ?? null) ? $state['shops'][$targetIdx]['ownerAuth'] : null;
+        if ($curPass === '' || !verifyHashRecordPhp($curPass, $curAuth)) {
+            sendJson(['error' => 'Current shop owner password is incorrect.'], 401);
+        }
+    }
+    $newPass = trim((string) ($body['newPassword'] ?? ''));
+    if (strlen($newPass) < 4 || strlen($newPass) > 64) {
+        sendJson(['error' => 'Shop owner password must be 4–64 characters.'], 400);
+    }
+    $state['shops'][$targetIdx]['ownerAuth'] = hashPasscodeRecord($newPass);
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'shop' => maskShopForAdmin($state['shops'][$targetIdx])]);
+}
+
+if (preg_match('#^/api/admin/shops/([^/]+)/rotate-agent-key$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    foreach ($state['shops'] as $idx => $s) {
+        if (($s['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && ($s['id'] ?? '') !== ($session['shopId'] ?? '')) {
+                sendJson(['error' => 'Access denied for another shop.'], 403);
+            }
             $state['shops'][$idx]['agentKey'] = bin2hex(random_bytes(24));
             saveState($pdo, $state);
             sendJson(['shop' => maskShopForAdmin($state['shops'][$idx])]);
@@ -3476,7 +3996,7 @@ if (preg_match('#^/api/admin/shops/([^/]+)/rotate-agent-key$#', $route, $m) && $
 }
 
 if (preg_match('#^/api/admin/shops/([^/]+)/toggle$#', $route, $m) && $method === 'PATCH') {
-    requireAdmin();
+    requireSuperAdmin();
     $activeCount = count(array_filter($state['shops'], static fn($s) => !empty($s['active'])));
     foreach ($state['shops'] as $idx => $s) {
         if (($s['id'] ?? '') === $m[1]) {
@@ -3492,7 +4012,7 @@ if (preg_match('#^/api/admin/shops/([^/]+)/toggle$#', $route, $m) && $method ===
 }
 
 if (preg_match('#^/api/admin/shops/([^/]+)$#', $route, $m) && $method === 'DELETE') {
-    requireAdmin();
+    requireSuperAdmin();
     if (count($state['shops']) <= 1) {
         sendJson(['error' => 'Cannot delete the only remaining shop.'], 400);
     }
@@ -3506,9 +4026,9 @@ if (preg_match('#^/api/admin/shops/([^/]+)$#', $route, $m) && $method === 'DELET
     sendJson(['error' => 'Shop not found.'], 404);
 }
 
-// 22. Admin Job Actions & Delete
+// 22. Admin Job Actions & Delete (Role-Scoped)
 if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
     $jobIdx = -1;
     foreach ($state['jobs'] as $idx => $j) {
         if (($j['id'] ?? '') === $m[1]) {
@@ -3518,6 +4038,9 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
     }
     if ($jobIdx < 0) {
         sendJson(['error' => 'Job not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jobIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
     }
     $body = getJsonBody();
     $action = (string) ($body['action'] ?? '');
@@ -3579,7 +4102,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         $wasCompleted = (($state['jobs'][$jobIdx]['printStatus'] ?? '') === 'completed');
         $state['jobs'][$jobIdx]['printStatus'] = $nextStatus;
         if ($nextStatus === 'queued') {
-            $pcOnline = isPcAgentOnline($shop);
+            $pcOnline = isShopPcAgentOnlinePhp($shop);
             $paid = (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid');
             $state['jobs'][$jobIdx]['dispatchStage'] = $pcOnline
                 ? 'waiting_for_pc'
@@ -3629,14 +4152,15 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
     sendJson(['job' => $state['jobs'][$jobIdx]]);
 }
 
-// 22b. Admin / Shop Owner Free Print Portal
+// 22b. Admin / Shop Owner Free Print Portal (Role-Scoped)
 if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_POST['shopId'] ?? ''));
     if (empty($_FILES['file']) || ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
         sendJson(['error' => 'Please select a document or image file to print.'], 400);
     }
     $file = $_FILES['file'];
-    $shop = resolveShop($state, (string) ($_POST['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $settings = $shop['settings'];
     $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
     if ((int) $file['size'] > $maxBytes) {
@@ -3719,6 +4243,9 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
     ];
 
     array_unshift($state['jobs'], $job);
+    if ($custPhone !== '') {
+        linkCustomerPhoneToShopPhp($state, $custPhone, (string) $shop['id']);
+    }
     if ((string) ($_POST['autoDispatch'] ?? 'true') !== 'false') {
         completeAutoPrintPhp($state, 0);
     }
@@ -3727,9 +4254,12 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
 }
 
 if (preg_match('#^/api/admin/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE') {
-    requireAdmin();
+    $session = requireAdmin();
     foreach ($state['jobs'] as $idx => $j) {
         if (($j['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && ($j['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+                sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
+            }
             $removed = $j;
             array_splice($state['jobs'], $idx, 1);
             saveState($pdo, $state);
@@ -3752,11 +4282,12 @@ if (preg_match('#^/api/admin/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE
     sendJson(['error' => 'Job not found.'], 404);
 }
 
-// 23. Admin Settings Save
+// 23. Admin Settings Save (Main Admin & Shop-Owner-Safe)
 if ($route === '/api/admin/settings' && $method === 'PUT') {
-    requireAdmin();
+    $session = requireAdmin();
     $body = getJsonBody();
-    $shop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $curr = $shop['settings'];
     $bp = is_array($body['pricing'] ?? null) ? $body['pricing'] : [];
     $bpay = is_array($body['payment'] ?? null) ? $body['payment'] : [];
@@ -3767,6 +4298,10 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
 
     $gwRaw = (string) ($bpay['activeGateway'] ?? $curr['payment']['activeGateway']);
     $activeGateway = in_array($gwRaw, ['cashfree', 'razorpay', 'phonepe', 'paytm'], true) ? $gwRaw : 'upi_qr';
+
+    $nextCommPct = (($session['role'] ?? '') === 'super_admin')
+        ? min(50.0, max(0.0, round((float) ($bpay['commissionPercent'] ?? $curr['payment']['commissionPercent'] ?? 0), 2)))
+        : (float) ($curr['payment']['commissionPercent'] ?? 0);
 
     $updated = [
         'shopName' => (!empty($body['shopName']) && trim((string) $body['shopName']) !== '') ? substr(trim((string) $body['shopName']), 0, 80) : $curr['shopName'],
@@ -3785,7 +4320,7 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'upiId' => (!empty($bpay['upiId']) && trim((string) $bpay['upiId']) !== '') ? substr(trim((string) $bpay['upiId']), 0, 80) : $curr['payment']['upiId'],
             'upiPayeeName' => (!empty($bpay['upiPayeeName']) && trim((string) $bpay['upiPayeeName']) !== '') ? substr(trim((string) $bpay['upiPayeeName']), 0, 80) : $curr['payment']['upiPayeeName'],
             'upiQrEnabled' => array_key_exists('upiQrEnabled', $bpay) ? (bool) $bpay['upiQrEnabled'] : (array_key_exists('upiQrEnabled', $curr['payment']) ? (bool) $curr['payment']['upiQrEnabled'] : true),
-            'commissionPercent' => min(50.0, max(0.0, round((float) ($bpay['commissionPercent'] ?? $curr['payment']['commissionPercent'] ?? 0), 2))),
+            'commissionPercent' => $nextCommPct,
             'autoPrintOnPayment' => (bool) ($bpay['autoPrintOnPayment'] ?? $curr['payment']['autoPrintOnPayment']),
             'sandboxInstantPayEnabled' => (bool) ($bpay['sandboxInstantPayEnabled'] ?? $curr['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => $activeGateway,
@@ -3840,32 +4375,34 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'earnMode' => in_array((string) ($bloy['earnMode'] ?? ''), ['per_page', 'per_job'], true) ? (string) $bloy['earnMode'] : 'per_rupee',
             'earnRate' => max(0, min(1000, (float) ($bloy['earnRate'] ?? $curr['loyalty']['earnRate']))),
         ],
-        'adsense' => (static function () use ($body, $curr): array {
-            $bad = is_array($body['adsense'] ?? null) ? $body['adsense'] : ($curr['adsense'] ?? []);
-            $pubId = substr(trim((string) ($bad['publisherId'] ?? '')), 0, 32);
-            $topSlot = substr(trim((string) ($bad['topBannerSlotId'] ?? '')), 0, 24);
-            $botSlot = substr(trim((string) ($bad['bottomBannerSlotId'] ?? '')), 0, 24);
-            $enabled = !empty($bad['enabled']);
-            $fmt = in_array((string) ($bad['adFormat'] ?? ''), ['horizontal', 'rectangle'], true)
-                ? (string) $bad['adFormat']
-                : 'auto';
-            if ($pubId !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $pubId)) {
-                sendJson(['error' => 'Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX).'], 400);
-            }
-            if ($enabled && $pubId === '') {
-                sendJson(['error' => 'Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense.'], 400);
-            }
-            if (($topSlot !== '' && !preg_match('/^\d{6,20}$/', $topSlot)) || ($botSlot !== '' && !preg_match('/^\d{6,20}$/', $botSlot))) {
-                sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
-            }
-            return [
-                'enabled' => $enabled,
-                'publisherId' => $pubId,
-                'topBannerSlotId' => $topSlot,
-                'bottomBannerSlotId' => $botSlot,
-                'adFormat' => $fmt,
-            ];
-        })(),
+        'adsense' => (($session['role'] ?? '') === 'super_admin')
+            ? (static function () use ($body, $curr): array {
+                $bad = is_array($body['adsense'] ?? null) ? $body['adsense'] : ($curr['adsense'] ?? []);
+                $pubId = substr(trim((string) ($bad['publisherId'] ?? '')), 0, 32);
+                $topSlot = substr(trim((string) ($bad['topBannerSlotId'] ?? '')), 0, 24);
+                $botSlot = substr(trim((string) ($bad['bottomBannerSlotId'] ?? '')), 0, 24);
+                $enabled = !empty($bad['enabled']);
+                $fmt = in_array((string) ($bad['adFormat'] ?? ''), ['horizontal', 'rectangle'], true)
+                    ? (string) $bad['adFormat']
+                    : 'auto';
+                if ($pubId !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $pubId)) {
+                    sendJson(['error' => 'Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX).'], 400);
+                }
+                if ($enabled && $pubId === '') {
+                    sendJson(['error' => 'Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense.'], 400);
+                }
+                if (($topSlot !== '' && !preg_match('/^\d{6,20}$/', $topSlot)) || ($botSlot !== '' && !preg_match('/^\d{6,20}$/', $botSlot))) {
+                    sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
+                }
+                return [
+                    'enabled' => $enabled,
+                    'publisherId' => $pubId,
+                    'topBannerSlotId' => $topSlot,
+                    'bottomBannerSlotId' => $botSlot,
+                    'adFormat' => $fmt,
+                ];
+            })()
+            : $curr['adsense'],
     ];
 
     foreach ($state['shops'] as $idx => $s) {
@@ -3881,8 +4418,9 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
 
 // 24. Admin Printers Detection / Register / Probe / LAN Scan
 if ($route === '/api/admin/printers/system' && $method === 'GET') {
-    requireAdmin();
-    $shop = resolveShop($state, (string) ($_GET['shopId'] ?? ''));
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $agentPrinters = is_array($shop['reportedPrinters'] ?? null) ? $shop['reportedPrinters'] : [];
     $regPrinters = is_array($shop['registeredPrinters'] ?? null) ? $shop['registeredPrinters'] : [];
     $combined = [];
@@ -3910,9 +4448,10 @@ if ($route === '/api/admin/printers/system' && $method === 'GET') {
 }
 
 if ($route === '/api/admin/printers/register' && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
     $body = getJsonBody();
-    $shop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $name = substr(trim((string) ($body['name'] ?? '')), 0, 120);
     if ($name === '') {
         sendJson(['error' => 'Printer name is required.'], 400);
@@ -3976,9 +4515,10 @@ if ($route === '/api/admin/printers/register' && $method === 'POST') {
 }
 
 if ($route === '/api/admin/printers/register' && $method === 'DELETE') {
-    requireAdmin();
+    $session = requireAdmin();
     $body = getJsonBody();
-    $shop = resolveShop($state, (string) ($_GET['shopId'] ?? $body['shopId'] ?? ''));
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? $body['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $name = strtolower(trim((string) ($_GET['name'] ?? $body['name'] ?? '')));
     if ($name === '') {
         sendJson(['error' => 'Printer name is required.'], 400);
@@ -4059,9 +4599,10 @@ if ($route === '/api/admin/printers/scan-lan' && $method === 'POST') {
 }
 
 if ($route === '/api/admin/printers/test-print' && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
     $body = getJsonBody();
-    $shop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $target = trim((string) ($body['endpoint'] ?? $shop['settings']['printers']['ippEndpoint'] ?? ''));
     if ($target === '') {
         sendJson([
@@ -4097,9 +4638,10 @@ if ($route === '/api/admin/printers/test-print' && $method === 'POST') {
 
 // 25. Admin Test Payment Gateways
 if ($route === '/api/admin/gateways/test' && $method === 'POST') {
-    requireAdmin();
+    $session = requireAdmin();
     $body = getJsonBody();
-    $shop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $payCfg = $shop['settings']['payment'];
     $gw = (string) ($body['gateway'] ?? 'cashfree');
     $env = in_array((string) ($body['environment'] ?? ''), ['production', 'sandbox'], true)
@@ -4178,8 +4720,9 @@ if ($route === '/api/admin/integration-status' && $method === 'GET') {
 
 // 27. Download Windows Client (.ps1 or 1-click pickup .cmd)
 if ($route === '/api/admin/clients/windows' && $method === 'GET') {
-    requireAdmin();
-    $shop = resolveShop($state, (string) ($_GET['shopId'] ?? ''));
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $baseUrl = resolveClientServerUrl((string) ($_GET['serverUrl'] ?? ''), getAppBaseUrl());
     $mode = (string) ($_GET['mode'] ?? 'installer');
 
@@ -4297,9 +4840,10 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
 
 // 28. Download Android Client
 if ($route === '/api/admin/clients/android' && $method === 'GET') {
-    requireAdmin();
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
     $fileType = (string) ($_GET['file'] ?? 'activity');
-    $shop = resolveShop($state, (string) ($_GET['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $shopUrl = getAppBaseUrl() . '/?shop=' . urlencode((string) $shop['slug']);
 
     if ($fileType === 'manifest') {
@@ -4334,9 +4878,9 @@ if ($route === '/api/admin/clients/android' && $method === 'GET') {
     exit;
 }
 
-// 29. cPanel Package ZIP export (if ZipArchive is available in PHP)
+// 29. cPanel Package ZIP export (Main Admin Only)
 if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
-    requireAdmin();
+    requireSuperAdmin();
     if (!class_exists('ZipArchive')) {
         sendJson(['error' => 'PHP ZipArchive extension is not enabled on this server.'], 501);
     }
@@ -4367,7 +4911,7 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
     $zip->addFile(BASE_DIR . '/api/index.php', 'api/index.php');
     $addDir(BASE_DIR . '/windows-client', 'windows-client');
     $addDir(BASE_DIR . '/android-client', 'android-client');
-    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]\n  RewriteRule ^admin/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
+    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]\n  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^support/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
     $zip->close();
     header('Content-Type: application/zip');
     header('Content-Length: ' . filesize($tmpZip));

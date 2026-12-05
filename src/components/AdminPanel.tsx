@@ -8,10 +8,13 @@ import {
   Cable,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   Download,
+  ExternalLink,
   FileText,
+  IndianRupee,
   KeyRound,
   Laptop,
   Loader2,
@@ -33,8 +36,10 @@ import {
   Trash2,
   Upload,
   Usb,
+  Users,
   Volume2,
   VolumeX,
+  Wallet,
   Wifi,
   X,
   XCircle,
@@ -56,12 +61,16 @@ const AdminStatsView = lazy(() =>
   import('./AdminStats').then((mod) => ({ default: mod.AdminStats }))
 );
 import type {
+  AdminCustomerSummary,
+  AdminRole,
   AuthStatus,
   BusinessSettings,
+  CommissionOverviewResponse,
   GatewayEnvironment,
   IntegrationStatus,
   Language,
   PaymentGatewayProvider,
+  PlatformCommissionSettings,
   PrinterConnectionType,
   PrintJob,
   ShopConfig,
@@ -114,13 +123,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const [token, setToken] = useState<string>('');
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authRole, setAuthRole] = useState<AdminRole>('super_admin');
+  const [scopedShopId, setScopedShopId] = useState<string | null>(null);
+  const [loginMode, setLoginMode] = useState<AdminRole>('super_admin');
+  const [loginShopId, setLoginShopId] = useState<string>('');
   const [passcodeInput, setPasscodeInput] = useState('');
+  const [currentPasscodeInput, setCurrentPasscodeInput] = useState('');
   const [newPasscodeInput, setNewPasscodeInput] = useState('');
+  const [passcodeChangeError, setPasscodeChangeError] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
   const [activeSubTab, setActiveSubTab] = useState<
-    'queue' | 'portal' | 'stats' | 'shops' | 'settings' | 'clients' | 'integrations'
+    | 'queue'
+    | 'portal'
+    | 'stats'
+    | 'customers'
+    | 'commission'
+    | 'shops'
+    | 'settings'
+    | 'clients'
+    | 'integrations'
   >('queue');
 
   const [shops, setShops] = useState<ShopConfig[]>([]);
@@ -137,6 +160,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const settingsDirtyRef = useRef<boolean>(false);
   const [hasUnsavedSettings, setHasUnsavedSettings] = useState<boolean>(false);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
+
+  // Shop-Scoped Customers State
+  const [customers, setCustomers] = useState<AdminCustomerSummary[]>([]);
+  const [customersLoading, setCustomersLoading] = useState(false);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customersError, setCustomersError] = useState('');
+
+  // Commission Ledger & Settlement State
+  const [commissionOverview, setCommissionOverview] = useState<CommissionOverviewResponse | null>(null);
+  const [commissionLoading, setCommissionLoading] = useState(false);
+  const [commUpiForm, setCommUpiForm] = useState<PlatformCommissionSettings>({
+    adminCommissionUpiId: '',
+    adminCommissionPayeeName: 'PrintFlow Platform Admin',
+    commissionNote: '',
+  });
+  const commFormSyncedRef = useRef(false);
+  const [commSettingsSaving, setCommSettingsSaving] = useState(false);
+  const [payoutShopId, setPayoutShopId] = useState('');
+  const [payoutAmount, setPayoutAmount] = useState('');
+  const [payoutUtr, setPayoutUtr] = useState('');
+  const [payoutNote, setPayoutNote] = useState('');
+  const [payoutSubmitting, setPayoutSubmitting] = useState(false);
+  const [commAdminUpiQrDataUrl, setCommAdminUpiQrDataUrl] = useState('');
+  const [commMessage, setCommMessage] = useState('');
+  const [commError, setCommError] = useState('');
 
   const [filterStatus, setFilterStatus] = useState<JobStatusFilter>('all');
   const [filterFileType, setFilterFileType] = useState<FileTypeFilter>('all');
@@ -160,7 +208,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }, []);
 
-  // New Shop Creation State
+  // New Shop Creation & Owner Password State (Main Admin Only)
   const [newShopName, setNewShopName] = useState('');
   const [newShopAddress, setNewShopAddress] = useState('');
   const [newShopUpiId, setNewShopUpiId] = useState('');
@@ -168,8 +216,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [newShopWa, setNewShopWa] = useState('+91');
   const [newShopBwRate, setNewShopBwRate] = useState('2');
   const [newShopColorRate, setNewShopColorRate] = useState('10');
+  const [newShopCommissionPercent, setNewShopCommissionPercent] = useState('10');
+  const [newShopOwnerPassword, setNewShopOwnerPassword] = useState('');
   const [creatingShop, setCreatingShop] = useState(false);
   const [shopError, setShopError] = useState('');
+  const [shopOwnerPasswordDrafts, setShopOwnerPasswordDrafts] = useState<Record<string, string>>({});
+  const [updatingOwnerPasswordShopId, setUpdatingOwnerPasswordShopId] = useState<string | null>(null);
+  const [shopOwnerPasswordNotice, setShopOwnerPasswordNotice] = useState<{
+    shopId: string;
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   // QR previews for Multi-Shop & Android Client
   const [shopQrMap, setShopQrMap] = useState<Record<string, { counter: string; wa: string }>>({});
@@ -307,8 +364,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (res.ok) {
         const data = (await res.json()) as AuthStatus;
         setAuthStatus(data);
+        if (Array.isArray(data.shops) && data.shops.length > 0) {
+          setLoginShopId((prev) =>
+            prev && data.shops?.some((s) => s.id === prev) ? prev : data.shops![0].id
+          );
+        }
+        if (data.authenticated && data.role) {
+          setAuthRole(data.role);
+          setScopedShopId(data.role === 'shop_owner' ? data.shopId || null : null);
+        }
         if (!data.authenticated && currentToken) {
           setToken('');
+          setAuthRole('super_admin');
+          setScopedShopId(null);
         }
       }
     } catch {
@@ -319,7 +387,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const fetchAdminData = useCallback(
     async (activeToken: string, queueFilterShopId?: string, forceSyncSettings = false) => {
       if (!activeToken) return;
-      const scope = queueFilterShopId || selectedShopId || 'all';
+      const scope =
+        authRole === 'shop_owner' && scopedShopId
+          ? scopedShopId
+          : queueFilterShopId || selectedShopId || 'all';
       try {
         const [jobsRes, intRes] = await Promise.all([
           fetch(apiUrl(`/api/admin/jobs?shopId=${encodeURIComponent(scope)}`), {
@@ -331,6 +402,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         ]);
         if (jobsRes.status === 401) {
           setToken('');
+          setAuthRole('super_admin');
+          setScopedShopId(null);
           setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
           return;
         }
@@ -338,6 +411,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           const data = await jobsRes.json();
           const loadedJobs = (data.jobs || []) as PrintJob[];
           const loadedShops = (data.shops || []) as ShopConfig[];
+          const serverRole: AdminRole = data.role === 'shop_owner' ? 'shop_owner' : 'super_admin';
+          const serverScopedId: string | null =
+            serverRole === 'shop_owner'
+              ? data.scopedShopId || loadedShops[0]?.id || null
+              : null;
+          setAuthRole(serverRole);
+          setScopedShopId(serverScopedId);
+          if (serverRole === 'shop_owner' && serverScopedId) {
+            setSelectedShopId(serverScopedId);
+            setPortalShopId(serverScopedId);
+            setActiveSubTab((prev) => (prev === 'shops' ? 'queue' : prev));
+          }
           setJobs(loadedJobs);
           setShops(loadedShops);
           setStats(data.stats || null);
@@ -381,7 +466,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           }
 
           const targetEditId =
-            editingShopId && loadedShops.some((s) => s.id === editingShopId)
+            serverRole === 'shop_owner' && serverScopedId
+              ? serverScopedId
+              : editingShopId && loadedShops.some((s) => s.id === editingShopId)
               ? editingShopId
               : loadedShops[0]?.id || '';
           setEditingShopId((prev) => (prev === targetEditId ? prev : targetEditId));
@@ -403,7 +490,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         // Ignore transient network error
       }
     },
-    [selectedShopId, editingShopId, playPaymentChime, setSettings]
+    [authRole, scopedShopId, selectedShopId, editingShopId, playPaymentChime, setSettings]
+  );
+
+  const fetchCustomers = useCallback(
+    async (activeToken: string, shopScope?: string) => {
+      if (!activeToken) return;
+      const scope =
+        authRole === 'shop_owner' && scopedShopId
+          ? scopedShopId
+          : shopScope || selectedShopId || 'all';
+      setCustomersLoading(true);
+      setCustomersError('');
+      try {
+        const res = await fetch(
+          apiUrl(`/api/admin/customers?shopId=${encodeURIComponent(scope)}`),
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setCustomersError(data.error || 'Could not load shop customers.');
+          return;
+        }
+        const data = (await res.json()) as { customers?: AdminCustomerSummary[] };
+        setCustomers(Array.isArray(data.customers) ? data.customers : []);
+      } catch {
+        setCustomersError('Network error while loading customers.');
+      } finally {
+        setCustomersLoading(false);
+      }
+    },
+    [authRole, scopedShopId, selectedShopId]
+  );
+
+  const fetchCommissionOverview = useCallback(
+    async (activeToken: string, forceSyncForm = false) => {
+      if (!activeToken) return;
+      setCommissionLoading(true);
+      try {
+        const res = await fetch(apiUrl('/api/admin/commission'), {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as CommissionOverviewResponse;
+        setCommissionOverview(data);
+        if (!commFormSyncedRef.current || forceSyncForm) {
+          commFormSyncedRef.current = true;
+          setCommUpiForm({
+            adminCommissionUpiId: data.platformSettings?.adminCommissionUpiId || '',
+            adminCommissionPayeeName:
+              data.platformSettings?.adminCommissionPayeeName || 'PrintFlow Platform Admin',
+            commissionNote: data.platformSettings?.commissionNote || '',
+          });
+        }
+        const firstLedger = data.shops?.[0];
+        if (firstLedger) {
+          setPayoutShopId((prev) =>
+            prev && data.shops.some((l) => l.shopId === prev) ? prev : firstLedger.shopId
+          );
+          if (firstLedger.pendingDue > 0) {
+            setPayoutAmount((prev) => (prev ? prev : String(firstLedger.pendingDue.toFixed(2))));
+          }
+        }
+      } catch {
+        // Ignore transient network error
+      } finally {
+        setCommissionLoading(false);
+      }
+    },
+    []
   );
 
   const fetchSystemPrinters = useCallback(
@@ -450,6 +605,51 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       void fetchAdminData(token, selectedShopId);
     }
   }, [token, authStatus?.authenticated, liveEventCounter, selectedShopId, fetchAdminData]);
+
+  useEffect(() => {
+    if (token && authStatus?.authenticated && activeSubTab === 'customers') {
+      void fetchCustomers(token, selectedShopId);
+    }
+  }, [token, authStatus?.authenticated, activeSubTab, selectedShopId, liveEventCounter, fetchCustomers]);
+
+  useEffect(() => {
+    if (token && authStatus?.authenticated && activeSubTab === 'commission') {
+      void fetchCommissionOverview(token, false);
+    }
+  }, [token, authStatus?.authenticated, activeSubTab, liveEventCounter, fetchCommissionOverview]);
+
+  // Generate UPI QR for Shop Owner / Admin Commission Payment
+  useEffect(() => {
+    const upiId = commissionOverview?.platformSettings?.adminCommissionUpiId?.trim() || '';
+    if (!upiId || activeSubTab !== 'commission') {
+      setCommAdminUpiQrDataUrl('');
+      return;
+    }
+    const targetLedger =
+      commissionOverview?.shops.find((l) => l.shopId === (payoutShopId || scopedShopId)) ||
+      commissionOverview?.shops[0];
+    const payeeName =
+      commissionOverview?.platformSettings?.adminCommissionPayeeName?.trim() || 'PrintFlow Admin';
+    const numericAmt = Number(payoutAmount) > 0 ? Number(payoutAmount) : targetLedger?.pendingDue || 0;
+    const amtParam = numericAmt > 0 ? `&am=${numericAmt.toFixed(2)}` : '';
+    const tn = targetLedger
+      ? `Commission ${targetLedger.shopName.slice(0, 20)}`
+      : 'PrintFlow Commission';
+    const upiUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(
+      payeeName
+    )}${amtParam}&cu=INR&tn=${encodeURIComponent(tn)}`;
+    let cancelled = false;
+    void generateQrDataUrl(upiUri)
+      .then((url) => {
+        if (!cancelled) setCommAdminUpiQrDataUrl(url || '');
+      })
+      .catch(() => {
+        if (!cancelled) setCommAdminUpiQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [commissionOverview, payoutShopId, payoutAmount, scopedShopId, activeSubTab]);
 
   // Live 3s poll while admin is signed in (keeps PC Agent status & queue fresh on both Node & Shared PHP)
   useEffect(() => {
@@ -519,25 +719,55 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setAuthError('');
     setAuthLoading(true);
     try {
-      const endpoint = authStatus?.configured ? '/api/auth/login' : '/api/auth/setup';
+      const isFirstRun = !authStatus?.configured && !authStatus?.envControlled;
+      const endpoint = isFirstRun ? '/api/auth/setup' : '/api/auth/login';
+      const bodyPayload = isFirstRun
+        ? { passcode: passcodeInput }
+        : loginMode === 'shop_owner'
+        ? { passcode: passcodeInput, shopId: loginShopId }
+        : { passcode: passcodeInput };
       const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await res.json();
       if (!res.ok) {
         setAuthError(data.error || 'Authentication failed');
         return;
       }
+      const nextRole: AdminRole = data.role === 'shop_owner' ? 'shop_owner' : 'super_admin';
+      const nextShopScope: string | null =
+        nextRole === 'shop_owner' ? data.shopId || loginShopId || null : null;
+
+      setAuthRole(nextRole);
+      setScopedShopId(nextShopScope);
       setToken(data.token);
       setPasscodeInput('');
-      setAuthStatus({
+      setCurrentPasscodeInput('');
+      setPasscodeChangeError('');
+      commFormSyncedRef.current = false;
+
+      if (nextRole === 'shop_owner' && nextShopScope) {
+        setSelectedShopId(nextShopScope);
+        setEditingShopId(nextShopScope);
+        setPortalShopId(nextShopScope);
+        setPayoutShopId(nextShopScope);
+        setActiveSubTab((prev) => (prev === 'shops' ? 'queue' : prev));
+      } else {
+        setSelectedShopId('all');
+      }
+
+      setAuthStatus((prev) => ({
         configured: true,
-        envControlled: Boolean(authStatus?.envControlled),
+        envControlled: Boolean(prev?.envControlled),
         authenticated: true,
-      });
-      await fetchAdminData(data.token);
+        role: nextRole,
+        shopId: nextShopScope,
+        shopName: data.shopName || null,
+        shops: prev?.shops,
+      }));
+      await fetchAdminData(data.token, nextShopScope || 'all', true);
     } catch {
       setAuthError('Unable to reach server.');
     } finally {
@@ -565,6 +795,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           whatsappNumber: newShopWa,
           bwPerPage: Number(newShopBwRate) || 2,
           colorPerPage: Number(newShopColorRate) || 10,
+          commissionPercent: Math.min(50, Math.max(0, Number(newShopCommissionPercent) || 0)),
+          ownerPassword: newShopOwnerPassword.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -577,10 +809,203 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setNewShopUpiId('');
       setNewShopPayee('');
       setNewShopWa('+91');
+      setNewShopOwnerPassword('');
       onSettingsUpdated();
       await fetchAdminData(token, selectedShopId);
+      await fetchAuthStatus(token);
     } finally {
       setCreatingShop(false);
+    }
+  }
+
+  async function handleUpdateShopOwnerPassword(shopId: string, remove = false) {
+    if (!token) return;
+    const draft = (shopOwnerPasswordDrafts[shopId] || '').trim();
+    if (!remove && draft.length < 4) {
+      setShopOwnerPasswordNotice({
+        shopId,
+        ok: false,
+        text: lang === 'hi' ? 'कम से कम 4 अक्षर का पासवर्ड डालें।' : 'Password must be at least 4 characters.',
+      });
+      return;
+    }
+    setUpdatingOwnerPasswordShopId(shopId);
+    setShopOwnerPasswordNotice(null);
+    try {
+      const res = await fetch(apiUrl(`/api/admin/shops/${shopId}/owner-password`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(remove ? { remove: true } : { newPassword: draft }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setShopOwnerPasswordNotice({
+          shopId,
+          ok: false,
+          text: data.error || 'Failed to update shop owner password.',
+        });
+        return;
+      }
+      setShopOwnerPasswordDrafts((prev) => ({ ...prev, [shopId]: '' }));
+      setShopOwnerPasswordNotice({
+        shopId,
+        ok: true,
+        text: remove
+          ? lang === 'hi'
+            ? 'शॉप ओनर पासवर्ड हटाया गया।'
+            : 'Shop owner password removed.'
+          : lang === 'hi'
+          ? 'शॉप ओनर पासवर्ड सेव हो गया।'
+          : 'Shop owner password updated.',
+      });
+      await fetchAdminData(token, selectedShopId);
+      await fetchAuthStatus(token);
+    } catch {
+      setShopOwnerPasswordNotice({
+        shopId,
+        ok: false,
+        text: 'Network error while saving password.',
+      });
+    } finally {
+      setUpdatingOwnerPasswordShopId(null);
+    }
+  }
+
+  async function handleSaveCommissionSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token) return;
+    setCommSettingsSaving(true);
+    setCommMessage('');
+    setCommError('');
+    try {
+      const res = await fetch(apiUrl('/api/admin/commission/settings'), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(commUpiForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommError(data.error || 'Could not update commission UPI settings.');
+        return;
+      }
+      setCommMessage(
+        lang === 'hi'
+          ? 'एडमिन कमीशन UPI सेटिंग्स सेव हो गईं।'
+          : 'Admin Commission UPI settings saved.'
+      );
+      await fetchCommissionOverview(token, true);
+    } catch {
+      setCommError('Network error while saving commission settings.');
+    } finally {
+      setCommSettingsSaving(false);
+    }
+  }
+
+  async function handleSubmitCommissionPayout(
+    e: React.FormEvent,
+    directOverride?: { shopId: string; amount: number }
+  ) {
+    e.preventDefault();
+    if (!token) return;
+    const targetShop = directOverride?.shopId || payoutShopId || scopedShopId || shops[0]?.id || '';
+    const amountNum = directOverride ? directOverride.amount : Number(payoutAmount);
+    if (!targetShop || !Number.isFinite(amountNum) || amountNum <= 0) {
+      setCommError(
+        lang === 'hi' ? 'कृपया सही शॉप और ₹ राशि दर्ज करें।' : 'Enter a valid shop and payout amount.'
+      );
+      return;
+    }
+    setPayoutSubmitting(true);
+    setCommMessage('');
+    setCommError('');
+    try {
+      const res = await fetch(apiUrl('/api/admin/commission/payouts'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          shopId: targetShop,
+          amount: amountNum,
+          utrNumber: directOverride ? 'DIRECT_SETTLED' : payoutUtr.trim(),
+          note: directOverride ? 'Marked directly settled by Main Admin' : payoutNote.trim(),
+          markVerified: Boolean(directOverride && authRole === 'super_admin'),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommError(data.error || 'Could not submit commission payout.');
+        return;
+      }
+      if (data.overview) {
+        setCommissionOverview(data.overview);
+      } else {
+        await fetchCommissionOverview(token, false);
+      }
+      setPayoutUtr('');
+      setPayoutNote('');
+      setPayoutAmount('');
+      setCommMessage(
+        directOverride
+          ? lang === 'hi'
+            ? 'कमीशन सेटलमेंट वेरिफ़ाई हो गया।'
+            : 'Commission settled and verified.'
+          : lang === 'hi'
+          ? 'कमीशन पेमेंट UTR सबमिट हो गया (एडमिन वेरिफिकेशन बाकी)।'
+          : 'Commission payment UTR submitted for Main Admin verification.'
+      );
+    } catch {
+      setCommError('Network error while submitting payout.');
+    } finally {
+      setPayoutSubmitting(false);
+    }
+  }
+
+  async function handleVerifyCommissionPayout(
+    payoutId: string,
+    action: 'verify' | 'reject',
+    reason = ''
+  ) {
+    if (!token) return;
+    setCommMessage('');
+    setCommError('');
+    try {
+      const res = await fetch(apiUrl(`/api/admin/commission/payouts/${payoutId}/verify`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommError(data.error || 'Could not update payout status.');
+        return;
+      }
+      if (data.overview) {
+        setCommissionOverview(data.overview);
+      } else {
+        await fetchCommissionOverview(token, false);
+      }
+      setCommMessage(
+        action === 'verify'
+          ? lang === 'hi'
+            ? 'पेमेंट स्वीकृत (Verified) हो गया।'
+            : 'Commission payout verified and applied to balance.'
+          : lang === 'hi'
+          ? 'पेमेंट अस्वीकृत (Rejected) किया गया।'
+          : 'Commission payout marked rejected.'
+      );
+    } catch {
+      setCommError('Network error while updating payout.');
     }
   }
 
@@ -607,6 +1032,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (selectedShopId === shopId) setSelectedShopId('all');
       onSettingsUpdated();
       await fetchAdminData(token, 'all');
+      await fetchAuthStatus(token);
     }
   }
 
@@ -741,18 +1167,47 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }
 
   async function handleChangePasscode() {
-    if (!token || newPasscodeInput.trim().length < 4) return;
+    setPasscodeChangeError('');
+    if (!token || newPasscodeInput.trim().length < 4) {
+      setPasscodeChangeError(
+        lang === 'hi' ? 'नया पासवर्ड कम से कम 4 अक्षर का होना चाहिए।' : 'New password must be at least 4 characters.'
+      );
+      return;
+    }
+    const payload: Record<string, string> = { newPasscode: newPasscodeInput.trim() };
+    if (authRole === 'shop_owner') {
+      if (!currentPasscodeInput.trim()) {
+        setPasscodeChangeError(
+          lang === 'hi' ? 'कृपया पुराना पासवर्ड लिखें।' : 'Please enter your current shop password.'
+        );
+        return;
+      }
+      payload.currentPasscode = currentPasscodeInput.trim();
+    }
     const res = await fetch(apiUrl('/api/auth/change-passcode'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ newPasscode: newPasscodeInput.trim() }),
+      body: JSON.stringify(payload),
     });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
       setNewPasscodeInput('');
-      setSaveNotice(lang === 'hi' ? 'एडमिन पासकोड अपडेट हो गया।' : 'Admin passcode updated.');
+      setCurrentPasscodeInput('');
+      setPasscodeChangeError('');
+      setSaveNotice(
+        authRole === 'shop_owner'
+          ? lang === 'hi'
+            ? 'शॉप ओनर पासवर्ड अपडेट हो गया।'
+            : 'Shop owner password updated.'
+          : lang === 'hi'
+          ? 'एडमिन पासकोड अपडेट हो गया।'
+          : 'Main Admin passcode updated.'
+      );
+    } else {
+      setPasscodeChangeError(data.error || 'Could not update password.');
     }
   }
 
@@ -1209,6 +1664,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   if (!token || !authStatus.authenticated) {
     const isFirstRun = !authStatus.configured && !authStatus.envControlled;
+    const authShops = authStatus.shops || [];
+    const selectedLoginShop = authShops.find((s) => s.id === loginShopId) || authShops[0] || null;
     return (
       <div className="max-w-md mx-auto py-8">
         <form
@@ -1217,23 +1674,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         >
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
-              {isFirstRun ? <KeyRound className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+              {isFirstRun ? (
+                <KeyRound className="w-5 h-5" />
+              ) : loginMode === 'shop_owner' ? (
+                <Store className="w-5 h-5" />
+              ) : (
+                <Lock className="w-5 h-5" />
+              )}
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900">
-                {isFirstRun ? t.adminSetupTitle : t.adminAuthTitle}
+                {isFirstRun
+                  ? t.adminSetupTitle
+                  : loginMode === 'shop_owner'
+                  ? lang === 'hi'
+                    ? 'शॉप ओनर लॉगिन'
+                    : 'Shop Owner Sign In'
+                  : lang === 'hi'
+                  ? 'मेन एडमिन लॉगिन'
+                  : 'Main Admin Sign In'}
               </h1>
               <p className="text-xs text-slate-500">
                 {isFirstRun
                   ? lang === 'hi'
-                    ? 'पहली बार एडमिन पैनल सुरक्षित करने के लिए एक पासकोड चुनें।'
-                    : 'Claim your shop Admin Panel by choosing an access passcode.'
+                    ? 'पहली बार मेन एडमिन पैनल सुरक्षित करने के लिए एक पासकोड चुनें।'
+                    : 'Claim your Main Admin Console by choosing a master passcode.'
+                  : loginMode === 'shop_owner'
+                  ? lang === 'hi'
+                    ? 'अपनी शॉप चुनें और शॉप ओनर पासवर्ड से लॉगिन करें।'
+                    : 'Select your shop branch and sign in with your Shop Owner password.'
                   : lang === 'hi'
-                  ? 'प्रिंट कतार, मल्टी-शॉप व बिजनेस सेटिंग्स खोलने के लिए लॉगिन करें।'
-                  : 'Sign in to manage branches, printers, rates & clients.'}
+                  ? 'सभी शॉप्स, कमीशन व पूरे सिस्टम कंट्रोल के लिए लॉगिन करें।'
+                  : 'Full access to all branches, commissions, rates & platform settings.'}
               </p>
             </div>
           </div>
+
+          {!isFirstRun && authShops.length > 0 && (
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginMode('super_admin');
+                  setAuthError('');
+                }}
+                className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  loginMode === 'super_admin'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lang === 'hi' ? 'मेन एडमिन' : 'Main Admin'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginMode('shop_owner');
+                  if (!loginShopId && authShops[0]) setLoginShopId(authShops[0].id);
+                  setAuthError('');
+                }}
+                className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  loginMode === 'shop_owner'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lang === 'hi' ? 'शॉप ओनर' : 'Shop Owner'}
+              </button>
+            </div>
+          )}
 
           {authError && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
@@ -1241,9 +1750,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
+          {!isFirstRun && loginMode === 'shop_owner' && (
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-700">
+                {lang === 'hi' ? 'अपनी शॉप चुनें' : 'Select Your Shop'}
+              </label>
+              <select
+                value={selectedLoginShop?.id || ''}
+                onChange={(e) => {
+                  setLoginShopId(e.target.value);
+                  setAuthError('');
+                }}
+                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                {authShops.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.shopName} ({s.slug})
+                  </option>
+                ))}
+              </select>
+              {selectedLoginShop && !selectedLoginShop.ownerPasswordConfigured && (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                  {lang === 'hi'
+                    ? 'इस शॉप का ओनर पासवर्ड अभी सेट नहीं है। मेन एडमिन से Multi-Shop Manager में पासवर्ड सेट करवाएं।'
+                    : 'Owner password is not configured yet for this shop. Ask Main Admin to set it in Multi-Shop Manager.'}
+                </p>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              {t.adminPasscodeLabel}
+              {loginMode === 'shop_owner' && !isFirstRun
+                ? lang === 'hi'
+                  ? 'शॉप ओनर पासवर्ड'
+                  : 'Shop Owner Password'
+                : t.adminPasscodeLabel}
             </label>
             <input
               type="password"
@@ -1251,18 +1793,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               minLength={4}
               value={passcodeInput}
               onChange={(e) => setPasscodeInput(e.target.value)}
-              placeholder={isFirstRun ? 'Min 4 characters' : 'Enter passcode'}
+              placeholder={
+                isFirstRun
+                  ? 'Min 4 characters'
+                  : loginMode === 'shop_owner'
+                  ? 'Enter your shop password'
+                  : 'Enter Main Admin passcode'
+              }
               className="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
 
           <button
             type="submit"
-            disabled={authLoading}
+            disabled={
+              authLoading ||
+              (!isFirstRun &&
+                loginMode === 'shop_owner' &&
+                Boolean(selectedLoginShop && !selectedLoginShop.ownerPasswordConfigured))
+            }
             className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
           >
             {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>{isFirstRun ? t.adminSetupBtn : t.adminLoginBtn}</span>
+            <span>
+              {isFirstRun
+                ? t.adminSetupBtn
+                : loginMode === 'shop_owner'
+                ? lang === 'hi'
+                  ? 'मेरी शॉप खोलें'
+                  : 'Sign In to My Shop'
+                : t.adminLoginBtn}
+            </span>
           </button>
 
           {onExitAdminView && (
@@ -1279,6 +1840,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     );
   }
 
+  const isSuperAdmin = authRole === 'super_admin';
+
   const filteredJobs = filterAndSortJobs(jobs, {
     statusFilter: filterStatus,
     fileTypeFilter: filterFileType,
@@ -1287,6 +1850,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   });
 
   const editingShop = shops.find((s) => s.id === editingShopId) || shops[0] || null;
+  const subTabsList = (
+    isSuperAdmin
+      ? (['queue', 'portal', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
+      : (['queue', 'portal', 'stats', 'customers', 'commission', 'settings', 'clients', 'integrations'] as const)
+  );
 
   return (
     <div className="space-y-6">
@@ -1295,20 +1863,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {/* Top Admin Header & Sub-Navigation */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            {lang === 'hi' ? 'एडमिन कंट्रोल पैनल' : 'Business Admin Console'}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+              {isSuperAdmin
+                ? lang === 'hi'
+                  ? 'मेन एडमिन कंट्रोल पैनल'
+                  : 'Main Admin Console'
+                : shops[0]?.settings.shopName ||
+                  authStatus.shopName ||
+                  (lang === 'hi' ? 'शॉप ओनर पैनल' : 'Shop Owner Console')}
+            </h1>
+            <span
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                isSuperAdmin
+                  ? 'border-blue-200 bg-blue-50 text-blue-800'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              }`}
+            >
+              {isSuperAdmin
+                ? lang === 'hi'
+                  ? 'Main Admin · सभी शॉप्स'
+                  : 'Main Admin · Full Control'
+                : lang === 'hi'
+                ? 'Shop Owner · केवल अपनी शॉप'
+                : 'Shop Owner · Isolated Access'}
+            </span>
+          </div>
           <p className="text-xs text-slate-500 mt-1">
-            {shops.length} {lang === 'hi' ? 'शॉप / ब्रांच सक्रिय' : 'Active Branches'} ·{' '}
-            {lang === 'hi'
-              ? 'मल्टी-शॉप, अलग UPI व WhatsApp, और Windows/Android क्लाइंट्स'
-              : 'Multi-shop UPI, WhatsApp & Client Installers'}
+            {isSuperAdmin
+              ? `${shops.length} ${lang === 'hi' ? 'शॉप / ब्रांच सक्रिय' : 'Active Branches'} · ${
+                  lang === 'hi'
+                    ? 'मल्टी-शॉप, कमीशन, ग्राहक व सभी सिस्टम कंट्रोल'
+                    : 'All shops, commissions, customers & system controls'
+                }`
+              : `${shops[0]?.slug || scopedShopId || ''} · ${
+                  lang === 'hi'
+                    ? 'आपकी शॉप के ऑर्डर, ग्राहक, कमीशन हिसाब व प्रिंटर सेटिंग्स'
+                    : 'Your shop queue, customers, commission ledger & printer settings'
+                }`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
-            {(['queue', 'portal', 'stats', 'shops', 'settings', 'clients', 'integrations'] as const).map((tabKey) => (
+            {subTabsList.map((tabKey) => (
               <button
                 key={tabKey}
                 type="button"
@@ -1339,7 +1937,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             type="button"
             onClick={() => {
               setToken('');
-              setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+              setAuthRole('super_admin');
+              setScopedShopId(null);
+              setJobs([]);
+              setShops([]);
+              setCustomers([]);
+              setCommissionOverview(null);
+              setStats(null);
+              setSettings(null, false);
+              settingsLoadedShopIdRef.current = '';
+              commFormSyncedRef.current = false;
+              setSelectedShopId('all');
+              setEditingShopId('');
+              setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, role: undefined, shopId: null } : prev));
             }}
             className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -1740,18 +2350,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={selectedShopId}
-                  onChange={(e) => setSelectedShopId(e.target.value)}
-                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
-                >
-                  <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
-                  {shops.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.settings.shopName}
-                    </option>
-                  ))}
-                </select>
+                {isSuperAdmin && shops.length > 1 && (
+                  <select
+                    value={selectedShopId}
+                    onChange={(e) => setSelectedShopId(e.target.value)}
+                    className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                  >
+                    <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
+                    {shops.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.settings.shopName}
+                      </option>
+                    ))}
+                  </select>
+                )}
 
                 <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
                   {([
@@ -2147,17 +2759,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   {lang === 'hi' ? 'किस शॉप / प्रिंटर से प्रिंट करें' : 'Target Shop / Printer'}
                 </label>
-                <select
-                  value={portalShopId || editingShopId || shops[0]?.id || ''}
-                  onChange={(e) => setPortalShopId(e.target.value)}
-                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900"
-                >
-                  {shops.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.settings.shopName} ({s.pcAgentOnline ? 'PC LIVE' : 'Browser/Net'})
-                    </option>
-                  ))}
-                </select>
+                {isSuperAdmin && shops.length > 1 ? (
+                  <select
+                    value={portalShopId || editingShopId || shops[0]?.id || ''}
+                    onChange={(e) => setPortalShopId(e.target.value)}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900"
+                  >
+                    {shops.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.settings.shopName} ({s.pcAgentOnline ? 'PC LIVE' : 'Browser/Net'})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="w-full min-h-[42px] rounded-lg border border-slate-200 bg-slate-50 px-3 flex items-center text-sm font-semibold text-slate-900">
+                    {shops[0]?.settings.shopName || 'Shop'} (
+                    {shops[0]?.pcAgentOnline ? 'PC LIVE' : 'Browser/Net'})
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -2425,10 +3044,726 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </Suspense>
       )}
 
-      {/* Tab 3: Admin-Only Multi-Shop Manager */}
-      {activeSubTab === 'shops' && (
+      {/* Tab 2b: Shop-Scoped Customers */}
+      {activeSubTab === 'customers' && (() => {
+        const q = customerSearch.trim().toLowerCase();
+        const filteredCustomers = customers.filter(
+          (c) =>
+            !q ||
+            c.name.toLowerCase().includes(q) ||
+            c.phone.toLowerCase().includes(q) ||
+            (c.shopName || '').toLowerCase().includes(q)
+        );
+        const registeredCount = customers.filter((c) => c.registered).length;
+        const totalCustomerSpend = customers.reduce((sum, c) => sum + c.totalSpent, 0);
+        const totalCustomerPoints = customers.reduce((sum, c) => sum + c.loyaltyPoints, 0);
+
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'इस शॉप के कुल ग्राहक' : 'Total Shop Customers'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  {customers.length}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'रजिस्टर्ड अकाउंट' : 'Registered Accounts'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-blue-700">
+                  {registeredCount}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल ग्राहक पॉइंट्स' : 'Active Loyalty Points'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-700">
+                  {totalCustomerPoints} pts
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल ग्राहक आय' : 'Total Customer Spend'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700">
+                  ₹{totalCustomerSpend.toFixed(2)}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Users className="w-5 h-5 text-blue-600" />
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      {lang === 'hi' ? 'शॉप के ग्राहक सूची' : 'Shop Customers Directory'}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      {isSuperAdmin
+                        ? lang === 'hi'
+                          ? 'हर ग्राहक केवल उसी शॉप में दिखता है जहाँ वह रजिस्टर हुआ या प्रिंट ऑर्डर दिया।'
+                          : 'Customers are scoped strictly to the shop branch where they registered or placed orders.'
+                        : lang === 'hi'
+                        ? 'केवल आपकी शॉप के ग्राहक (अन्य शॉप के ग्राहक यहाँ नहीं दिखेंगे)।'
+                        : 'Strictly scoped to your shop branch — other shops cannot see your customers.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isSuperAdmin && shops.length > 1 && (
+                    <select
+                      value={selectedShopId}
+                      onChange={(e) => setSelectedShopId(e.target.value)}
+                      className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                    >
+                      <option value="all">{lang === 'hi' ? 'सभी शॉप्स' : 'All Shops'}</option>
+                      {shops.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.settings.shopName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={customerSearch}
+                      onChange={(e) => setCustomerSearch(e.target.value)}
+                      placeholder={lang === 'hi' ? 'नाम या मोबाइल खोजें' : 'Search name or mobile'}
+                      className="min-h-[40px] rounded-lg border border-slate-300 pl-9 pr-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchCustomers(token, selectedShopId)}
+                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    aria-label="Refresh Customers"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${customersLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
+
+              {customersError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                  {customersError}
+                </div>
+              )}
+
+              {customersLoading && customers.length === 0 ? (
+                <div className="py-12 flex items-center justify-center">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                </div>
+              ) : filteredCustomers.length === 0 ? (
+                <div className="py-12 text-center text-sm text-slate-500">
+                  {lang === 'hi'
+                    ? 'इस शॉप में अभी कोई ग्राहक दर्ज नहीं है।'
+                    : 'No customers recorded for this shop yet.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500 font-semibold">
+                        <th className="py-2.5 pr-3">{lang === 'hi' ? 'ग्राहक' : 'Customer'}</th>
+                        <th className="py-2.5 pr-3">{lang === 'hi' ? 'मोबाइल नंबर' : 'Mobile'}</th>
+                        {isSuperAdmin && (
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'मुख्य शॉप' : 'Home Shop'}</th>
+                        )}
+                        <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'ऑर्डर्स' : 'Orders'}</th>
+                        <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'पॉइंट्स' : 'Points'}</th>
+                        <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'कुल खर्च' : 'Total Spend'}</th>
+                        <th className="py-2.5 text-right">{lang === 'hi' ? 'अंतिम गतिविधि' : 'Last Activity'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredCustomers.map((c) => (
+                        <tr key={`${c.shopId}-${c.phone}`} className="hover:bg-slate-50/80">
+                          <td className="py-3 pr-3">
+                            <div className="font-semibold text-slate-900">{c.name}</div>
+                            <span
+                              className={`inline-block mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                c.registered
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {c.registered
+                                ? lang === 'hi'
+                                  ? 'रजिस्टर्ड'
+                                  : 'Registered'
+                                : lang === 'hi'
+                                ? 'वॉक-इन'
+                                : 'Walk-in'}
+                            </span>
+                          </td>
+                          <td className="py-3 pr-3 font-mono text-slate-800">{c.phone}</td>
+                          {isSuperAdmin && (
+                            <td className="py-3 pr-3 text-blue-700 font-medium">
+                              {c.shopName || '-'}
+                            </td>
+                          )}
+                          <td className="py-3 pr-3 text-right font-mono tabular-nums text-slate-800">
+                            {c.paidJobs} / {c.totalJobs}
+                          </td>
+                          <td className="py-3 pr-3 text-right font-mono tabular-nums">
+                            <span className="font-semibold text-amber-700">{c.loyaltyPoints} pts</span>
+                            <span className="block text-[10px] text-slate-500">
+                              (₹{(c.loyaltyPoints / 10).toFixed(2)})
+                            </span>
+                          </td>
+                          <td className="py-3 pr-3 text-right font-mono font-semibold tabular-nums text-emerald-700">
+                            ₹{c.totalSpent.toFixed(2)}
+                          </td>
+                          <td className="py-3 text-right text-slate-500 whitespace-nowrap">
+                            {c.lastJobAt ? new Date(c.lastJobAt).toLocaleString() : '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Tab 2c: Commission Settlement & Admin UPI Ledger */}
+      {activeSubTab === 'commission' && (
+        <div className="space-y-6">
+          {/* KPI Summary Strip */}
+          {commissionOverview && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल बिक्री (Gross)' : 'Gross Sales'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  ₹{commissionOverview.totals.grossRevenue.toFixed(2)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'कुल कमीशन बना' : 'Commission Earned'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-blue-700">
+                  ₹{commissionOverview.totals.commissionEarned.toFixed(2)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <p className="text-xs text-slate-500">
+                  {lang === 'hi' ? 'एडमिन को जमा (Settled)' : 'Settled to Admin'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700">
+                  ₹{commissionOverview.totals.commissionSettled.toFixed(2)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+                <p className="text-xs text-amber-800 font-medium">
+                  {lang === 'hi' ? 'बकाया कमीशन (Due)' : 'Pending Commission Due'}
+                </p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-950">
+                  ₹{commissionOverview.totals.pendingDue.toFixed(2)}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Clear Explanation of How Admin Receives Commission */}
+          <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-5 space-y-2.5 text-xs text-slate-700">
+            <div className="flex items-center gap-2 font-bold text-sm text-blue-950">
+              <IndianRupee className="w-4 h-4 text-blue-600 shrink-0" />
+              <span>
+                {lang === 'hi'
+                  ? 'एडमिन को कमीशन कैसे मिलता है? (दो तरीके)'
+                  : 'How Platform Commission Settlement Works (2 Modes)'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 leading-relaxed">
+              <div className="rounded-xl border border-blue-200 bg-white p-3.5">
+                <p className="font-semibold text-slate-900">
+                  1. {lang === 'hi' ? 'डायरेक्ट शॉप UPI / गेटवे मोड (डिफ़ॉल्ट)' : 'Direct Shop UPI / Gateway Mode (Default)'}
+                </p>
+                <p className="mt-1 text-slate-600">
+                  {lang === 'hi'
+                    ? 'ग्राहक का पेमेंट सीधे शॉप ओनर के UPI/बैंक में जाता है। सिस्टम हर पेड ऑर्डर का कमीशन % यहाँ जोड़ता है। शॉप ओनर नीचे दिए मेन एडमिन के UPI QR पर बकाया कमीशन भेजकर UTR दर्ज करते हैं और मेन एडमिन उसे Verify करते हैं।'
+                    : 'Customer payments go directly to each shop’s UPI/bank. Each shop’s commission % is tracked automatically here; Shop Owners pay their pending due to Main Admin’s UPI QR below and submit the UTR for approval.'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-blue-200 bg-white p-3.5">
+                <p className="font-semibold text-slate-900">
+                  2. {lang === 'hi' ? 'सेंट्रल मेन एडमिन गेटवे मोड (वैकल्पिक)' : 'Central Main Admin Gateway Mode (Optional)'}
+                </p>
+                <p className="mt-1 text-slate-600">
+                  {lang === 'hi'
+                    ? 'यदि आप सभी शॉप्स में अपनी सेंट्रल Razorpay/Cashfree API Key लगाते हैं, तो सारा पेमेंट पहले आपके खाते में आएगा और आप "Shop Net" राशि शॉप ओनर को भेजकर "Mark Direct Settled" दबा सकते हैं।'
+                    : 'If you configure your central Razorpay/Cashfree keys across shops, all payments land in your account first—you retain your commission and settle Shop Net to each shop, then mark settled here.'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {commMessage && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-semibold text-emerald-800 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{commMessage}</span>
+            </div>
+          )}
+
+          {commError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-800 flex items-center gap-2">
+              <XCircle className="w-4 h-4 shrink-0" />
+              <span>{commError}</span>
+            </div>
+          )}
+
+          {commissionLoading && !commissionOverview ? (
+            <div className="py-12 flex items-center justify-center">
+              <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+            </div>
+          ) : commissionOverview ? (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {/* Main Admin: Platform Commission UPI Settings | Shop Owner: Pay Admin Commission Card */}
+                {isSuperAdmin ? (
+                  <form
+                    onSubmit={handleSaveCommissionSettings}
+                    className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-6 space-y-4"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Wallet className="w-5 h-5 text-blue-600" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          {lang === 'hi'
+                            ? 'मेन एडमिन कमीशन UPI सेटिंग'
+                            : 'Platform Commission UPI Settings'}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {lang === 'hi'
+                            ? 'सभी शॉप ओनर इसी UPI पर कमीशन ट्रांसफर करेंगे।'
+                            : 'Shop Owners scan and pay their due commission to this UPI ID.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'एडमिन कमीशन UPI ID *' : 'Admin Commission UPI ID *'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={commUpiForm.adminCommissionUpiId}
+                        onChange={(e) =>
+                          setCommUpiForm({ ...commUpiForm, adminCommissionUpiId: e.target.value })
+                        }
+                        placeholder="admin@upi"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'भुगतान प्राप्तकर्ता का नाम' : 'Admin Payee Name'}
+                      </label>
+                      <input
+                        type="text"
+                        value={commUpiForm.adminCommissionPayeeName}
+                        onChange={(e) =>
+                          setCommUpiForm({
+                            ...commUpiForm,
+                            adminCommissionPayeeName: e.target.value,
+                          })
+                        }
+                        placeholder="PrintFlow Platform Admin"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'शॉप ओनर के लिए निर्देश / नोट' : 'Settlement Instructions / Note'}
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={commUpiForm.commissionNote}
+                        onChange={(e) =>
+                          setCommUpiForm({ ...commUpiForm, commissionNote: e.target.value })
+                        }
+                        placeholder={
+                          lang === 'hi'
+                            ? 'जैसे: हर रविवार शाम तक बकाया कमीशन जमा कर दें।'
+                            : 'e.g. Settle weekly commission every Sunday before 8 PM.'
+                        }
+                        className="w-full rounded-lg border border-slate-300 p-3 text-xs"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={commSettingsSaving}
+                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                    >
+                      {commSettingsSaving ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Save className="w-4 h-4" />
+                      )}
+                      <span>
+                        {lang === 'hi' ? 'कमीशन UPI सेव करें' : 'Save Commission UPI Settings'}
+                      </span>
+                    </button>
+                  </form>
+                ) : (
+                  <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+                    <div className="flex items-center gap-2">
+                      <QrCode className="w-5 h-5 text-blue-600" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          {lang === 'hi'
+                            ? 'मेन एडमिन को कमीशन भेजें'
+                            : 'Pay Commission to Main Admin'}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {lang === 'hi'
+                            ? 'UPI से पेमेंट करके नीचे UTR नंबर दर्ज करें।'
+                            : 'Scan Admin UPI QR to pay due commission, then submit UTR below.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {commissionOverview.platformSettings.adminCommissionUpiId ? (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col sm:flex-row items-center gap-4">
+                        {commAdminUpiQrDataUrl ? (
+                          <img
+                            src={commAdminUpiQrDataUrl}
+                            alt="Admin Commission UPI QR"
+                            className="w-32 h-32 rounded-xl border border-slate-200 bg-white p-1.5 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-32 h-32 rounded-xl border border-slate-200 bg-white flex items-center justify-center shrink-0">
+                            <QrCode className="w-8 h-8 text-slate-300" />
+                          </div>
+                        )}
+                        <div className="space-y-1.5 text-xs min-w-0">
+                          <p className="font-semibold text-slate-900">
+                            {commissionOverview.platformSettings.adminCommissionPayeeName}
+                          </p>
+                          <p className="font-mono text-blue-700 font-bold break-all">
+                            {commissionOverview.platformSettings.adminCommissionUpiId}
+                          </p>
+                          {commissionOverview.platformSettings.commissionNote && (
+                            <p className="text-slate-600">
+                              {commissionOverview.platformSettings.commissionNote}
+                            </p>
+                          )}
+                          <a
+                            href={`upi://pay?pa=${encodeURIComponent(
+                              commissionOverview.platformSettings.adminCommissionUpiId
+                            )}&pn=${encodeURIComponent(
+                              commissionOverview.platformSettings.adminCommissionPayeeName ||
+                                'PrintFlow Admin'
+                            )}${
+                              (Number(payoutAmount) > 0
+                                ? Number(payoutAmount)
+                                : commissionOverview.totals.pendingDue) > 0
+                                ? `&am=${(Number(payoutAmount) > 0
+                                    ? Number(payoutAmount)
+                                    : commissionOverview.totals.pendingDue
+                                  ).toFixed(2)}`
+                                : ''
+                            }&cu=INR&tn=PrintFlowCommission`}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 mt-1"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>{lang === 'hi' ? 'UPI ऐप से पे करें' : 'Pay via UPI App'}</span>
+                          </a>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                        {lang === 'hi'
+                          ? 'मेन एडमिन ने अभी अपना कमीशन UPI ID सेट नहीं किया है। पेमेंट के लिए मेन एडमिन से संपर्क करें।'
+                          : 'Main Admin has not configured a Commission UPI ID yet. Contact Main Admin before remitting.'}
+                      </div>
+                    )}
+
+                    <form onSubmit={(e) => void handleSubmitCommissionPayout(e)} className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi' ? 'राशि (₹) *' : 'Amount Paid (₹) *'}
+                        </label>
+                        <input
+                          type="number"
+                          required
+                          min="1"
+                          step="0.01"
+                          value={payoutAmount}
+                          onChange={(e) => setPayoutAmount(e.target.value)}
+                          placeholder={
+                            commissionOverview.totals.pendingDue > 0
+                              ? commissionOverview.totals.pendingDue.toFixed(2)
+                              : '100'
+                          }
+                          className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi' ? 'UPI रेफरेंस / UTR नंबर *' : 'UPI Reference / UTR Number *'}
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={4}
+                          value={payoutUtr}
+                          onChange={(e) => setPayoutUtr(e.target.value)}
+                          placeholder="e.g. 412345678901"
+                          className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi' ? 'नोट (वैकल्पिक)' : 'Note (Optional)'}
+                        </label>
+                        <input
+                          type="text"
+                          value={payoutNote}
+                          onChange={(e) => setPayoutNote(e.target.value)}
+                          placeholder={lang === 'hi' ? 'साप्ताहिक कमीशन भुगतान' : 'Weekly commission payment'}
+                          className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={payoutSubmitting}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                      >
+                        {payoutSubmitting ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Send className="w-4 h-4" />
+                        )}
+                        <span>
+                          {lang === 'hi' ? 'कमीशन पेमेंट सबमिट करें' : 'Submit Commission UTR'}
+                        </span>
+                      </button>
+                    </form>
+                  </div>
+                )}
+
+                {/* Right Column: Per-Shop Commission Ledger */}
+                <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900">
+                        {lang === 'hi' ? 'शॉप-वार कमीशन खाता (Ledger)' : 'Shop Commission Ledger'}
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        {lang === 'hi'
+                          ? 'हर शॉप की कुल कमाई, कमीशन दर और बकाया हिसाब।'
+                          : 'Verified revenue, commission % rate, settled amounts, and current balance due.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void fetchCommissionOverview(token, false)}
+                      className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      aria-label="Refresh Commission Ledger"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${commissionLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500 font-semibold">
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'शॉप' : 'Shop'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'दर %' : 'Rate'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'बिक्री' : 'Gross'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'कमीशन' : 'Earned'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'जमा' : 'Settled'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'बकाया' : 'Due'}</th>
+                          {isSuperAdmin && <th className="py-2.5 text-right">{lang === 'hi' ? 'एक्शन' : 'Action'}</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {commissionOverview.shops.map((l) => (
+                          <tr key={l.shopId} className="hover:bg-slate-50/80">
+                            <td className="py-3 pr-3">
+                              <div className="font-semibold text-slate-900">{l.shopName}</div>
+                              <div className="text-[11px] font-mono text-slate-500">
+                                {l.shopSlug} · Net ₹{l.shopNetAmount.toFixed(2)}
+                              </div>
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono tabular-nums text-slate-700">
+                              {l.commissionPercent}%
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono tabular-nums text-slate-900">
+                              ₹{l.grossRevenue.toFixed(2)}
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                              ₹{l.commissionEarned.toFixed(2)}
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono tabular-nums text-emerald-700">
+                              ₹{l.commissionSettled.toFixed(2)}
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono font-bold tabular-nums text-amber-900">
+                              ₹{l.pendingDue.toFixed(2)}
+                            </td>
+                            {isSuperAdmin && (
+                              <td className="py-3 text-right whitespace-nowrap">
+                                {l.pendingDue > 0 ? (
+                                  <button
+                                    type="button"
+                                    disabled={payoutSubmitting}
+                                    onClick={(e) =>
+                                      void handleSubmitCommissionPayout(e, {
+                                        shopId: l.shopId,
+                                        amount: l.pendingDue,
+                                      })
+                                    }
+                                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {lang === 'hi' ? 'पूरा सेटल करें' : 'Mark Settled'}
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-emerald-700 font-semibold">
+                                    {lang === 'hi' ? 'क्लियर' : 'Cleared'}
+                                  </span>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              {/* Commission Payout History & Main Admin Verification Table */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+                <h2 className="text-base font-semibold text-slate-900">
+                  {isSuperAdmin
+                    ? lang === 'hi'
+                      ? 'शॉप कमीशन भुगतान व वेरिफिकेशन सूची'
+                      : 'Commission Settlement Requests & Verification'
+                    : lang === 'hi'
+                    ? 'मेरे कमीशन भुगतान का इतिहास'
+                    : 'My Commission Settlement History'}
+                </h2>
+
+                {commissionOverview.payouts.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-slate-500">
+                    {lang === 'hi'
+                      ? 'अभी तक कोई कमीशन भुगतान दर्ज नहीं हुआ है।'
+                      : 'No commission payouts recorded yet.'}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500 font-semibold">
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'शॉप' : 'Shop'}</th>
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'UTR / संदर्भ' : 'UTR / Reference'}</th>
+                          <th className="py-2.5 pr-3 text-right">{lang === 'hi' ? 'राशि' : 'Amount'}</th>
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'स्थिति' : 'Status'}</th>
+                          <th className="py-2.5 pr-3">{lang === 'hi' ? 'दिनांक' : 'Date'}</th>
+                          {isSuperAdmin && <th className="py-2.5 text-right">{lang === 'hi' ? 'वेरिफिकेशन' : 'Verify'}</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {commissionOverview.payouts.map((p) => (
+                          <tr key={p.id} className="hover:bg-slate-50/80">
+                            <td className="py-3 pr-3 font-semibold text-slate-900">{p.shopName}</td>
+                            <td className="py-3 pr-3">
+                              <span className="font-mono text-slate-800">{p.utrNumber || '-'}</span>
+                              {p.note && (
+                                <span className="block text-[11px] text-slate-500">{p.note}</span>
+                              )}
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono font-bold tabular-nums text-slate-900">
+                              ₹{p.amount.toFixed(2)}
+                            </td>
+                            <td className="py-3 pr-3">
+                              {p.status === 'verified' ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>{lang === 'hi' ? 'स्वीकृत (Verified)' : 'Verified'}</span>
+                                </span>
+                              ) : p.status === 'rejected' ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
+                                  <XCircle className="w-3 h-3" />
+                                  <span>{lang === 'hi' ? 'अस्वीकृत (Rejected)' : 'Rejected'}</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                                  <Clock className="w-3 h-3" />
+                                  <span>{lang === 'hi' ? 'पेंडिंग जांच' : 'Pending Verification'}</span>
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 pr-3 text-slate-500 whitespace-nowrap">
+                              {new Date(p.createdAt).toLocaleString()}
+                            </td>
+                            {isSuperAdmin && (
+                              <td className="py-3 text-right whitespace-nowrap">
+                                {p.status === 'pending_verification' ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleVerifyCommissionPayout(p.id, 'verify')}
+                                      className="rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+                                    >
+                                      {lang === 'hi' ? 'स्वीकार करें' : 'Approve'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleVerifyCommissionPayout(
+                                          p.id,
+                                          'reject',
+                                          'UTR could not be verified'
+                                        )
+                                      }
+                                      className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                                    >
+                                      {lang === 'hi' ? 'अस्वीकार' : 'Reject'}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-slate-400">
+                                    {p.verifiedAt ? new Date(p.verifiedAt).toLocaleDateString() : '-'}
+                                  </span>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* Tab 3: Main-Admin-Only Multi-Shop Manager */}
+      {activeSubTab === 'shops' && isSuperAdmin && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left: Add New Shop Form (Admin Only) */}
+          {/* Left: Add New Shop Form (Main Admin Only) */}
           <form
             onSubmit={handleCreateShop}
             className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-6 space-y-4"
@@ -2436,13 +3771,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <div className="flex items-center gap-2">
               <Store className="w-5 h-5 text-blue-600" />
               <h2 className="text-base font-semibold text-slate-900">
-                {lang === 'hi' ? 'नई शॉप / ब्रांच जोड़ें (Admin Only)' : 'Add New Shop / Branch (Admin Only)'}
+                {lang === 'hi' ? 'नई शॉप / ब्रांच जोड़ें (Main Admin Only)' : 'Add New Shop / Branch (Main Admin Only)'}
               </h2>
             </div>
             <p className="text-xs text-slate-500">
               {lang === 'hi'
-                ? 'हर शॉप का अपना अलग UPI पेमेंट QR, WhatsApp नंबर, रेट कार्ड और प्रिंटर एजेंट होगा।'
-                : 'Each branch gets its own UPI payment ID, WhatsApp number, counter QR, and Windows/Android print agent key.'}
+                ? 'हर शॉप का अपना अलग UPI पेमेंट QR, शॉप ओनर लॉगिन पासवर्ड, WhatsApp नंबर व कमीशन % होगा।'
+                : 'Each branch gets its own UPI payment ID, Shop Owner login password, WhatsApp number, and commission rate.'}
             </p>
 
             {shopError && (
@@ -2519,9 +3854,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">B&W Rate (₹)</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">B&W (₹)</label>
                   <input
                     type="number"
                     step="0.5"
@@ -2532,7 +3867,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Color Rate (₹)</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Color (₹)</label>
                   <input
                     type="number"
                     step="0.5"
@@ -2542,6 +3877,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'कमीशन %' : 'Comm %'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="50"
+                    value={newShopCommissionPercent}
+                    onChange={(e) => setNewShopCommissionPercent(e.target.value)}
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {lang === 'hi'
+                    ? 'शॉप ओनर लॉगिन पासवर्ड (वैकल्पिक, min 4 अक्षर)'
+                    : 'Shop Owner Login Password (Optional, min 4 chars)'}
+                </label>
+                <input
+                  type="password"
+                  value={newShopOwnerPassword}
+                  onChange={(e) => setNewShopOwnerPassword(e.target.value)}
+                  placeholder={lang === 'hi' ? 'शॉप ओनर के लिए पासवर्ड सेट करें' : 'Set initial password for shop owner'}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm"
+                />
               </div>
             </div>
 
@@ -2555,7 +3919,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </button>
           </form>
 
-          {/* Right: Existing Shops with Individual QRs, UPI & WhatsApp Info */}
+          {/* Right: Existing Shops with Individual QRs, Owner Passwords, UPI & WhatsApp Info */}
           <div className="lg:col-span-7 space-y-4">
             {shops.map((shop) => {
               const counterUrl =
@@ -2563,6 +3927,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   ? `${window.location.origin}${getAppBasePath()}/?shop=${encodeURIComponent(shop.slug)}&kiosk=1`
                   : '';
               const qrSet = shopQrMap[shop.id];
+              const pwDraft = shopOwnerPasswordDrafts[shop.id] || '';
+              const pwNotice =
+                shopOwnerPasswordNotice?.shopId === shop.id ? shopOwnerPasswordNotice : null;
               return (
                 <div
                   key={shop.id}
@@ -2570,11 +3937,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
                     <div>
-                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                         <span className="font-mono">{shop.slug}</span>
                         <span aria-hidden="true">·</span>
                         <span className={shop.active ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
                           {shop.active ? 'Active' : 'Paused'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            shop.ownerPasswordConfigured
+                              ? 'text-blue-700 font-semibold'
+                              : 'text-amber-700 font-medium'
+                          }
+                        >
+                          {shop.ownerPasswordConfigured
+                            ? lang === 'hi'
+                              ? 'Owner Password Set'
+                              : 'Owner Password Set'
+                            : lang === 'hi'
+                            ? 'Owner Password Not Set'
+                            : 'No Owner Password'}
                         </span>
                       </div>
                       <h3 className="text-base font-bold text-slate-900 mt-0.5">
@@ -2694,6 +4077,77 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Per-Shop Owner Password Management (Main Admin Only) */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                        <span>
+                          {lang === 'hi'
+                            ? 'शॉप ओनर लॉगिन पासवर्ड सेट / रीसेट करें'
+                            : 'Shop Owner Login Password'}
+                        </span>
+                      </span>
+                      {shop.ownerPasswordConfigured && (
+                        <button
+                          type="button"
+                          disabled={updatingOwnerPasswordShopId === shop.id}
+                          onClick={() => void handleUpdateShopOwnerPassword(shop.id, true)}
+                          className="text-[11px] font-semibold text-red-700 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          {lang === 'hi' ? 'पासवर्ड हटाएं' : 'Remove Password'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="password"
+                        value={pwDraft}
+                        onChange={(e) =>
+                          setShopOwnerPasswordDrafts((prev) => ({
+                            ...prev,
+                            [shop.id]: e.target.value,
+                          }))
+                        }
+                        placeholder={
+                          shop.ownerPasswordConfigured
+                            ? lang === 'hi'
+                              ? 'नया पासवर्ड (रीसेट करने के लिए)'
+                              : 'New password (to reset)'
+                            : lang === 'hi'
+                            ? 'नया पासवर्ड (min 4 अक्षर)'
+                            : 'Set password (min 4 chars)'
+                        }
+                        className="flex-1 min-w-[160px] min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={updatingOwnerPasswordShopId === shop.id}
+                        onClick={() => void handleUpdateShopOwnerPassword(shop.id, false)}
+                        className="min-h-[38px] rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                      >
+                        {updatingOwnerPasswordShopId === shop.id
+                          ? '...'
+                          : shop.ownerPasswordConfigured
+                          ? lang === 'hi'
+                            ? 'पासवर्ड बदलें'
+                            : 'Reset Password'
+                          : lang === 'hi'
+                          ? 'पासवर्ड सेट करें'
+                          : 'Set Password'}
+                      </button>
+                    </div>
+                    {pwNotice && (
+                      <p
+                        className={`text-[11px] font-medium ${
+                          pwNotice.ok ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {pwNotice.text}
+                      </p>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -2711,25 +4165,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {lang === 'hi' ? 'सेटिंग्स चुनें (किस शॉप के लिए):' : 'Editing Settings For Shop:'}
               </span>
             </div>
-            <select
-              value={editingShop.id}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setEditingShopId(nextId);
-                settingsLoadedShopIdRef.current = nextId;
-                const found = shops.find((s) => s.id === nextId);
-                if (found) setSettings(found.settings, false);
-                setSaveNotice('');
-                setSaveError('');
-              }}
-              className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
-            >
-              {shops.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.settings.shopName} ({s.slug})
-                </option>
-              ))}
-            </select>
+            {isSuperAdmin && shops.length > 1 ? (
+              <select
+                value={editingShop.id}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setEditingShopId(nextId);
+                  settingsLoadedShopIdRef.current = nextId;
+                  const found = shops.find((s) => s.id === nextId);
+                  if (found) setSettings(found.settings, false);
+                  setSaveNotice('');
+                  setSaveError('');
+                }}
+                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+              >
+                {shops.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.settings.shopName} ({s.slug})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-900">
+                {editingShop.settings.shopName} ({editingShop.slug})
+              </span>
+            )}
           </div>
 
           {hasUnsavedSettings && (
@@ -3014,24 +4474,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    {lang === 'hi' ? 'एडमिन कमीशन (%)' : 'Admin Commission (%)'}
+                    {lang === 'hi' ? 'एडमिन कमीशन (%)' : 'Admin Commission (%)'}{' '}
+                    {!isSuperAdmin && (
+                      <span className="text-[10px] text-blue-700 font-semibold">(Main Admin Only)</span>
+                    )}
                   </label>
                   <input
                     type="number"
                     min={0}
                     max={50}
                     step={0.5}
+                    readOnly={!isSuperAdmin}
+                    disabled={!isSuperAdmin}
                     value={settings.payment.commissionPercent ?? 0}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (!isSuperAdmin) return;
                       setSettings({
                         ...settings,
                         payment: {
                           ...settings.payment,
                           commissionPercent: Math.min(50, Math.max(0, Number(e.target.value) || 0)),
                         },
-                      })
-                    }
-                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                      });
+                    }}
+                    className={`w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums ${
+                      !isSuperAdmin ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                    }`}
                   />
                   <p className="mt-1 text-[10px] text-slate-500">
                     ₹100 → Admin ₹{(settings.payment.commissionPercent ?? 0).toFixed(2)} · Shop ₹
@@ -4279,18 +5747,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              {!authStatus.envControlled && (
-                <div className="pt-3 border-t border-slate-100">
-                  <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                    Update Admin Passcode
+              {(isSuperAdmin ? !authStatus.envControlled : true) && (
+                <div className="pt-3 border-t border-slate-100 space-y-2">
+                  <label className="block text-xs font-medium text-slate-600">
+                    {isSuperAdmin
+                      ? lang === 'hi'
+                        ? 'मेन एडमिन पासकोड बदलें'
+                        : 'Update Main Admin Passcode'
+                      : lang === 'hi'
+                      ? 'मेरा शॉप ओनर पासवर्ड बदलें'
+                      : 'Update My Shop Owner Password'}
                   </label>
-                  <div className="flex gap-2">
+                  {passcodeChangeError && (
+                    <p className="text-[11px] font-medium text-red-700">{passcodeChangeError}</p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    {!isSuperAdmin && (
+                      <input
+                        type="password"
+                        value={currentPasscodeInput}
+                        onChange={(e) => setCurrentPasscodeInput(e.target.value)}
+                        placeholder={lang === 'hi' ? 'पुराना पासवर्ड' : 'Current password'}
+                        className="flex-1 min-w-[130px] min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs"
+                      />
+                    )}
                     <input
                       type="password"
                       value={newPasscodeInput}
                       onChange={(e) => setNewPasscodeInput(e.target.value)}
-                      placeholder="New passcode (min 4 chars)"
-                      className="flex-1 min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs"
+                      placeholder={lang === 'hi' ? 'नया पासवर्ड (min 4)' : 'New passcode (min 4 chars)'}
+                      className="flex-1 min-w-[140px] min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs"
                     />
                     <button
                       type="button"
@@ -4409,8 +5895,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            {/* 8. Google AdSense Integration (Print Studio) */}
-            {(() => {
+            {/* 8. Google AdSense Integration (Main Admin Only) */}
+            {isSuperAdmin && (() => {
               const adCfg = settings.adsense || {
                 enabled: false,
                 publisherId: '',
@@ -4584,27 +6070,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {lang === 'hi' ? 'क्लाइंट ऐप जेनरेट करें (शॉप चुनें):' : 'Configure Client Installers For Shop:'}
               </span>
             </div>
-            <select
-              value={editingShop.id}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setEditingShopId(nextId);
-                if (!settingsDirtyRef.current) {
-                  const found = shops.find((s) => s.id === nextId);
-                  if (found) {
-                    settingsLoadedShopIdRef.current = nextId;
-                    setSettings(found.settings, false);
+            {isSuperAdmin && shops.length > 1 ? (
+              <select
+                value={editingShop.id}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setEditingShopId(nextId);
+                  if (!settingsDirtyRef.current) {
+                    const found = shops.find((s) => s.id === nextId);
+                    if (found) {
+                      settingsLoadedShopIdRef.current = nextId;
+                      setSettings(found.settings, false);
+                    }
                   }
-                }
-              }}
-              className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
-            >
-              {shops.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.settings.shopName} ({s.slug})
-                </option>
-              ))}
-            </select>
+                }}
+                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+              >
+                {shops.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.settings.shopName} ({s.slug})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-900">
+                {editingShop.settings.shopName} ({editingShop.slug})
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -5030,16 +6522,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   {integrations.paymentSecretSet ? 'Configured' : 'Not set in Secrets'}
                 </span>
               </div>
-              <div className="py-2.5 flex items-center justify-between">
-                <span className="font-mono text-slate-700">ADMIN_PASSCODE (Env Override)</span>
-                <span className={integrations.adminEnvOverride ? 'text-emerald-700 font-semibold' : 'text-slate-500 font-medium'}>
-                  {integrations.adminEnvOverride ? 'Active from Env' : 'Managed via Admin Claim'}
-                </span>
-              </div>
+              {isSuperAdmin && (
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="font-mono text-slate-700">ADMIN_PASSCODE (Env Override)</span>
+                  <span className={integrations.adminEnvOverride ? 'text-emerald-700 font-semibold' : 'text-slate-500 font-medium'}>
+                    {integrations.adminEnvOverride ? 'Active from Env' : 'Managed via Admin Claim'}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* cPanel Shared PHP & GitHub Zero-Rebuild Package Card */}
+          {/* cPanel Shared PHP & GitHub Zero-Rebuild Package Card (Main Admin Only) */}
+          {isSuperAdmin && (
           <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div className="space-y-1.5 max-w-2xl">
@@ -5167,6 +6662,7 @@ bash scripts/cpanel-safe-pull.sh main`}
               </pre>
             </div>
           </div>
+          )}
         </div>
       )}
     </div>

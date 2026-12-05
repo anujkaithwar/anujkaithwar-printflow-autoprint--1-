@@ -86,6 +86,8 @@ export const copy = {
     adminTabs: {
       queue: 'प्रिंट कतार',
       portal: 'फ्री शॉप प्रिंट',
+      customers: 'शॉप ग्राहक',
+      commission: 'कमीशन हिसाब',
       stats: 'आंकड़े व रिपोर्ट',
       shops: 'मल्टी-शॉप प्रबंधन',
       settings: 'शॉप सेटिंग्स',
@@ -180,6 +182,8 @@ export const copy = {
     adminTabs: {
       queue: 'Print Queue',
       portal: 'Print Portal',
+      customers: 'Customers',
+      commission: 'Commission',
       stats: 'Stats',
       shops: 'Multi-Shop Manager',
       settings: 'Shop Settings',
