@@ -86,6 +86,7 @@ export const copy = {
     adminTabs: {
       queue: 'प्रिंट कतार',
       portal: 'फ्री शॉप प्रिंट',
+      services: 'सेवाएं व सूचनाएं',
       customers: 'शॉप ग्राहक',
       commission: 'कमीशन हिसाब',
       stats: 'आंकड़े व रिपोर्ट',
@@ -182,6 +183,7 @@ export const copy = {
     adminTabs: {
       queue: 'Print Queue',
       portal: 'Print Portal',
+      services: 'Services & Notices',
       customers: 'Customers',
       commission: 'Commission',
       stats: 'Stats',
@@ -221,4 +223,31 @@ export function getDispatchStageLabel(stage: string | undefined, lang: Language)
   };
   return (stage && map[stage]?.[lang]) || '';
 }
+
+export function getDeliveryStatusLabel(status: string | undefined, lang: Language): string {
+  const map: Record<string, { hi: string; en: string }> = {
+    pending: { hi: 'ऑर्डर प्राप्त (पेंडिंग)', en: 'Order Received' },
+    printed: { hi: 'प्रिंट हो गया', en: 'Printed' },
+    packed: { hi: 'पैक हो गया', en: 'Packed' },
+    shipped: { hi: 'शिप हो गया (रास्ते में)', en: 'Shipped (On the Way)' },
+    delivered: { hi: 'डिलीवर हो गया', en: 'Delivered' },
+    cancelled: { hi: 'रद्द किया गया', en: 'Cancelled' },
+  };
+  return (status && map[status]?.[lang]) || (lang === 'hi' ? 'प्रतीक्षारत' : 'Pending');
+}
+
+export function getServiceRequestStatusLabel(status: string | undefined, lang: Language): string {
+  const map: Record<string, { hi: string; en: string }> = {
+    submitted: { hi: 'आवेदन प्राप्त (शुल्क तय होना बाकी)', en: 'Submitted (Awaiting Fee Quote)' },
+    quoted: { hi: 'शुल्क तय (पेमेंट बाकी)', en: 'Fee Set (Payment Due)' },
+    payment_pending: { hi: 'पेमेंट बाकी', en: 'Payment Pending' },
+    paid: { hi: 'पेमेंट पूर्ण (प्रोसेस में)', en: 'Paid (In Queue)' },
+    processing: { hi: 'प्रोसेसिंग चल रही है', en: 'Processing' },
+    ready: { hi: 'तैयार (प्रिंट/डाउनलोड उपलब्ध)', en: 'Ready for Download / Print' },
+    completed: { hi: 'पूर्ण हुआ', en: 'Completed' },
+    rejected: { hi: 'अस्वीकृत', en: 'Rejected' },
+  };
+  return (status && map[status]?.[lang]) || (lang === 'hi' ? 'प्रतीक्षारत' : 'Submitted');
+}
+
 

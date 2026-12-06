@@ -1,19 +1,25 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   Check,
   Columns2,
   Crop,
   FileKey2,
   FlipHorizontal,
+  FlipVertical,
   Grid2x2,
   IdCard,
   ImagePlus,
+  LayoutGrid,
   Loader2,
   LockOpen,
   Plus,
+  RefreshCw,
   RotateCw,
   Scissors,
   SlidersHorizontal,
+  Sparkles,
+  SwitchCamera,
   Trash2,
   Upload,
   UserSquare2,
@@ -22,18 +28,30 @@ import {
 import type { ColorMode, Language, PaperSize } from '../types';
 import {
   buildMultiPagePdfFromCanvases,
+  getCollageLayoutRects,
   inspectPdfProtection,
   readFileAsDataUrl,
   renderA4GridCanvases,
+  renderCollageCanvas,
   renderIdCardA4Canvas,
   renderPassportSheetCanvases,
   renderPdfPagesAsImages,
   renderTransformedImageDataUrl,
   unlockPdfToFile,
+  type CollageLayoutId,
+  type CollageSlotItem,
   type CropRectNormalized,
+  type ImageFilterPreset,
 } from '../utils/documentStudioUtils';
 
-export type StudioToolMode = 'crop' | 'passport' | 'a4grid' | 'idcard' | 'unlock';
+export type StudioToolMode =
+  | 'crop'
+  | 'camera'
+  | 'collage'
+  | 'passport'
+  | 'a4grid'
+  | 'idcard'
+  | 'unlock';
 
 interface DocumentStudioProps {
   lang: Language;
@@ -55,10 +73,33 @@ type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se' | null;
 const ASPECT_PRESETS: Array<{ id: string; label: string; ratio: number | null }> = [
   { id: 'free', label: 'Free', ratio: null },
   { id: '1:1', label: '1:1', ratio: 1 },
+  { id: '4:3', label: '4:3', ratio: 4 / 3 },
+  { id: '4:6', label: '4:6', ratio: 2 / 3 },
+  { id: '16:9', label: '16:9', ratio: 16 / 9 },
   { id: 'passport', label: '35×45 mm', ratio: 35 / 45 },
   { id: 'idcard', label: 'ID Card', ratio: 85.6 / 54 },
   { id: 'a4', label: 'A4', ratio: 210 / 297 },
 ];
+
+const FILTER_PRESETS: Array<{ id: ImageFilterPreset; labelEn: string; labelHi: string }> = [
+  { id: 'none', labelEn: 'Original', labelHi: 'ओरिजिनल' },
+  { id: 'bw_scan', labelEn: 'B&W Scan', labelHi: 'B&W स्कैन' },
+  { id: 'vivid', labelEn: 'Vivid', labelHi: 'चमकदार' },
+  { id: 'grayscale', labelEn: 'Grayscale', labelHi: 'ग्रेस्केल' },
+  { id: 'warm', labelEn: 'Warm', labelHi: 'वॉर्म' },
+];
+
+const COLLAGE_LAYOUTS: Array<{ id: CollageLayoutId; label: string; count: number }> = [
+  { id: '2_v', label: '2 Top/Bot', count: 2 },
+  { id: '2_h', label: '2 Side', count: 2 },
+  { id: '3_left', label: '3 Left', count: 3 },
+  { id: '3_top', label: '3 Top', count: 3 },
+  { id: '4_grid', label: '4 Grid', count: 4 },
+  { id: '6_grid', label: '6 Grid', count: 6 },
+  { id: '9_grid', label: '9 Grid', count: 9 },
+];
+
+const COLLAGE_BG_COLORS = ['#ffffff', '#f1f5f9', '#fef3c7', '#dbeafe', '#0f172a'];
 
 export const DocumentStudio: React.FC<DocumentStudioProps> = ({
   lang,
@@ -82,8 +123,11 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
   );
   const [rotateDeg, setRotateDeg] = useState(0);
   const [flipH, setFlipH] = useState(false);
+  const [flipV, setFlipV] = useState(false);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
+  const [saturation, setSaturation] = useState(100);
+  const [filterPreset, setFilterPreset] = useState<ImageFilterPreset>('none');
   const [bwEnhance, setBwEnhance] = useState(false);
   const [croppedMainUrl, setCroppedMainUrl] = useState<string>(initialImageUrl || '');
 
@@ -100,6 +144,26 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     startY: 0,
     startRect: { x: 0, y: 0, w: 1, h: 1 },
   });
+
+  // Mobile / Webcam Live Camera Capture State
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [capturedPhotoUrl, setCapturedPhotoUrl] = useState<string>('');
+
+  // Photo Collage Maker State
+  const [collageLayout, setCollageLayout] = useState<CollageLayoutId>('4_grid');
+  const [collagePaper, setCollagePaper] = useState<'A4' | 'Photo_4x6'>('A4');
+  const [collageGapMm, setCollageGapMm] = useState<number>(4);
+  const [collageRadiusPx, setCollageRadiusPx] = useState<number>(20);
+  const [collageBgColor, setCollageBgColor] = useState<string>('#ffffff');
+  const [collageBorder, setCollageBorder] = useState<boolean>(true);
+  const [collageSlots, setCollageSlots] = useState<Array<CollageSlotItem | null>>(() =>
+    initialImageUrl ? [{ id: 'init-c0', url: initialImageUrl, fit: 'cover' }] : []
+  );
+  const [collagePreviewUrl, setCollagePreviewUrl] = useState<string>('');
 
   // Passport Studio State
   const [passportPhotoUrl, setPassportPhotoUrl] = useState<string>(initialImageUrl || '');
@@ -150,8 +214,11 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
       setAspectId(preferredAspect);
       setRotateDeg(0);
       setFlipH(false);
+      setFlipV(false);
       setBrightness(100);
       setContrast(100);
+      setSaturation(100);
+      setFilterPreset('none');
       setBwEnhance(false);
       setCropRect({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
       if (target !== 'main') {
@@ -341,8 +408,11 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
         crop: cropRect,
         rotateDeg,
         flipH,
+        flipV,
         brightness,
         contrast,
+        saturation,
+        filterPreset,
         bwEnhance,
       });
       if (cropTarget === 'passport') {
@@ -365,6 +435,187 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
       setBusyMsg('');
     }
   }
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+      cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  const startLiveCamera = useCallback(
+    async (facing: 'environment' | 'user') => {
+      stopCameraStream();
+      setCameraError('');
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        setCameraError(
+          lang === 'hi'
+            ? 'इस ब्राउज़र में लाइव कैमरा उपलब्ध नहीं है। नीचे "Phone Camera App" बटन का उपयोग करें।'
+            : 'Live camera preview is unavailable in this browser. Use "Phone Camera App" below.'
+        );
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+        cameraStreamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        setCameraActive(true);
+      } catch {
+        setCameraError(
+          lang === 'hi'
+            ? 'कैमरा अनुमति नहीं मिली या कैमरा व्यस्त है। कृपया नीचे दिए गए "Phone Camera App" बटन से फोटो खींचें।'
+            : 'Camera access blocked or unavailable. Use the "Phone Camera App" button below to snap a photo.'
+        );
+      }
+    },
+    [lang, stopCameraStream]
+  );
+
+  useEffect(() => {
+    if (mode === 'camera' && !capturedPhotoUrl) {
+      void startLiveCamera(facingMode);
+    } else {
+      stopCameraStream();
+    }
+    return () => {
+      stopCameraStream();
+    };
+  }, [mode, facingMode, capturedPhotoUrl, startLiveCamera, stopCameraStream]);
+
+  function handleCaptureFromVideo() {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    if (facingMode === 'user') {
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    stopCameraStream();
+    setCapturedPhotoUrl(dataUrl);
+  }
+
+  function pushImageToCollageSlot(url: string, explicitIndex?: number) {
+    const totalRects = getCollageLayoutRects(collageLayout).length;
+    setCollageSlots((prev) => {
+      const next = [...prev];
+      if (typeof explicitIndex === 'number') {
+        next[explicitIndex] = { id: `col-${Date.now()}-${explicitIndex}`, url, fit: 'cover' };
+        return next;
+      }
+      let targetIdx = next.findIndex((s, idx) => idx < totalRects && !s);
+      if (targetIdx === -1 && next.length < totalRects) {
+        targetIdx = next.length;
+      } else if (targetIdx === -1) {
+        targetIdx = totalRects - 1;
+      }
+      next[targetIdx] = { id: `col-${Date.now()}-${targetIdx}`, url, fit: 'cover' };
+      return next;
+    });
+  }
+
+  async function handleAddCollageFiles(files: File[], explicitIndex?: number) {
+    setErrorMsg('');
+    const totalRects = getCollageLayoutRects(collageLayout).length;
+    const loadedUrls: string[] = [];
+    for (const f of files) {
+      if (f.type.startsWith('image/')) {
+        loadedUrls.push(await readFileAsDataUrl(f));
+      } else if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+        try {
+          const imgs = await renderPdfPagesAsImages(f, undefined, 4);
+          loadedUrls.push(...imgs);
+        } catch {
+          // Skip invalid pdf
+        }
+      }
+    }
+    if (loadedUrls.length === 0) return;
+    if (typeof explicitIndex === 'number') {
+      pushImageToCollageSlot(loadedUrls[0], explicitIndex);
+      return;
+    }
+    setCollageSlots((prev) => {
+      const next = [...prev];
+      for (const u of loadedUrls) {
+        let idx = next.findIndex((s, i) => i < totalRects && !s);
+        if (idx === -1 && next.length < totalRects) {
+          idx = next.length;
+        }
+        if (idx !== -1 && idx < totalRects) {
+          next[idx] = { id: `col-${Date.now()}-${idx}-${Math.random()}`, url: u, fit: 'cover' };
+        }
+      }
+      return next;
+    });
+  }
+
+  // Live Preview: Photo Collage
+  useEffect(() => {
+    if (mode !== 'collage') {
+      setCollagePreviewUrl('');
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { canvas } = await renderCollageCanvas(
+          {
+            slots: collageSlots,
+            layout: collageLayout,
+            paper: collagePaper,
+            gapMm: collageGapMm,
+            radiusPx: collageRadiusPx,
+            bgColor: collageBgColor,
+            showBorder: collageBorder,
+          },
+          110
+        );
+        if (!cancelled) {
+          setCollagePreviewUrl(canvas.toDataURL('image/jpeg', 0.85));
+        }
+      } catch {
+        // Ignore transient preview error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    mode,
+    collageSlots,
+    collageLayout,
+    collagePaper,
+    collageGapMm,
+    collageRadiusPx,
+    collageBgColor,
+    collageBorder,
+  ]);
 
   // Live Preview: Passport Sheet
   useEffect(() => {
@@ -469,7 +720,53 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
       const res = await fetch(outUrl);
       const blob = await res.blob();
       const file = new File([blob], 'edited-document.jpg', { type: 'image/jpeg' });
-      await onExportReady(file, { colorMode: bwEnhance ? 'bw' : 'color', paperSize: 'A4' });
+      const isBw = bwEnhance || filterPreset === 'bw_scan' || filterPreset === 'grayscale';
+      await onExportReady(file, { colorMode: isBw ? 'bw' : 'color', paperSize: 'A4' });
+    } finally {
+      setBusyMsg('');
+    }
+  }
+
+  async function handleExportCameraDirectToPrint() {
+    if (!capturedPhotoUrl) return;
+    setBusyMsg(lang === 'hi' ? 'फोटो प्रिंट के लिए तैयार हो रही है...' : 'Preparing camera photo...');
+    try {
+      const res = await fetch(capturedPhotoUrl);
+      const blob = await res.blob();
+      const file = new File([blob], `camera-photo-${Date.now()}.jpg`, { type: 'image/jpeg' });
+      await onExportReady(file, { colorMode: 'color', paperSize: 'A4' });
+    } finally {
+      setBusyMsg('');
+    }
+  }
+
+  async function handleExportCollagePdf() {
+    const hasAny = collageSlots.some((s) => Boolean(s?.url));
+    if (!hasAny) return;
+    setBusyMsg(lang === 'hi' ? 'कोलाज PDF बन रहा है...' : 'Generating photo collage PDF...');
+    setErrorMsg('');
+    try {
+      const { canvas, pagePt } = await renderCollageCanvas(
+        {
+          slots: collageSlots,
+          layout: collageLayout,
+          paper: collagePaper,
+          gapMm: collageGapMm,
+          radiusPx: collageRadiusPx,
+          bgColor: collageBgColor,
+          showBorder: collageBorder,
+        },
+        220
+      );
+      const file = await buildMultiPagePdfFromCanvases(
+        [canvas],
+        pagePt[0],
+        pagePt[1],
+        `photo-collage-${collageLayout}.pdf`
+      );
+      await onExportReady(file, { colorMode: 'color', paperSize: collagePaper });
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'कोलाज बनाने में त्रुटि आई।' : 'Failed to build photo collage PDF.');
     } finally {
       setBusyMsg('');
     }
@@ -623,9 +920,19 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
 
   const tabs: Array<{ id: StudioToolMode; label: string; icon: React.ReactNode }> = [
     {
+      id: 'camera',
+      label: lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo',
+      icon: <Camera className="w-4 h-4" />,
+    },
+    {
       id: 'crop',
-      label: lang === 'hi' ? 'फोटो क्रॉप / एडिट' : 'Crop & Edit',
+      label: lang === 'hi' ? 'क्रॉप व एडिट' : 'Crop & Edit',
       icon: <Crop className="w-4 h-4" />,
+    },
+    {
+      id: 'collage',
+      label: lang === 'hi' ? 'फोटो कोलाज' : 'Photo Collage',
+      icon: <LayoutGrid className="w-4 h-4" />,
     },
     {
       id: 'passport',
@@ -649,26 +956,58 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     },
   ];
 
+  const previewGray = filterPreset === 'bw_scan' || filterPreset === 'grayscale' || bwEnhance ? 100 : 0;
+  const previewSepia = filterPreset === 'warm' ? 35 : 0;
+  const previewSat = filterPreset === 'vivid' ? Math.max(saturation, 135) : saturation;
+
   const renderInteractiveCropper = (showSendShortcuts: boolean) => (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       <div className="lg:col-span-7 space-y-3">
         {!rawCropSrc ? (
-          <label className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-10 text-center cursor-pointer hover:border-blue-500">
-            <input
-              type="file"
-              accept="image/*,.pdf"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handlePickedSourceFile(f, cropTarget);
-              }}
-            />
-            <ImagePlus className="w-9 h-9 text-blue-600 mb-2" />
-            <p className="text-sm font-semibold text-slate-900">
-              {lang === 'hi' ? 'क्रॉप करने के लिए फोटो या PDF चुनें' : 'Select Image or PDF to Crop & Edit'}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">JPG, PNG, WEBP, PDF</p>
-          </label>
+          <div className="rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center space-y-4">
+            <label className="flex flex-col items-center justify-center cursor-pointer">
+              <input
+                type="file"
+                accept="image/*,.pdf"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handlePickedSourceFile(f, cropTarget);
+                }}
+              />
+              <ImagePlus className="w-9 h-9 text-blue-600 mb-2" />
+              <p className="text-sm font-semibold text-slate-900">
+                {lang === 'hi' ? 'क्रॉप करने के लिए फोटो या PDF चुनें' : 'Select Image or PDF to Crop & Edit'}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">JPG, PNG, WEBP, PDF</p>
+            </label>
+            {cropTarget === 'main' && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setMode('camera')}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>{lang === 'hi' ? 'लाइव कैमरा से खींचें' : 'Capture from Camera'}</span>
+                </button>
+                <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                  <Camera className="w-3.5 h-3.5 text-blue-600" />
+                  <span>{lang === 'hi' ? 'फ़ोन कैमरा' : 'Phone Camera'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handlePickedSourceFile(f, cropTarget);
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
         ) : (
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
@@ -677,7 +1016,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                   ? 'कोनों या बॉक्स को खींचकर मनचाहा हिस्सा चुनें'
                   : 'Drag box or corner handles to select area'}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => setCropRect({ x: 0, y: 0, w: 1, h: 1 })}
@@ -685,6 +1024,20 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                 >
                   {lang === 'hi' ? 'पूरा पेज चुनें' : 'Full Image'}
                 </button>
+                <label className="text-blue-700 font-semibold cursor-pointer hover:underline inline-flex items-center gap-1">
+                  <Camera className="w-3 h-3" />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handlePickedSourceFile(f, cropTarget);
+                    }}
+                  />
+                  <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
+                </label>
                 <label className="text-slate-700 font-semibold cursor-pointer hover:underline">
                   <input
                     type="file"
@@ -710,8 +1063,8 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                   alt="Crop source"
                   draggable={false}
                   style={{
-                    transform: `rotate(${rotateDeg}deg) scaleX(${flipH ? -1 : 1})`,
-                    filter: `brightness(${brightness}%) contrast(${contrast}%) grayscale(${bwEnhance ? 100 : 0}%)`,
+                    transform: `rotate(${rotateDeg}deg) scale(${flipH ? -1 : 1}, ${flipV ? -1 : 1})`,
+                    filter: `brightness(${brightness}%) contrast(${contrast}%) saturate(${previewSat}%) grayscale(${previewGray}%) sepia(${previewSepia}%)`,
                   }}
                   className="block max-h-[360px] w-auto object-contain pointer-events-none select-none"
                 />
@@ -804,12 +1157,12 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
             disabled={!rawCropSrc}
             onClick={() => setRotateDeg((d) => (d + 90) % 360)}
-            className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-40"
+            className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-40"
           >
             <RotateCw className="w-3.5 h-3.5" />
             <span>{lang === 'hi' ? '90° घुमाएं' : 'Rotate 90°'}</span>
@@ -818,25 +1171,82 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
             type="button"
             disabled={!rawCropSrc}
             onClick={() => setFlipH((f) => !f)}
-            className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-40"
+            className={`min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg border px-2 text-xs font-semibold cursor-pointer disabled:opacity-40 ${
+              flipH ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+            }`}
           >
             <FlipHorizontal className="w-3.5 h-3.5" />
-            <span>{lang === 'hi' ? 'पलटें (Flip)' : 'Flip Horizontal'}</span>
+            <span>{lang === 'hi' ? 'दाएँ-बाएँ' : 'Flip H'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={!rawCropSrc}
+            onClick={() => setFlipV((f) => !f)}
+            className={`min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg border px-2 text-xs font-semibold cursor-pointer disabled:opacity-40 ${
+              flipV ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <FlipVertical className="w-3.5 h-3.5" />
+            <span>{lang === 'hi' ? 'ऊपर-नीचे' : 'Flip V'}</span>
           </button>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+        {/* 1-Tap Filter Presets */}
+        <div>
+          <p className="text-xs font-semibold text-slate-700 mb-1.5 inline-flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+            <span>{lang === 'hi' ? 'इमेज फ़िल्टर प्रीसेट' : 'Image Filter Presets'}</span>
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {FILTER_PRESETS.map((fp) => (
+              <button
+                key={fp.id}
+                type="button"
+                disabled={!rawCropSrc}
+                onClick={() => {
+                  setFilterPreset(fp.id);
+                  if (fp.id === 'bw_scan') {
+                    setBwEnhance(true);
+                    setContrast(125);
+                    setBrightness(108);
+                  } else {
+                    setBwEnhance(false);
+                    if (fp.id === 'none') {
+                      setBrightness(100);
+                      setContrast(100);
+                      setSaturation(100);
+                    }
+                  }
+                }}
+                className={`min-h-[34px] rounded-lg border px-2.5 text-xs font-semibold cursor-pointer disabled:opacity-40 ${
+                  filterPreset === fp.id
+                    ? 'border-blue-600 bg-blue-50 text-blue-700'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {lang === 'hi' ? fp.labelHi : fp.labelEn}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
             <span className="inline-flex items-center gap-1.5">
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>{lang === 'hi' ? 'चमक / स्पष्टता (Document Clarity)' : 'Brightness & Contrast'}</span>
+              <span>{lang === 'hi' ? 'रंग व स्पष्टता (Adjustments)' : 'Brightness, Contrast & Color'}</span>
             </span>
             <button
               type="button"
               onClick={() => {
                 setBrightness(100);
                 setContrast(100);
+                setSaturation(100);
+                setFilterPreset('none');
                 setBwEnhance(false);
+                setFlipH(false);
+                setFlipV(false);
+                setRotateDeg(0);
               }}
               className="text-blue-700 hover:underline cursor-pointer"
             >
@@ -871,6 +1281,20 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
               className="w-full"
             />
           </div>
+          <div className="space-y-1">
+            <div className="flex justify-between text-[11px] text-slate-600">
+              <span>{lang === 'hi' ? 'रंग गहराई (Saturation)' : 'Saturation'}</span>
+              <span className="font-mono tabular-nums">{saturation}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={200}
+              value={saturation}
+              onChange={(e) => setSaturation(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
           <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
             <input
               type="checkbox"
@@ -879,8 +1303,11 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                 const checked = e.target.checked;
                 setBwEnhance(checked);
                 if (checked) {
+                  setFilterPreset('bw_scan');
                   setContrast(125);
                   setBrightness(108);
+                } else if (filterPreset === 'bw_scan') {
+                  setFilterPreset('none');
                 }
               }}
               className="h-4 w-4 rounded border-slate-300 text-blue-600"
@@ -903,7 +1330,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                   <span>{lang === 'hi' ? 'क्रॉप सेव करें व प्रिंट के लिए अपलोड करें' : 'Save Crop & Upload for Print'}</span>
                 </button>
                 {showSendShortcuts && (
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -915,9 +1342,9 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                           }
                         })();
                       }}
-                      className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                     >
-                      {lang === 'hi' ? '→ पासपोर्ट फोटो बनाएं' : '→ Use in Passport'}
+                      {lang === 'hi' ? '→ पासपोर्ट' : '→ Passport'}
                     </button>
                     <button
                       type="button"
@@ -933,9 +1360,24 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                           }
                         })();
                       }}
-                      className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                     >
-                      {lang === 'hi' ? '→ A4 ग्रिड में जोड़ें' : '→ Add to A4 Grid'}
+                      {lang === 'hi' ? '→ A4 ग्रिड' : '→ A4 Grid'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void (async () => {
+                          const out = await commitCurrentCrop();
+                          if (out) {
+                            pushImageToCollageSlot(out);
+                            setMode('collage');
+                          }
+                        })();
+                      }}
+                      className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {lang === 'hi' ? '→ कोलाज' : '→ Collage'}
                     </button>
                   </div>
                 )}
@@ -970,8 +1412,8 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
             </h2>
             <p className="text-xs text-slate-500">
               {lang === 'hi'
-                ? 'क्रॉप · पासपोर्ट फोटो · A4 मल्टी-इमेज · ID कार्ड (आगे-पीछे 1 पेज) · लॉक्ड PDF अनलॉक'
-                : 'Crop · Passport Photos · Images per A4 · 1-Page ID Card · Password PDF Unlock'}
+                ? 'मोबाइल कैमरा · क्रॉप व फ़िल्टर · फोटो कोलाज · पासपोर्ट फोटो · A4 ग्रिड · ID कार्ड · लॉक्ड PDF'
+                : 'Camera Photo · Crop & Filters · Photo Collage · Passport Photos · Images per A4 · 1-Page ID Card · Unlock PDF'}
             </p>
           </div>
           <button
@@ -1109,8 +1551,483 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
             </div>
           )}
 
+          {/* TAB 0: LIVE MOBILE & WEBCAM CAMERA CAPTURE */}
+          {mode === 'camera' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-7 space-y-3">
+                {!capturedPhotoUrl ? (
+                  <div className="space-y-3">
+                    <div className="relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 aspect-[4/3] flex items-center justify-center">
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        style={{ transform: facingMode === 'user' ? 'scaleX(-1)' : 'none' }}
+                        className="w-full h-full object-cover"
+                      />
+                      {!cameraActive && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-slate-950/85 text-slate-200 space-y-3">
+                          <Camera className="w-10 h-10 text-blue-400" />
+                          <p className="text-xs sm:text-sm max-w-sm">
+                            {cameraError ||
+                              (lang === 'hi'
+                                ? 'कैमरा शुरू हो रहा है...'
+                                : 'Starting camera viewfinder...')}
+                          </p>
+                          <label className="min-h-[42px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer">
+                            <Camera className="w-4 h-4" />
+                            <span>
+                              {lang === 'hi' ? 'मोबाइल कैमरा ऐप से फोटो लें' : 'Open Phone Camera App'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (!f) return;
+                                void readFileAsDataUrl(f).then((url) => setCapturedPhotoUrl(url));
+                              }}
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))
+                          }
+                          className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                        >
+                          <SwitchCamera className="w-4 h-4 text-blue-600" />
+                          <span>
+                            {facingMode === 'environment'
+                              ? lang === 'hi'
+                                ? 'फ्रंट कैमरा'
+                                : 'Flip Front'
+                              : lang === 'hi'
+                              ? 'रियर कैमरा'
+                              : 'Flip Rear'}
+                          </span>
+                        </button>
+                        <label className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer">
+                          <Upload className="w-4 h-4 text-slate-600" />
+                          <span>{lang === 'hi' ? 'फ़ोन कैमरा ऐप' : 'Phone Camera App'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (!f) return;
+                              void readFileAsDataUrl(f).then((url) => setCapturedPhotoUrl(url));
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!cameraActive}
+                        onClick={handleCaptureFromVideo}
+                        className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-40"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>{lang === 'hi' ? 'फोटो क्लिक करें' : 'Capture Photo'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 p-2 flex items-center justify-center">
+                      <img
+                        src={capturedPhotoUrl}
+                        alt="Captured camera"
+                        className="max-h-[380px] w-auto object-contain rounded-lg"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCapturedPhotoUrl('')}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{lang === 'hi' ? 'दोबारा फोटो लें (Retake)' : 'Retake Photo'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 space-y-3">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {lang === 'hi'
+                      ? 'कैमरा फोटो से तुरंत प्रिंट या एडिट करें'
+                      : 'Print or Edit Captured Photo'}
+                  </h3>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    {lang === 'hi'
+                      ? 'मोबाइल या वेबकैम से फोटो खींचकर सीधे प्रिंट भेजें, पासपोर्ट फोटो बनाएं, क्रॉप/फ़िल्टर करें या फोटो कोलाज में जोड़ें।'
+                      : 'Snap a photo with your phone or webcam and print directly, make passport photos, apply filters, or build a collage.'}
+                  </p>
+                </div>
+
+                {capturedPhotoUrl ? (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(busyMsg)}
+                      onClick={() => void handleExportCameraDirectToPrint()}
+                      className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{lang === 'hi' ? 'सीधे प्रिंट के लिए उपयोग करें' : 'Use Photo Directly & Print'}</span>
+                    </button>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openCropperWithImage(capturedPhotoUrl, 'main', 'free');
+                          setMode('crop');
+                        }}
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Crop className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'क्रॉप व फ़िल्टर' : 'Crop & Filters'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPassportPhotoUrl(capturedPhotoUrl);
+                          setMode('passport');
+                        }}
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <UserSquare2 className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGridImages((prev) => [
+                            ...prev,
+                            { id: `cam-${Date.now()}`, url: capturedPhotoUrl, name: 'camera-photo.jpg' },
+                          ]);
+                          setMode('a4grid');
+                        }}
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Grid2x2 className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'A4 ग्रिड में जोड़ें' : 'Add to A4 Grid'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pushImageToCollageSlot(capturedPhotoUrl);
+                          setMode('collage');
+                        }}
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'कोलाज में जोड़ें' : 'Add to Collage'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-slate-300 p-5 text-center text-xs text-slate-500">
+                    {lang === 'hi'
+                      ? 'प्रिंट या एडिट विकल्प देखने के लिए पहले फोटो क्लिक करें।'
+                      : 'Capture a photo to unlock Crop, Passport, Collage & direct Print actions.'}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* TAB 1: CROP & EDIT */}
           {mode === 'crop' && renderInteractiveCropper(true)}
+
+          {/* TAB 1B: PHOTO COLLAGE MAKER */}
+          {mode === 'collage' && (() => {
+            const slotCount = getCollageLayoutRects(collageLayout).length;
+            const hasFilledSlot = collageSlots.slice(0, slotCount).some((s) => Boolean(s?.url));
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-5 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      {lang === 'hi' ? 'कोलाज लेआउट चुनें' : 'Collage Layout'}
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {COLLAGE_LAYOUTS.map((l) => (
+                        <button
+                          key={l.id}
+                          type="button"
+                          onClick={() => setCollageLayout(l.id)}
+                          className={`min-h-[38px] rounded-lg border px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                            collageLayout === l.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {l.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{lang === 'hi' ? 'सभी फोटो चुनें' : 'Fill Slots (Multi)'}</span>
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => {
+                            const files = Array.from(e.target.files || []);
+                            e.target.value = '';
+                            void handleAddCollageFiles(files);
+                          }}
+                        />
+                      </label>
+                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer">
+                        <Camera className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) void handleAddCollageFiles([f]);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {hasFilledSlot && (
+                      <button
+                        type="button"
+                        onClick={() => setCollageSlots([])}
+                        className="text-xs font-semibold text-red-700 hover:underline cursor-pointer"
+                      >
+                        {lang === 'hi' ? 'साफ़ करें' : 'Clear All'}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Individual Collage Slots */}
+                  <div className="grid grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {Array.from({ length: slotCount }).map((_, idx) => {
+                      const slot = collageSlots[idx];
+                      return (
+                        <div
+                          key={idx}
+                          className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 space-y-1.5"
+                        >
+                          <div className="aspect-square rounded bg-white border border-slate-200 overflow-hidden flex items-center justify-center">
+                            {slot?.url ? (
+                              <img
+                                src={slot.url}
+                                alt={`Slot ${idx + 1}`}
+                                className={`w-full h-full ${
+                                  slot.fit === 'contain' ? 'object-contain' : 'object-cover'
+                                }`}
+                              />
+                            ) : (
+                              <span className="text-[11px] font-mono text-slate-400">#{idx + 1}</span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <label className="flex-1 text-center rounded bg-white border border-slate-200 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer">
+                              {slot ? (lang === 'hi' ? 'बदलें' : 'Swap') : lang === 'hi' ? 'जोड़ें' : 'Add'}
+                              <input
+                                type="file"
+                                accept="image/*,.pdf"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (f) void handleAddCollageFiles([f], idx);
+                                }}
+                              />
+                            </label>
+                            {slot && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollageSlots((prev) => {
+                                      const next = [...prev];
+                                      if (next[idx]) {
+                                        next[idx] = {
+                                          ...next[idx]!,
+                                          fit: next[idx]!.fit === 'contain' ? 'cover' : 'contain',
+                                        };
+                                      }
+                                      return next;
+                                    })
+                                  }
+                                  className="rounded bg-white border border-slate-200 px-1.5 py-1 text-[10px] font-mono text-slate-700 cursor-pointer"
+                                  title="Toggle Fit / Crop"
+                                >
+                                  {slot.fit === 'contain' ? 'Fit' : 'Fill'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollageSlots((prev) => {
+                                      const next = [...prev];
+                                      next[idx] = null;
+                                      return next;
+                                    })
+                                  }
+                                  className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                  aria-label="Clear slot"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        {lang === 'hi' ? 'पेपर साइज़' : 'Paper Size'}
+                      </label>
+                      <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                        {(['A4', 'Photo_4x6'] as const).map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setCollagePaper(p)}
+                            className={`min-h-[34px] rounded-md text-xs font-semibold cursor-pointer ${
+                              collagePaper === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                            }`}
+                          >
+                            {p === 'A4' ? 'A4' : '4×6'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        {lang === 'hi' ? 'बैकग्राउंड रंग' : 'Background'}
+                      </label>
+                      <div className="flex items-center gap-1.5 pt-1">
+                        {COLLAGE_BG_COLORS.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => setCollageBgColor(hex)}
+                            style={{ backgroundColor: hex }}
+                            className={`w-7 h-7 rounded-lg border-2 cursor-pointer ${
+                              collageBgColor === hex ? 'border-blue-600 scale-105' : 'border-slate-300'
+                            }`}
+                            aria-label={`Background ${hex}`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-slate-600">
+                        <span>{lang === 'hi' ? 'फोटो गैप' : 'Gap Spacing'}</span>
+                        <span className="font-mono">{collageGapMm} mm</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={15}
+                        value={collageGapMm}
+                        onChange={(e) => setCollageGapMm(Number(e.target.value))}
+                        className="w-full"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-slate-600">
+                        <span>{lang === 'hi' ? 'कोने गोल करें' : 'Corner Radius'}</span>
+                        <span className="font-mono">{collageRadiusPx}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={collageRadiusPx}
+                        onChange={(e) => setCollageRadiusPx(Number(e.target.value))}
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={collageBorder}
+                      onChange={(e) => setCollageBorder(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                    <span>{lang === 'hi' ? 'फ्रेम बॉर्डर लाइन दिखाएं' : 'Show Thin Photo Frame Border'}</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={!hasFilledSlot || Boolean(busyMsg)}
+                    onClick={() => void handleExportCollagePdf()}
+                    className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>
+                      {lang === 'hi'
+                        ? `कोलाज सेव करें व प्रिंट करें (${collagePaper === 'A4' ? 'A4' : '4×6'})`
+                        : `Create & Print Collage (${collagePaper === 'A4' ? 'A4' : '4×6'})`}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-slate-100 p-4 flex flex-col items-center">
+                  <div className="w-full flex items-center justify-between text-xs text-slate-600 mb-3">
+                    <span className="font-semibold text-slate-800">
+                      {lang === 'hi' ? 'लाइव कोलाज प्रीव्यू' : 'Live Collage Preview'}
+                    </span>
+                    <span className="font-mono">
+                      {collagePaper === 'A4' ? 'A4 Sheet' : '4×6 Photo'} · {slotCount} slots
+                    </span>
+                  </div>
+                  {collagePreviewUrl ? (
+                    <div className="bg-white rounded-lg border border-slate-200 p-2 shadow-xs max-w-sm w-full">
+                      <img src={collagePreviewUrl} alt="Collage live preview" className="w-full h-auto" />
+                    </div>
+                  ) : (
+                    <div className="py-16 text-center text-xs text-slate-500">
+                      {lang === 'hi'
+                        ? 'कोलाज प्रीव्यू लोड हो रहा है...'
+                        : 'Loading collage preview...'}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* TAB 2: PASSPORT SIZE PHOTO MAKER */}
           {mode === 'passport' && (
@@ -1125,27 +2042,43 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                     )}
                   </div>
                   <div className="space-y-2 flex-1">
-                    <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>
-                        {passportPhotoUrl
-                          ? lang === 'hi'
-                            ? 'नई फोटो चुनें'
-                            : 'Change Photo'
-                          : lang === 'hi'
-                          ? 'फोटो अपलोड करें'
-                          : 'Upload Photo'}
-                      </span>
-                      <input
-                        type="file"
-                        accept="image/*,.pdf"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) void handlePickedSourceFile(f, 'passport');
-                        }}
-                      />
-                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {passportPhotoUrl
+                            ? lang === 'hi'
+                              ? 'नई फोटो'
+                              : 'Change'
+                            : lang === 'hi'
+                            ? 'फोटो चुनें'
+                            : 'Upload'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'passport');
+                          }}
+                        />
+                      </label>
+                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                        <Camera className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="user"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'passport');
+                          }}
+                        />
+                      </label>
+                    </div>
                     {passportPhotoUrl && (
                       <button
                         type="button"
@@ -1296,24 +2229,40 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <div className="lg:col-span-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
-                    <Plus className="w-4 h-4" />
-                    <span>{lang === 'hi' ? 'इमेज जोड़ें (1 या अधिक)' : 'Add Images / PDF'}</span>
-                    <input
-                      type="file"
-                      accept="image/*,.pdf"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        const files = Array.from(e.target.files || []);
-                        void (async () => {
-                          for (const f of files) {
-                            await handlePickedSourceFile(f, 'grid');
-                          }
-                        })();
-                      }}
-                    />
-                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
+                      <Plus className="w-4 h-4" />
+                      <span>{lang === 'hi' ? 'इमेज जोड़ें' : 'Add Images / PDF'}</span>
+                      <input
+                        type="file"
+                        accept="image/*,.pdf"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files || []);
+                          void (async () => {
+                            for (const f of files) {
+                              await handlePickedSourceFile(f, 'grid');
+                            }
+                          })();
+                        }}
+                      />
+                    </label>
+                    <label className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer">
+                      <Camera className="w-4 h-4 text-blue-600" />
+                      <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handlePickedSourceFile(f, 'grid');
+                        }}
+                      />
+                    </label>
+                  </div>
                   {gridImages.length > 0 && (
                     <button
                       type="button"
@@ -1533,19 +2482,34 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                         )}
                       </div>
                     </div>
-                    <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 text-[11px] font-semibold text-white cursor-pointer shrink-0">
-                      <Upload className="w-3 h-3" />
-                      <span>{idFrontUrl ? (lang === 'hi' ? 'बदलें' : 'Change') : (lang === 'hi' ? 'चुनें' : 'Upload')}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.pdf"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) void handlePickedSourceFile(f, 'idFront');
-                        }}
-                      />
-                    </label>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                        <Camera className="w-3 h-3 text-blue-600" />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'idFront');
+                          }}
+                        />
+                      </label>
+                      <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 text-[11px] font-semibold text-white cursor-pointer shrink-0">
+                        <Upload className="w-3 h-3" />
+                        <span>{idFrontUrl ? (lang === 'hi' ? 'बदलें' : 'Change') : (lang === 'hi' ? 'चुनें' : 'Upload')}</span>
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'idFront');
+                          }}
+                        />
+                      </label>
+                    </div>
                   </div>
 
                   {/* Back Slot */}
@@ -1573,19 +2537,34 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                         )}
                       </div>
                     </div>
-                    <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 text-[11px] font-semibold text-white cursor-pointer shrink-0">
-                      <Upload className="w-3 h-3" />
-                      <span>{idBackUrl ? (lang === 'hi' ? 'बदलें' : 'Change') : (lang === 'hi' ? 'चुनें' : 'Upload')}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.pdf"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) void handlePickedSourceFile(f, 'idBack');
-                        }}
-                      />
-                    </label>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                        <Camera className="w-3 h-3 text-blue-600" />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'idBack');
+                          }}
+                        />
+                      </label>
+                      <label className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 text-[11px] font-semibold text-white cursor-pointer shrink-0">
+                        <Upload className="w-3 h-3" />
+                        <span>{idBackUrl ? (lang === 'hi' ? 'बदलें' : 'Change') : (lang === 'hi' ? 'चुनें' : 'Upload')}</span>
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePickedSourceFile(f, 'idBack');
+                          }}
+                        />
+                      </label>
+                    </div>
                   </div>
                 </div>
 

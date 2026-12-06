@@ -1,6 +1,6 @@
 import type { PrintJob } from '../types';
 
-export type JobStatusFilter = 'all' | 'pending' | 'printing' | 'completed' | 'whatsapp';
+export type JobStatusFilter = 'all' | 'pending' | 'printing' | 'completed' | 'whatsapp' | 'delivery';
 export type FileTypeFilter = 'all' | 'pdf' | 'image' | 'word';
 export type JobSortBy = 'newest' | 'status' | 'fileType';
 export type FileCategory = 'pdf' | 'image' | 'word' | 'other';
@@ -81,6 +81,7 @@ export function filterAndSortJobs(
     const matchesStatus =
       statusFilter === 'all' ||
       (statusFilter === 'whatsapp' && job.source === 'whatsapp') ||
+      (statusFilter === 'delivery' && job.fulfillmentMode === 'delivery') ||
       (statusFilter === 'pending' && getStatusBucket(job) === 'pending') ||
       (statusFilter === 'printing' && job.printStatus === 'printing') ||
       (statusFilter === 'completed' && job.printStatus === 'completed');

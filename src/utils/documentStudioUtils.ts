@@ -11,12 +11,17 @@ export interface CropRectNormalized {
   h: number; // 0..1
 }
 
+export type ImageFilterPreset = 'none' | 'bw_scan' | 'vivid' | 'grayscale' | 'warm';
+
 export interface ImageTransformOptions {
   crop: CropRectNormalized;
   rotateDeg: number; // 0 | 90 | 180 | 270
   flipH?: boolean;
+  flipV?: boolean;
   brightness?: number; // 100 default (60..160)
   contrast?: number; // 100 default (60..180)
+  saturation?: number; // 100 default (0..200)
+  filterPreset?: ImageFilterPreset;
   bwEnhance?: boolean;
 }
 
@@ -218,13 +223,17 @@ export async function renderTransformedImageDataUrl(
   rCtx.save();
   rCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
   rCtx.rotate((rot * Math.PI) / 180);
-  if (opts.flipH) {
-    rCtx.scale(-1, 1);
+  if (opts.flipH || opts.flipV) {
+    rCtx.scale(opts.flipH ? -1 : 1, opts.flipV ? -1 : 1);
   }
   const brightness = opts.brightness ?? 100;
   const contrast = opts.contrast ?? 100;
-  const grayscale = opts.bwEnhance ? 100 : 0;
-  rCtx.filter = `brightness(${brightness}%) contrast(${contrast}%) grayscale(${grayscale}%)`;
+  const saturation = opts.saturation ?? 100;
+  const preset = opts.filterPreset || (opts.bwEnhance ? 'bw_scan' : 'none');
+  const grayscale = preset === 'bw_scan' || preset === 'grayscale' || opts.bwEnhance ? 100 : 0;
+  const sepia = preset === 'warm' ? 35 : 0;
+  const effSaturate = preset === 'vivid' ? Math.max(saturation, 135) : saturation;
+  rCtx.filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${effSaturate}%) grayscale(${grayscale}%) sepia(${sepia}%)`;
   rCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
   rCtx.restore();
 
@@ -608,4 +617,186 @@ export async function slicePdfByPageRange(
     isSubset: true,
   };
 }
+
+export type CollageLayoutId =
+  | '2_v'
+  | '2_h'
+  | '3_left'
+  | '3_top'
+  | '4_grid'
+  | '6_grid'
+  | '9_grid';
+
+export interface CollageSlotItem {
+  id: string;
+  url: string;
+  fit?: 'cover' | 'contain';
+}
+
+export interface CollageConfig {
+  slots: Array<CollageSlotItem | null>;
+  layout: CollageLayoutId;
+  paper: 'A4' | 'Photo_4x6';
+  gapMm: number;
+  radiusPx: number;
+  bgColor: string;
+  showBorder: boolean;
+}
+
+export function getCollageLayoutRects(layout: CollageLayoutId): Array<[number, number, number, number]> {
+  switch (layout) {
+    case '2_v':
+      return [
+        [0, 0, 1, 0.5],
+        [0, 0.5, 1, 0.5],
+      ];
+    case '2_h':
+      return [
+        [0, 0, 0.5, 1],
+        [0.5, 0, 0.5, 1],
+      ];
+    case '3_left':
+      return [
+        [0, 0, 0.55, 1],
+        [0.55, 0, 0.45, 0.5],
+        [0.55, 0.5, 0.45, 0.5],
+      ];
+    case '3_top':
+      return [
+        [0, 0, 1, 0.55],
+        [0, 0.55, 0.5, 0.45],
+        [0.5, 0.55, 0.5, 0.45],
+      ];
+    case '4_grid':
+      return [
+        [0, 0, 0.5, 0.5],
+        [0.5, 0, 0.5, 0.5],
+        [0, 0.5, 0.5, 0.5],
+        [0.5, 0.5, 0.5, 0.5],
+      ];
+    case '6_grid':
+      return [
+        [0, 0, 0.5, 1 / 3],
+        [0.5, 0, 0.5, 1 / 3],
+        [0, 1 / 3, 0.5, 1 / 3],
+        [0.5, 1 / 3, 0.5, 1 / 3],
+        [0, 2 / 3, 0.5, 1 / 3],
+        [0.5, 2 / 3, 0.5, 1 / 3],
+      ];
+    case '9_grid':
+      return [
+        [0, 0, 1 / 3, 1 / 3],
+        [1 / 3, 0, 1 / 3, 1 / 3],
+        [2 / 3, 0, 1 / 3, 1 / 3],
+        [0, 1 / 3, 1 / 3, 1 / 3],
+        [1 / 3, 1 / 3, 1 / 3, 1 / 3],
+        [2 / 3, 1 / 3, 1 / 3, 1 / 3],
+        [0, 2 / 3, 1 / 3, 1 / 3],
+        [1 / 3, 2 / 3, 1 / 3, 1 / 3],
+        [2 / 3, 2 / 3, 1 / 3, 1 / 3],
+      ];
+  }
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const rad = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+export async function renderCollageCanvas(
+  cfg: CollageConfig,
+  dpi = 200
+): Promise<{ canvas: HTMLCanvasElement; pagePt: [number, number] }> {
+  const mmToPx = (mm: number) => Math.round((mm / 25.4) * dpi);
+  const paperMm = cfg.paper === 'Photo_4x6' ? { w: 101.6, h: 152.4 } : { w: 210, h: 297 };
+  const pagePt: [number, number] =
+    cfg.paper === 'Photo_4x6' ? [288, 432] : [595.28, 841.89];
+
+  const pageWpx = mmToPx(paperMm.w);
+  const pageHpx = mmToPx(paperMm.h);
+  const marginPx = mmToPx(cfg.paper === 'Photo_4x6' ? 4 : 7);
+  const gapPx = mmToPx(Math.max(0, cfg.gapMm));
+  const radPx = Math.round((cfg.radiusPx / 100) * Math.min(pageWpx, pageHpx) * 0.08);
+
+  const rects = getCollageLayoutRects(cfg.layout);
+  const loadedImgs = await Promise.all(
+    rects.map((_, idx) => {
+      const slot = cfg.slots[idx];
+      return slot?.url ? loadImageElement(slot.url).catch(() => null) : Promise.resolve(null);
+    })
+  );
+
+  const canvas = document.createElement('canvas');
+  canvas.width = pageWpx;
+  canvas.height = pageHpx;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+
+  ctx.fillStyle = cfg.bgColor || '#ffffff';
+  ctx.fillRect(0, 0, pageWpx, pageHpx);
+
+  const innerW = pageWpx - marginPx * 2;
+  const innerH = pageHpx - marginPx * 2;
+
+  for (let i = 0; i < rects.length; i++) {
+    const [nx, ny, nw, nh] = rects[i];
+    const x = marginPx + nx * innerW + gapPx / 2;
+    const y = marginPx + ny * innerH + gapPx / 2;
+    const w = Math.max(8, nw * innerW - gapPx);
+    const h = Math.max(8, nh * innerH - gapPx);
+
+    ctx.save();
+    traceRoundedRect(ctx, x, y, w, h, radPx);
+    ctx.clip();
+
+    const img = loadedImgs[i];
+    const slot = cfg.slots[i];
+    if (img) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(x, y, w, h);
+      drawImageContainOrCover(ctx, img, x, y, w, h, slot?.fit === 'contain' ? 'contain' : 'cover');
+    } else {
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `bold ${Math.max(12, Math.round(dpi * 0.14))}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`+ Photo ${i + 1}`, x + w / 2, y + h / 2);
+    }
+    ctx.restore();
+
+    if (cfg.showBorder || !img) {
+      ctx.save();
+      traceRoundedRect(ctx, x, y, w, h, radPx);
+      ctx.strokeStyle = img ? '#cbd5e1' : '#94a3b8';
+      ctx.lineWidth = Math.max(1, Math.round(dpi / 140));
+      if (!img) {
+        ctx.setLineDash([Math.round(dpi * 0.04), Math.round(dpi * 0.03)]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  return { canvas, pagePt };
+}
+
 

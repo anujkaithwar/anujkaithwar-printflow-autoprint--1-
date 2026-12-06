@@ -17,6 +17,7 @@ export type PaymentMethodType =
   | 'upi_qr'
   | 'upi_sandbox'
   | 'cash_counter'
+  | 'cod'
   | 'webhook'
   | 'cashfree'
   | 'razorpay'
@@ -24,6 +25,53 @@ export type PaymentMethodType =
   | 'paytm'
   | 'loyalty_points'
   | 'admin_free';
+
+export type FulfillmentMode = 'pickup' | 'delivery';
+export type DeliveryStatus =
+  | 'pending'
+  | 'printed'
+  | 'packed'
+  | 'shipped'
+  | 'delivered'
+  | 'cancelled';
+
+export interface DeliveryLocationPoint {
+  lat: number;
+  lng: number;
+  address?: string;
+  accuracy?: number;
+  note?: string;
+  updatedAt?: string;
+}
+
+export interface DeliveryAddress {
+  id?: string;
+  label?: string;
+  fullName: string;
+  phone: string;
+  addressLine1: string;
+  addressLine2?: string;
+  landmark?: string;
+  city: string;
+  pincode: string;
+  lat?: number;
+  lng?: number;
+  updatedAt?: string;
+}
+
+export interface DeliveryHistoryEvent {
+  status: DeliveryStatus;
+  timestamp: string;
+  note?: string;
+}
+
+export interface DeliverySettings {
+  enabled: boolean;
+  minPages: number;
+  deliveryCharge: number;
+  cashOnDeliveryEnabled: boolean;
+  shopLocation?: DeliveryLocationPoint;
+}
 
 export type PrinterConnectionType = 'usb' | 'wifi' | 'lan' | 'bluetooth' | 'shared' | 'virtual' | 'unknown';
 
@@ -60,6 +108,7 @@ export interface CustomerProfile {
   loyaltyPoints: number;
   totalJobsCompleted: number;
   createdAt: string;
+  savedAddresses?: DeliveryAddress[];
 }
 
 export interface AdSenseSettings {
@@ -83,6 +132,7 @@ export interface PricingBreakdown {
   unitRate: number;
   multiplier: number;
   duplexDiscount: number;
+  deliveryCharge?: number;
   subtotal: number;
   totalAmount: number;
   currency: string;
@@ -144,6 +194,39 @@ export interface PrintJob {
   commissionPercent?: number;
   commissionAmount?: number;
   shopNetAmount?: number;
+  fulfillmentMode?: FulfillmentMode;
+  deliveryAddress?: DeliveryAddress;
+  deliveryStatus?: DeliveryStatus;
+  deliveryHistory?: DeliveryHistoryEvent[];
+  liveRiderLocation?: DeliveryLocationPoint;
+  shopLocation?: DeliveryLocationPoint;
+  batchId?: string;
+  batchCode?: string;
+}
+
+export interface PrintBatch {
+  id: string;
+  batchCode: string;
+  shopId: string;
+  shopName: string;
+  source: JobSource;
+  customerName: string;
+  customerPhone: string;
+  jobIds: string[];
+  totalJobs: number;
+  totalPages: number;
+  totalAmount: number;
+  deliveryCharge?: number;
+  fulfillmentMode?: FulfillmentMode;
+  deliveryAddress?: DeliveryAddress;
+  deliveryStatus?: DeliveryStatus;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: PaymentMethodType;
+  utrNumber?: string;
+  upiUri: string;
+  gatewayOrderId?: string;
+  createdAt: string;
+  paidAt?: string;
 }
 
 export type PrintStatusLabel = 'Pending' | 'Printing' | 'Completed' | 'Error' | 'Cancelled';
@@ -167,6 +250,12 @@ export interface PrintStatusSnapshot {
   printedAt: string | null;
   dispatchedToPcAt: string | null;
   updatedAt: string;
+  fulfillmentMode?: FulfillmentMode;
+  deliveryStatus?: DeliveryStatus;
+  deliveryHistory?: DeliveryHistoryEvent[];
+  liveRiderLocation?: DeliveryLocationPoint;
+  deliveryAddress?: DeliveryAddress;
+  shopLocation?: DeliveryLocationPoint;
   job: PrintJob;
 }
 
@@ -266,7 +355,16 @@ export interface BusinessSettings {
     earnMode: LoyaltyEarnMode;
     earnRate: number;
   };
+  delivery?: DeliverySettings;
+  serviceAutoFee?: ServiceAutoFeeSettings;
   adsense: AdSenseSettings;
+}
+
+export interface ServiceAutoFeeSettings {
+  enabled: boolean;
+  flatFee: number;
+  percentFee: number;
+  autoApplyToNewServices: boolean;
 }
 
 export interface ShopConfig {
@@ -336,7 +434,10 @@ export interface PublicConfig {
   };
   formats: BusinessSettings['formats'];
   loyalty: BusinessSettings['loyalty'];
+  delivery?: DeliverySettings;
   adsense?: AdSenseSettings;
+  announcements?: AnnouncementItem[];
+  services?: DigitalServiceItem[];
   shops: PublicShopSummary[];
 }
 
@@ -490,4 +591,100 @@ export interface AdminAnalyticsResponse {
   revenueTrendsPerShop: ShopRevenueTrendPoint[];
   peakHours: PeakHourPoint[];
 }
+
+export type ServiceFieldType = 'text' | 'number' | 'tel' | 'date' | 'textarea' | 'select' | 'file';
+
+export interface ServiceFormField {
+  id: string;
+  label: string;
+  labelHi?: string;
+  type: ServiceFieldType;
+  required: boolean;
+  placeholder?: string;
+  options?: string[];
+}
+
+export interface DigitalServiceItem {
+  id: string;
+  shopId: string;
+  code: string;
+  title: string;
+  titleHi?: string;
+  category: string;
+  description: string;
+  pricingMode: 'fixed' | 'auto_plus_fee' | 'quote_later';
+  basePrice: number;
+  serviceFeeFlat?: number;
+  serviceFeePercent?: number;
+  autoFeeSourceFieldId?: string;
+  active: boolean;
+  isDefault?: boolean;
+  fields: ServiceFormField[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ServiceRequestStatus =
+  | 'submitted'
+  | 'quoted'
+  | 'payment_pending'
+  | 'paid'
+  | 'processing'
+  | 'ready'
+  | 'completed'
+  | 'rejected';
+
+export interface ServiceRequestAttachment {
+  id: string;
+  fieldId: string;
+  fieldLabel: string;
+  originalFilename: string;
+  storedFilename: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface ServiceRequestItem {
+  id: string;
+  requestCode: string;
+  serviceId: string;
+  serviceTitle: string;
+  category: string;
+  shopId: string;
+  shopName: string;
+  customerPhone: string;
+  customerName: string;
+  formValues: Record<string, string>;
+  attachments: ServiceRequestAttachment[];
+  baseAmount?: number;
+  serviceFeeAmount?: number;
+  quotedAmount: number | null;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: PaymentMethodType;
+  utrNumber?: string;
+  paidAt?: string;
+  status: ServiceRequestStatus;
+  adminNote?: string;
+  resultAttachment?: ServiceRequestAttachment;
+  linkedPrintJobId?: string;
+  upiUri?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AnnouncementTone = 'info' | 'urgent' | 'offer';
+
+export interface AnnouncementItem {
+  id: string;
+  shopId: string;
+  scope: 'global' | 'shop';
+  text: string;
+  linkUrl?: string;
+  linkLabel?: string;
+  tone: AnnouncementTone;
+  active: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 

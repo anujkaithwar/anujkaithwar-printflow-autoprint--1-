@@ -4,6 +4,32 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
+// Case A Google Maps Quota & Auth Error Listener (before render)
+if (typeof window !== 'undefined') {
+  const win = window as Window & { gm_authFailure?: () => void };
+  win.gm_authFailure = () => {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded', { detail: 'gm_authFailure' }));
+  };
+  const origConsoleError = console.error.bind(console);
+  console.error = (...args: unknown[]) => {
+    origConsoleError(...args);
+    try {
+      const joined = args
+        .map((a) => (typeof a === 'string' ? a : a instanceof Error ? a.message : String(a)))
+        .join(' ');
+      if (
+        joined.includes('OverQuotaMapError') ||
+        joined.includes('QuotaExceededError') ||
+        joined.includes('OVER_QUERY_LIMIT')
+      ) {
+        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded', { detail: joined }));
+      }
+    } catch {
+      // Ignore error inspector issues
+    }
+  };
+}
+
 try {
   if ('serviceWorker' in navigator) {
     let refreshing = false;

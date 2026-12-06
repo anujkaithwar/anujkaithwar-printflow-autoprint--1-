@@ -442,6 +442,231 @@ function uuidv4(): string
     return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
 }
 
+function createDefaultDigitalServicesForShopPhp(string $shopId): array
+{
+    $now = gmdate('c');
+    return [
+        [
+            'id' => "svc-{$shopId}-estamp",
+            'shopId' => $shopId,
+            'code' => 'ESTAMP',
+            'title' => 'e-Stamp Paper Print',
+            'titleHi' => 'ई-स्टाम्प पेपर प्रिंट (e-Stamp)',
+            'category' => 'Stamp & Legal',
+            'description' => 'Apply for e-Stamp paper print (Affidavit, Rent Agreement, Loan, Indemnity). Fee depends on stamp duty.',
+            'pricingMode' => 'quote_later',
+            'basePrice' => 0,
+            'active' => true,
+            'isDefault' => true,
+            'fields' => [
+                ['id' => 'state', 'label' => 'State / Jurisdiction', 'labelHi' => 'राज्य चुनें', 'type' => 'select', 'required' => true, 'options' => ['Uttar Pradesh', 'Delhi', 'Madhya Pradesh', 'Bihar', 'Maharashtra', 'Rajasthan', 'Other']],
+                ['id' => 'stamp_value', 'label' => 'Stamp Duty Amount (INR)', 'labelHi' => 'स्टाम्प कीमत (₹ जैसे 10, 50, 100, 500)', 'type' => 'number', 'required' => true, 'placeholder' => '100'],
+                ['id' => 'purpose', 'label' => 'Purpose / Article', 'labelHi' => 'किस काम के लिए (जैसे शपथ पत्र / किरायानामा)', 'type' => 'text', 'required' => true, 'placeholder' => 'Affidavit / Rent Agreement'],
+                ['id' => 'first_party', 'label' => 'First Party Name', 'labelHi' => 'प्रथम पक्ष का नाम', 'type' => 'text', 'required' => true, 'placeholder' => 'Full legal name'],
+                ['id' => 'second_party', 'label' => 'Second Party Name', 'labelHi' => 'द्वितीय पक्ष का नाम', 'type' => 'text', 'required' => true, 'placeholder' => 'Other party / Self'],
+                ['id' => 'draft_doc', 'label' => 'Aadhaar / Draft Document (Optional)', 'labelHi' => 'आधार कार्ड या ड्राफ्ट अपलोड (वैकल्पिक)', 'type' => 'file', 'required' => false],
+            ],
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => "svc-{$shopId}-pan",
+            'shopId' => $shopId,
+            'code' => 'PANCARD',
+            'title' => 'PAN Card Form / Correction',
+            'titleHi' => 'पैन कार्ड नया फॉर्म / सुधार आवेदन',
+            'category' => 'PAN & Tax',
+            'description' => 'New PAN Card (Form 49A), Name/DOB correction, or Reprint request.',
+            'pricingMode' => 'fixed',
+            'basePrice' => 150,
+            'active' => true,
+            'isDefault' => true,
+            'fields' => [
+                ['id' => 'pan_type', 'label' => 'Application Type', 'labelHi' => 'आवेदन का प्रकार', 'type' => 'select', 'required' => true, 'options' => ['New PAN Card (Form 49A)', 'PAN Correction / Update', 'Lost PAN Reprint']],
+                ['id' => 'applicant_name', 'label' => 'Applicant Full Name', 'labelHi' => 'आवेदक का पूरा नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'father_name', 'label' => "Father's Full Name", 'labelHi' => 'पिता का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'dob', 'label' => 'Date of Birth', 'labelHi' => 'जन्म तिथि', 'type' => 'date', 'required' => true],
+                ['id' => 'aadhaar_no', 'label' => 'Aadhaar / Old PAN Number', 'labelHi' => 'आधार नंबर (या पुराना पैन नंबर)', 'type' => 'text', 'required' => true],
+                ['id' => 'pan_docs', 'label' => 'Aadhaar + Passport Photo Upload', 'labelHi' => 'आधार कार्ड व फोटो अपलोड करें', 'type' => 'file', 'required' => true],
+            ],
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => "svc-{$shopId}-income",
+            'shopId' => $shopId,
+            'code' => 'INCOME',
+            'title' => 'Income Certificate (Aay)',
+            'titleHi' => 'आय प्रमाण पत्र (Income Certificate)',
+            'category' => 'Govt Certificates',
+            'description' => 'Online form submission and verified print for State Income Certificate.',
+            'pricingMode' => 'fixed',
+            'basePrice' => 100,
+            'active' => true,
+            'isDefault' => true,
+            'fields' => [
+                ['id' => 'applicant_name', 'label' => 'Applicant Full Name', 'labelHi' => 'आवेदक का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'guardian_name', 'label' => 'Father / Husband Name', 'labelHi' => 'पिता / पति का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'annual_income', 'label' => 'Total Annual Family Income (INR)', 'labelHi' => 'वार्षिक पारिवारिक आय (₹)', 'type' => 'number', 'required' => true, 'placeholder' => '48000'],
+                ['id' => 'address', 'label' => 'Full Residential Address & Tehsil', 'labelHi' => 'पूरा पता, ग्राम/वार्ड व तहसील', 'type' => 'textarea', 'required' => true],
+                ['id' => 'income_docs', 'label' => 'Aadhaar + Photo + Self Declaration', 'labelHi' => 'आधार, फोटो व स्वप्रमाणित घोषणा पत्र अपलोड', 'type' => 'file', 'required' => true],
+            ],
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => "svc-{$shopId}-caste",
+            'shopId' => $shopId,
+            'code' => 'CASTE',
+            'title' => 'Caste Certificate (Jati)',
+            'titleHi' => 'जाति प्रमाण पत्र (Caste Certificate)',
+            'category' => 'Govt Certificates',
+            'description' => 'Apply for OBC / SC / ST / EWS Caste Certificate online with print.',
+            'pricingMode' => 'fixed',
+            'basePrice' => 100,
+            'active' => true,
+            'isDefault' => true,
+            'fields' => [
+                ['id' => 'applicant_name', 'label' => 'Applicant Full Name', 'labelHi' => 'आवेदक का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'father_name', 'label' => 'Father Name', 'labelHi' => 'पिता का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'caste_category', 'label' => 'Category', 'labelHi' => 'श्रेणी चुनें', 'type' => 'select', 'required' => true, 'options' => ['OBC', 'SC', 'ST', 'EWS', 'General']],
+                ['id' => 'sub_caste', 'label' => 'Caste / Sub-Caste Name', 'labelHi' => 'जाति / उपजाति का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'address', 'label' => 'Full Address & Tehsil', 'labelHi' => 'पूरा पता व तहसील', 'type' => 'textarea', 'required' => true],
+                ['id' => 'caste_docs', 'label' => 'Aadhaar + Photo + Proof Document', 'labelHi' => 'आधार, फोटो व प्रमाण अपलोड करें', 'type' => 'file', 'required' => true],
+            ],
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => "svc-{$shopId}-niwas",
+            'shopId' => $shopId,
+            'code' => 'NIWAS',
+            'title' => 'Domicile Certificate (Niwas)',
+            'titleHi' => 'निवास प्रमाण पत्र (Domicile / Niwas)',
+            'category' => 'Govt Certificates',
+            'description' => 'State Domicile / Residence Certificate application and print service.',
+            'pricingMode' => 'fixed',
+            'basePrice' => 100,
+            'active' => true,
+            'isDefault' => true,
+            'fields' => [
+                ['id' => 'applicant_name', 'label' => 'Applicant Full Name', 'labelHi' => 'आवेदक का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'guardian_name', 'label' => 'Father / Husband Name', 'labelHi' => 'पिता / पति का नाम', 'type' => 'text', 'required' => true],
+                ['id' => 'years_stay', 'label' => 'Residing Since (Years or Birth)', 'labelHi' => 'निवास अवधि (वर्ष या जन्म से)', 'type' => 'text', 'required' => true, 'placeholder' => 'Since Birth / 15 Years'],
+                ['id' => 'address', 'label' => 'Full Permanent Address', 'labelHi' => 'पूरा स्थायी पता', 'type' => 'textarea', 'required' => true],
+                ['id' => 'niwas_docs', 'label' => 'Aadhaar + Photo + Ration/Electricity Proof', 'labelHi' => 'आधार, फोटो व निवास प्रमाण अपलोड', 'type' => 'file', 'required' => true],
+            ],
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+    ];
+}
+
+function sanitizeServiceFieldsPhp($rawFields): array
+{
+    if (!is_array($rawFields)) {
+        return [];
+    }
+    $allowed = ['text', 'number', 'tel', 'date', 'textarea', 'select', 'file'];
+    $out = [];
+    foreach (array_slice($rawFields, 0, 25) as $i => $f) {
+        if (!is_array($f)) {
+            continue;
+        }
+        $label = substr(trim((string) ($f['label'] ?? '')), 0, 80);
+        if ($label === '') {
+            continue;
+        }
+        $type = in_array((string) ($f['type'] ?? ''), $allowed, true) ? (string) $f['type'] : 'text';
+        $rawId = substr(preg_replace('/[^a-z0-9_]/', '_', strtolower(trim((string) ($f['id'] ?? '')))), 0, 40);
+        $id = $rawId !== '' ? $rawId : ('field_' . ($i + 1));
+        $row = [
+            'id' => $id,
+            'label' => $label,
+            'type' => $type,
+            'required' => !empty($f['required']),
+        ];
+        if (!empty($f['labelHi']) && is_string($f['labelHi'])) {
+            $row['labelHi'] = substr(trim($f['labelHi']), 0, 80);
+        }
+        if (!empty($f['placeholder']) && is_string($f['placeholder'])) {
+            $row['placeholder'] = substr(trim($f['placeholder']), 0, 80);
+        }
+        if ($type === 'select' && is_array($f['options'] ?? null)) {
+            $opts = array_values(array_filter(array_map(static fn($o) => substr(trim((string) $o), 0, 60), $f['options'])));
+            if (count($opts) > 0) {
+                $row['options'] = array_slice($opts, 0, 25);
+            }
+        }
+        $out[] = $row;
+    }
+    return $out;
+}
+
+function refreshServiceRequestUpiPhp(array &$item, array $settings): void
+{
+    $amt = $item['quotedAmount'] ?? null;
+    if ($amt !== null && is_numeric($amt) && (float) $amt > 0 && ($item['paymentStatus'] ?? '') !== 'paid') {
+        $item['upiUri'] = buildUpiUri((string) $item['id'], (string) $item['requestCode'], (float) $amt, $settings);
+    } else {
+        unset($item['upiUri']);
+    }
+}
+
+function syncBatchTotalsPhp(array &$state, int $batchIdx, array $settings): array
+{
+    $batch = $state['batches'][$batchIdx];
+    $jobIdSet = array_flip(is_array($batch['jobIds'] ?? null) ? $batch['jobIds'] : []);
+    $batchJobIndices = [];
+    foreach ($state['jobs'] as $jIdx => $j) {
+        if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+            $batchJobIndices[] = $jIdx;
+        }
+    }
+    $totalPages = 0;
+    foreach ($batchJobIndices as $jIdx) {
+        $j = $state['jobs'][$jIdx];
+        $totalPages += ((int) ($j['printablePages'] ?? 1)) * max(1, (int) ($j['options']['copies'] ?? 1));
+    }
+    $minPages = max(1, (int) ($settings['delivery']['minPages'] ?? 100));
+    $deliveryAllowed = !empty($settings['delivery']['enabled']) && $totalPages >= $minPages;
+    if (($batch['fulfillmentMode'] ?? 'pickup') === 'delivery' && !$deliveryAllowed) {
+        $batch['fulfillmentMode'] = 'pickup';
+        $batch['deliveryCharge'] = 0;
+        foreach ($batchJobIndices as $jIdx) {
+            $state['jobs'][$jIdx]['fulfillmentMode'] = 'pickup';
+        }
+    }
+    $deliveryCharge = (($batch['fulfillmentMode'] ?? 'pickup') === 'delivery' && $deliveryAllowed)
+        ? max(0.0, round((float) ($settings['delivery']['deliveryCharge'] ?? 0), 2))
+        : 0.0;
+    $totalAmount = 0.0;
+    $validIds = [];
+    foreach ($batchJobIndices as $pos => $jIdx) {
+        $j = &$state['jobs'][$jIdx];
+        $mode = ($pos === 0 && ($batch['fulfillmentMode'] ?? 'pickup') === 'delivery' && $deliveryAllowed) ? 'delivery' : 'pickup';
+        $j['pricingBreakdown'] = computePricing((int) $j['printablePages'], $j['options'], $settings, $mode);
+        $j['upiUri'] = buildUpiUri((string) $j['id'], (string) $j['code'], (float) $j['pricingBreakdown']['totalAmount'], $settings);
+        $j['loyaltyPointsEarned'] = computeJobLoyaltyPoints((int) $j['printablePages'], (int) $j['options']['copies'], (float) $j['pricingBreakdown']['totalAmount'], $settings['loyalty']);
+        $totalAmount += (float) $j['pricingBreakdown']['totalAmount'];
+        $validIds[] = (string) $j['id'];
+    }
+    unset($j);
+    $totalAmount = round($totalAmount, 2);
+    $batch['jobIds'] = $validIds;
+    $batch['totalJobs'] = count($validIds);
+    $batch['totalPages'] = $totalPages;
+    $batch['deliveryCharge'] = $deliveryCharge;
+    $batch['totalAmount'] = $totalAmount;
+    $batch['upiUri'] = buildUpiUri((string) $batch['id'], (string) $batch['batchCode'], $totalAmount, $settings);
+    $state['batches'][$batchIdx] = $batch;
+    $jobsOut = [];
+    foreach ($batchJobIndices as $jIdx) {
+        $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
+    }
+    return $jobsOut;
+}
+
 function defaultSettings(): array
 {
     return [
@@ -503,6 +728,23 @@ function defaultSettings(): array
             'bottomBannerSlotId' => '',
             'adFormat' => 'auto',
         ],
+        'delivery' => [
+            'enabled' => false,
+            'minPages' => 100,
+            'deliveryCharge' => 40,
+            'cashOnDeliveryEnabled' => false,
+            'shopLocation' => [
+                'lat' => null,
+                'lng' => null,
+                'address' => '',
+            ],
+        ],
+        'serviceAutoFee' => [
+            'enabled' => false,
+            'flatFee' => 30,
+            'percentFee' => 0,
+            'autoApplyToNewServices' => true,
+        ],
     ];
 }
 
@@ -513,6 +755,17 @@ function mergeSettings(?array $raw): array
         return $def;
     }
     $rp = is_array($raw['payment'] ?? null) ? $raw['payment'] : [];
+    $rd = is_array($raw['delivery'] ?? null) ? $raw['delivery'] : [];
+    $rSaf = is_array($raw['serviceAutoFee'] ?? null) ? $raw['serviceAutoFee'] : [];
+    $rLoc = is_array($rd['shopLocation'] ?? null) ? $rd['shopLocation'] : [];
+    $latVal = (isset($rLoc['lat']) && is_numeric($rLoc['lat'])) ? (float) $rLoc['lat'] : null;
+    $lngVal = (isset($rLoc['lng']) && is_numeric($rLoc['lng'])) ? (float) $rLoc['lng'] : null;
+    if ($latVal !== null && abs($latVal) > 90) {
+        $latVal = null;
+    }
+    if ($lngVal !== null && abs($lngVal) > 180) {
+        $lngVal = null;
+    }
     return [
         'shopName' => (string) ($raw['shopName'] ?? $def['shopName']),
         'shopTagline' => (string) ($raw['shopTagline'] ?? $def['shopTagline']),
@@ -538,6 +791,23 @@ function mergeSettings(?array $raw): array
         'formats' => array_merge($def['formats'], is_array($raw['formats'] ?? null) ? $raw['formats'] : []),
         'loyalty' => array_merge($def['loyalty'], is_array($raw['loyalty'] ?? null) ? $raw['loyalty'] : []),
         'adsense' => array_merge($def['adsense'], is_array($raw['adsense'] ?? null) ? $raw['adsense'] : []),
+        'delivery' => [
+            'enabled' => !empty($rd['enabled']),
+            'minPages' => max(1, min(5000, (int) ($rd['minPages'] ?? 100))),
+            'deliveryCharge' => max(0.0, min(5000.0, round((float) ($rd['deliveryCharge'] ?? 40), 2))),
+            'cashOnDeliveryEnabled' => !empty($rd['cashOnDeliveryEnabled']),
+            'shopLocation' => [
+                'lat' => $latVal,
+                'lng' => $lngVal,
+                'address' => substr(trim((string) ($rLoc['address'] ?? '')), 0, 200),
+            ],
+        ],
+        'serviceAutoFee' => [
+            'enabled' => !empty($rSaf['enabled']),
+            'flatFee' => max(0.0, min(10000.0, round((float) ($rSaf['flatFee'] ?? 30), 2))),
+            'percentFee' => max(0.0, min(100.0, round((float) ($rSaf['percentFee'] ?? 0), 2))),
+            'autoApplyToNewServices' => array_key_exists('autoApplyToNewServices', $rSaf) ? (bool) $rSaf['autoApplyToNewServices'] : true,
+        ],
     ];
 }
 
@@ -572,9 +842,17 @@ function normalizeState(array $parsed): array
         }, $parsed['shops']))
         : [createDefaultShop(is_array($parsed['settings'] ?? null) ? $parsed['settings'] : null)];
 
+    $services = is_array($parsed['services'] ?? null)
+        ? array_values($parsed['services'])
+        : array_merge(...array_map(static fn($s) => createDefaultDigitalServicesForShopPhp((string) $s['id']), $shops));
+
     return [
         'shops' => $shops,
         'jobs' => is_array($parsed['jobs'] ?? null) ? array_values($parsed['jobs']) : [],
+        'batches' => is_array($parsed['batches'] ?? null) ? array_values($parsed['batches']) : [],
+        'services' => $services,
+        'serviceRequests' => is_array($parsed['serviceRequests'] ?? null) ? array_values($parsed['serviceRequests']) : [],
+        'announcements' => is_array($parsed['announcements'] ?? null) ? array_values($parsed['announcements']) : [],
         'whatsappLogs' => is_array($parsed['whatsappLogs'] ?? null) ? array_values($parsed['whatsappLogs']) : [],
         'loyaltyAccounts' => is_array($parsed['loyaltyAccounts'] ?? null) ? $parsed['loyaltyAccounts'] : [],
         'customerAccounts' => is_array($parsed['customerAccounts'] ?? null) ? $parsed['customerAccounts'] : [],
@@ -866,6 +1144,78 @@ function verifyCustomerTokenPhp(string $token): ?string
     return null;
 }
 
+function sanitizeDeliveryAddressPhp($raw, string $fallbackPhone = ''): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $fullName = substr(trim((string) ($raw['fullName'] ?? '')), 0, 80);
+    $rawPhone = substr(trim((string) ($raw['phone'] ?? $fallbackPhone)), 0, 20);
+    $phoneKey = normalizeTenDigitPhone($rawPhone);
+    $line1 = substr(trim((string) ($raw['addressLine1'] ?? '')), 0, 200);
+    $line2 = substr(trim((string) ($raw['addressLine2'] ?? '')), 0, 160);
+    $landmark = substr(trim((string) ($raw['landmark'] ?? '')), 0, 120);
+    $city = substr(trim((string) ($raw['city'] ?? '')), 0, 80);
+    $pincode = substr(trim((string) ($raw['pincode'] ?? '')), 0, 12);
+    $label = substr(trim((string) ($raw['label'] ?? '')), 0, 40) ?: 'Home';
+
+    if (strlen($fullName) < 2 || $phoneKey === '' || strlen($line1) < 4 || strlen($city) < 2 || strlen($pincode) < 4) {
+        return null;
+    }
+
+    $out = [
+        'id' => (!empty($raw['id']) && is_string($raw['id'])) ? substr(trim($raw['id']), 0, 64) : uuidv4(),
+        'label' => $label,
+        'fullName' => $fullName,
+        'phone' => $phoneKey,
+        'addressLine1' => $line1,
+        'city' => $city,
+        'pincode' => $pincode,
+    ];
+    if ($line2 !== '') {
+        $out['addressLine2'] = $line2;
+    }
+    if ($landmark !== '') {
+        $out['landmark'] = $landmark;
+    }
+    if (isset($raw['lat'], $raw['lng']) && is_numeric($raw['lat']) && is_numeric($raw['lng'])) {
+        $lat = (float) $raw['lat'];
+        $lng = (float) $raw['lng'];
+        if (abs($lat) <= 90 && abs($lng) <= 180) {
+            $out['lat'] = round($lat, 6);
+            $out['lng'] = round($lng, 6);
+        }
+    }
+    return $out;
+}
+
+function upsertCustomerSavedAddressPhp(array &$state, string $phoneKey, array $addr): void
+{
+    if (!isset($state['customerAccounts'][$phoneKey]) || !is_array($state['customerAccounts'][$phoneKey])) {
+        return;
+    }
+    $list = is_array($state['customerAccounts'][$phoneKey]['savedAddresses'] ?? null)
+        ? array_values($state['customerAccounts'][$phoneKey]['savedAddresses'])
+        : [];
+    $norm = static fn(string $s): string => strtolower(trim($s));
+    $foundIdx = -1;
+    foreach ($list as $i => $a) {
+        if (
+            (!empty($addr['id']) && ($a['id'] ?? '') === $addr['id'])
+            || ($norm((string) ($a['addressLine1'] ?? '')) === $norm((string) $addr['addressLine1']) && $norm((string) ($a['pincode'] ?? '')) === $norm((string) $addr['pincode']))
+        ) {
+            $foundIdx = $i;
+            break;
+        }
+    }
+    if ($foundIdx >= 0) {
+        $list[$foundIdx] = $addr;
+    } else {
+        array_unshift($list, $addr);
+    }
+    $state['customerAccounts'][$phoneKey]['savedAddresses'] = array_slice($list, 0, 8);
+}
+
 function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
 {
     $acct = $state['customerAccounts'][$phoneKey] ?? null;
@@ -888,6 +1238,7 @@ function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
             'name' => (string) $acct['name'],
             'loyaltyPoints' => is_array($loy) ? (int) ($loy['points'] ?? 0) : 0,
             'totalJobsCompleted' => is_array($loy) ? (int) ($loy['totalJobsCompleted'] ?? 0) : 0,
+            'savedAddresses' => is_array($acct['savedAddresses'] ?? null) ? array_values($acct['savedAddresses']) : [],
             'createdAt' => (string) ($acct['createdAt'] ?? gmdate('c')),
         ],
         'recentJobs' => $recent,
@@ -987,6 +1338,11 @@ function sanitizeJobForPublic(array $job): array
     $out = $job;
     unset($out['printSubsetFilename'], $out['commissionPercent'], $out['commissionAmount'], $out['shopNetAmount']);
     $out['customerPhone'] = maskPhone((string) ($job['customerPhone'] ?? ''));
+    if (is_array($job['deliveryAddress'] ?? null)) {
+        $da = $job['deliveryAddress'];
+        $da['phone'] = !empty($da['phone']) ? maskPhone((string) $da['phone']) : '';
+        $out['deliveryAddress'] = $da;
+    }
     $out['utrNumber'] = !empty($job['utrNumber'])
         ? substr((string) $job['utrNumber'], 0, 4) . '••••' . substr((string) $job['utrNumber'], -3)
         : null;
@@ -1091,7 +1447,7 @@ function resolvePrintableFilePhp(array $job): array
     return ['path' => $originalPath, 'sliced' => false];
 }
 
-function computePricing(int $printablePages, array $options, array $settings): array
+function computePricing(int $printablePages, array $options, array $settings, string $fulfillmentMode = 'pickup'): array
 {
     $pr = $settings['pricing'];
     $copies = max(1, min(200, (int) ($options['copies'] ?? 1)));
@@ -1114,9 +1470,13 @@ function computePricing(int $printablePages, array $options, array $settings): a
     $subtotal = round($printablePages * $copies * $rawPerSheet, 2);
     $discount = round($subtotal * $duplexRate, 2);
     $after = max(0.0, $subtotal - $discount);
-    $total = max((float) $pr['minOrderAmount'], round($after, 2));
+    $printTotal = max((float) $pr['minOrderAmount'], round($after, 2));
+    $deliveryCharge = ($fulfillmentMode === 'delivery' && !empty($settings['delivery']['enabled']))
+        ? max(0.0, round((float) ($settings['delivery']['deliveryCharge'] ?? 0), 2))
+        : 0.0;
+    $total = round($printTotal + $deliveryCharge, 2);
 
-    return [
+    $res = [
         'unitRate' => $unitRate,
         'multiplier' => $multiplier,
         'duplexDiscount' => $discount,
@@ -1124,6 +1484,55 @@ function computePricing(int $printablePages, array $options, array $settings): a
         'totalAmount' => $total,
         'currency' => 'INR',
     ];
+    if ($deliveryCharge > 0) {
+        $res['deliveryCharge'] = $deliveryCharge;
+    }
+    return $res;
+}
+
+function canDispatchOrPrintJobPhp(array $job): bool
+{
+    return (($job['paymentStatus'] ?? '') === 'paid') || (($job['paymentMethod'] ?? '') === 'cod');
+}
+
+function ensureDeliveryOrderInitializedPhp(array &$job, array $shop, string $note): void
+{
+    if (($job['fulfillmentMode'] ?? '') !== 'delivery') {
+        return;
+    }
+    if (empty($job['shopLocation']) && is_array($shop['settings']['delivery']['shopLocation'] ?? null)) {
+        $job['shopLocation'] = $shop['settings']['delivery']['shopLocation'];
+    }
+    if (empty($job['deliveryStatus'])) {
+        $job['deliveryStatus'] = 'pending';
+    }
+    if (!is_array($job['deliveryHistory'] ?? null) || count($job['deliveryHistory']) === 0) {
+        $job['deliveryHistory'] = [
+            [
+                'status' => $job['deliveryStatus'],
+                'timestamp' => gmdate('c'),
+                'note' => $note,
+            ],
+        ];
+    }
+}
+
+function markDeliveryPrintedIfApplicablePhp(array &$job, string $note = 'Document printed & ready for packing'): void
+{
+    if (($job['fulfillmentMode'] ?? '') !== 'delivery') {
+        return;
+    }
+    $st = (string) ($job['deliveryStatus'] ?? '');
+    if ($st === '' || $st === 'pending') {
+        $job['deliveryStatus'] = 'printed';
+        $hist = is_array($job['deliveryHistory'] ?? null) ? array_values($job['deliveryHistory']) : [];
+        $hist[] = [
+            'status' => 'printed',
+            'timestamp' => gmdate('c'),
+            'note' => substr($note, 0, 180),
+        ];
+        $job['deliveryHistory'] = $hist;
+    }
 }
 
 function buildUpiUri(string $jobId, string $code, float $amount, array $settings): string
@@ -1140,10 +1549,13 @@ function buildUpiUri(string $jobId, string $code, float $amount, array $settings
     ]);
 }
 
-function pickAssignedPrinter(array $options, array $settings): string
+function pickAssignedPrinter(array $options, array $settings, string $mimeType = '', string $fileExtension = ''): string
 {
-    if (($options['paperSize'] ?? 'A4') === 'Photo_4x6') {
-        return (string) $settings['printers']['photoPrinterName'];
+    $ext = strtolower($fileExtension);
+    $mime = strtolower($mimeType);
+    $isPhoto = str_starts_with($mime, 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
+    if (($options['paperSize'] ?? 'A4') === 'Photo_4x6' || ($isPhoto && ($options['colorMode'] ?? 'bw') === 'color')) {
+        return (string) ($settings['printers']['photoPrinterName'] ?: $settings['printers']['colorPrinterName']);
     }
     return (($options['colorMode'] ?? 'bw') === 'color')
         ? (string) $settings['printers']['colorPrinterName']
@@ -1513,7 +1925,7 @@ function buildMinimalTestPdfPhp(string $shopName, string $endpoint): string
 function completeAutoPrintPhp(array &$state, int $jobIdx): void
 {
     $job =& $state['jobs'][$jobIdx];
-    if (($job['paymentStatus'] ?? '') !== 'paid') {
+    if (!canDispatchOrPrintJobPhp($job)) {
         return;
     }
     $shopIdx = 0;
@@ -1560,6 +1972,7 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
                 $job['dispatchStage'] = 'printed_by_network';
                 $job['dispatchMessage'] = (string) ($netRes['message'] ?? 'Printed via Network Printer');
                 awardLoyaltyPointsForJob($state, $job);
+                markDeliveryPrintedIfApplicablePhp($job, $job['dispatchMessage']);
                 return;
             }
             if ($pcOnline) {
@@ -1794,8 +2207,70 @@ if ($route === '/api/public/config' && $method === 'GET') {
             'bottomBannerSlotId' => (string) ($s['adsense']['bottomBannerSlotId'] ?? ''),
             'adFormat' => (string) ($s['adsense']['adFormat'] ?? 'auto'),
         ],
+        'delivery' => $s['delivery'] ?? defaultSettings()['delivery'],
+        'announcements' => array_values(array_filter(
+            is_array($state['announcements'] ?? null) ? $state['announcements'] : [],
+            static fn($a) => !empty($a['active']) && (($a['scope'] ?? '') === 'global' || ($a['shopId'] ?? '') === $shop['id'])
+        )),
+        'services' => array_values(array_filter(
+            is_array($state['services'] ?? null) ? $state['services'] : [],
+            static fn($sv) => !empty($sv['active']) && ($sv['shopId'] ?? '') === $shop['id']
+        )),
         'shops' => $publicShops,
     ]);
+}
+
+// 3a. Google Maps Geocoding Proxy
+if ($route === '/api/maps/geocode' && $method === 'GET') {
+    $mapsKey = trim((string) (getenv('GOOGLE_MAPS_API_KEY') ?: getenv('VITE_GOOGLE_MAPS_API_KEY') ?: ($customConfig['google_maps_api_key'] ?? '')));
+    $hasLatLng = isset($_GET['lat'], $_GET['lng']) && is_numeric($_GET['lat']) && is_numeric($_GET['lng'])
+        && abs((float) $_GET['lat']) <= 90 && abs((float) $_GET['lng']) <= 180;
+    $address = substr(trim((string) ($_GET['address'] ?? '')), 0, 220);
+
+    if (!$hasLatLng && strlen($address) < 2) {
+        sendJson(['ok' => false, 'error' => 'Provide either lat & lng or a valid address query.'], 400);
+    }
+    if ($mapsKey === '') {
+        sendJson(['ok' => false, 'fallback' => true, 'error' => 'Google Maps Geocoding key is not configured on the server.', 'results' => []]);
+    }
+    $params = ['key' => $mapsKey];
+    if ($hasLatLng) {
+        $params['latlng'] = ((float) $_GET['lat']) . ',' . ((float) $_GET['lng']);
+    } else {
+        $params['address'] = $address;
+        $params['region'] = 'in';
+    }
+    $gResp = httpJsonRequest('GET', 'https://maps.googleapis.com/maps/api/geocode/json?' . http_build_query($params));
+    if (($gResp['status'] ?? 0) === 429 || (($gResp['data']['status'] ?? '') === 'OVER_QUERY_LIMIT')) {
+        sendJson(['ok' => false, 'quotaExceeded' => true, 'error' => 'Google Maps Geocoding quota exceeded. Please enter your address manually.', 'results' => []], 429);
+    }
+    if (($gResp['data']['status'] ?? '') !== 'OK' || !is_array($gResp['data']['results'] ?? null) || count($gResp['data']['results']) === 0) {
+        sendJson(['ok' => false, 'status' => $gResp['data']['status'] ?? 'ZERO_RESULTS', 'error' => $gResp['data']['error_message'] ?? 'No matching address found.', 'results' => []]);
+    }
+    $mapped = [];
+    foreach (array_slice($gResp['data']['results'], 0, 5) as $item) {
+        $comps = is_array($item['address_components'] ?? null) ? $item['address_components'] : [];
+        $pickComp = static function (array $types) use ($comps): string {
+            foreach ($comps as $c) {
+                $ct = is_array($c['types'] ?? null) ? $c['types'] : [];
+                foreach ($types as $t) {
+                    if (in_array($t, $ct, true)) {
+                        return (string) ($c['long_name'] ?? '');
+                    }
+                }
+            }
+            return '';
+        };
+        $mapped[] = [
+            'formattedAddress' => (string) ($item['formatted_address'] ?? ''),
+            'lat' => $item['geometry']['location']['lat'] ?? null,
+            'lng' => $item['geometry']['location']['lng'] ?? null,
+            'city' => $pickComp(['locality', 'administrative_area_level_2', 'administrative_area_level_1']),
+            'pincode' => $pickComp(['postal_code']),
+            'landmark' => $pickComp(['sublocality_level_1', 'neighborhood', 'point_of_interest']),
+        ];
+    }
+    sendJson(['ok' => true, 'top' => $mapped[0], 'results' => $mapped]);
 }
 
 // 3b. Dynamic ads.txt
@@ -1912,6 +2387,33 @@ if ($route === '/api/customer/me' && $method === 'GET') {
         sendJson(['error' => 'Customer account not found.'], 401);
     }
     sendJson($payload);
+}
+
+if ($route === '/api/customer/addresses' && $method === 'PUT') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to manage your delivery addresses.'], 401);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct)) {
+        sendJson(['error' => 'Customer account not found.'], 401);
+    }
+    $body = getJsonBody();
+    if (($body['action'] ?? '') === 'delete' && !empty($body['addressId']) && is_string($body['addressId'])) {
+        $tid = trim($body['addressId']);
+        $currList = is_array($acct['savedAddresses'] ?? null) ? $acct['savedAddresses'] : [];
+        $state['customerAccounts'][$phoneKey]['savedAddresses'] = array_values(array_filter($currList, static fn($a) => ($a['id'] ?? '') !== $tid));
+        saveState($pdo, $state);
+        sendJson(buildCustomerAuthPayloadPhp($state, $phoneKey));
+    }
+    $cleanAddr = sanitizeDeliveryAddressPhp($body['address'] ?? $body, (string) $acct['phone']);
+    if ($cleanAddr === null) {
+        sendJson(['error' => 'Enter full name, 10-digit phone, street address, city, and pincode.'], 400);
+    }
+    upsertCustomerSavedAddressPhp($state, $phoneKey, $cleanAddr);
+    saveState($pdo, $state);
+    sendJson(array_merge(['address' => $cleanAddr], buildCustomerAuthPayloadPhp($state, $phoneKey) ?: []));
 }
 
 // 4. Loyalty Balance
@@ -2035,7 +2537,7 @@ if ($route === '/api/jobs' && $method === 'POST') {
         'paymentStatus' => 'pending',
         'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $settings),
         'printStatus' => 'awaiting_payment',
-        'assignedPrinter' => pickAssignedPrinter($options, $settings),
+        'assignedPrinter' => pickAssignedPrinter($options, $settings, (string) ($file['type'] ?: ''), $ext),
         'createdAt' => gmdate('c'),
         'notes' => substr(trim((string) ($_POST['notes'] ?? '')), 0, 200),
         'loyaltyPointsEarned' => computeJobLoyaltyPoints($printablePages, $copies, (float) $pricing['totalAmount'], $settings['loyalty']),
@@ -2077,20 +2579,38 @@ if (preg_match('#^/api/jobs/([^/]+)/options$#', $route, $m) && $method === 'PATC
         'orientation' => in_array((string) ($body['orientation'] ?? ''), ['portrait', 'landscape', 'auto'], true) ? (string) $body['orientation'] : $currOpts['orientation'],
     ];
     $printablePages = parsePageRangeCount($newOpts['pageRange'], (int) $state['jobs'][$jobIdx]['detectedPages']);
-    $pricing = computePricing($printablePages, $newOpts, $shop['settings']);
+    $fulfill = (string) ($state['jobs'][$jobIdx]['fulfillmentMode'] ?? 'pickup');
+    $effPages = $printablePages * max(1, (int) $newOpts['copies']);
+    $minDelPages = max(1, (int) ($shop['settings']['delivery']['minPages'] ?? 100));
+    if ($fulfill === 'delivery' && (empty($shop['settings']['delivery']['enabled']) || $effPages < $minDelPages)) {
+        $fulfill = 'pickup';
+        $state['jobs'][$jobIdx]['fulfillmentMode'] = 'pickup';
+    }
+    $pricing = computePricing($printablePages, $newOpts, $shop['settings'], $fulfill);
     $state['jobs'][$jobIdx]['options'] = $newOpts;
     $state['jobs'][$jobIdx]['printablePages'] = $printablePages;
     $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
     $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $shop['settings']);
-    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($newOpts, $shop['settings']);
+    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($newOpts, $shop['settings'], (string) ($state['jobs'][$jobIdx]['mimeType'] ?? ''), (string) ($state['jobs'][$jobIdx]['fileExtension'] ?? ''));
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, $newOpts['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']);
     $targetKey = normalizePageRangeKeyPhp($newOpts['pageRange']);
     $storedKey = normalizePageRangeKeyPhp((string) ($state['jobs'][$jobIdx]['printSubsetPageRange'] ?? ''));
     if (!isCustomPdfPageRangePhp($state['jobs'][$jobIdx]) || $targetKey !== $storedKey) {
         unlinkPrintSubsetPhp($state['jobs'][$jobIdx]);
     }
+    $out = ['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => ''];
+    $bId = (string) ($state['jobs'][$jobIdx]['batchId'] ?? '');
+    if ($bId !== '') {
+        foreach ($state['batches'] as $bIdx => $b) {
+            if (($b['id'] ?? '') === $bId) {
+                $out['batchJobs'] = syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+                $out['batch'] = $state['batches'][$bIdx];
+                break;
+            }
+        }
+    }
     saveState($pdo, $state);
-    sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
+    sendJson($out);
 }
 
 // 8b. Replace Job File (Edited / Cropped / Passport / ID Card / Unlocked PDF before payment)
@@ -2158,7 +2678,14 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     $opts['pageRange'] = 'all';
 
     $printablePages = parsePageRangeCount('all', $detectedPages);
-    $pricing = computePricing($printablePages, $opts, $settings);
+    $fulfill = (string) ($state['jobs'][$jobIdx]['fulfillmentMode'] ?? 'pickup');
+    $effPages = $printablePages * max(1, (int) ($opts['copies'] ?? 1));
+    $minDelPages = max(1, (int) ($settings['delivery']['minPages'] ?? 100));
+    if ($fulfill === 'delivery' && (empty($settings['delivery']['enabled']) || $effPages < $minDelPages)) {
+        $fulfill = 'pickup';
+        $state['jobs'][$jobIdx]['fulfillmentMode'] = 'pickup';
+    }
+    $pricing = computePricing($printablePages, $opts, $settings, $fulfill);
 
     $state['jobs'][$jobIdx]['originalFilename'] = $originalName;
     $state['jobs'][$jobIdx]['storedFilename'] = $newStoredName;
@@ -2170,8 +2697,579 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     $state['jobs'][$jobIdx]['options'] = $opts;
     $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
     $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $settings);
-    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($opts, $settings);
+    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($opts, $settings, (string) ($file['type'] ?: ''), $ext);
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, (int) $opts['copies'], (float) $pricing['totalAmount'], $settings['loyalty']);
+    $bId = (string) ($state['jobs'][$jobIdx]['batchId'] ?? '');
+    if ($bId !== '') {
+        foreach ($state['batches'] as $bIdx => $b) {
+            if (($b['id'] ?? '') === $bId) {
+                syncBatchTotalsPhp($state, $bIdx, $settings);
+                break;
+            }
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
+}
+
+// 8c. Remove unpaid single job (or remove file from unpaid batch)
+if (preg_match('#^/api/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    $target = $state['jobs'][$jobIdx];
+    if (($target['paymentStatus'] ?? '') === 'paid' || ($target['paymentMethod'] ?? '') === 'cod') {
+        sendJson(['error' => 'Confirmed or paid jobs cannot be removed.'], 400);
+    }
+    array_splice($state['jobs'], $jobIdx, 1);
+    unlinkPrintSubsetPhp($target);
+    try {
+        $fp = resolveUploadFilePath((string) ($target['storedFilename'] ?? ''));
+        if (file_exists($fp)) {
+            @unlink($fp);
+        }
+    } catch (Throwable $e) {
+        // Ignore cleanup failure
+    }
+    $bId = (string) ($target['batchId'] ?? '');
+    if ($bId !== '') {
+        foreach ($state['batches'] as $bIdx => $b) {
+            if (($b['id'] ?? '') === $bId) {
+                $remIds = array_values(array_filter((array) ($b['jobIds'] ?? []), static fn($id) => $id !== $jobId));
+                $state['batches'][$bIdx]['jobIds'] = $remIds;
+                if (count($remIds) === 0) {
+                    array_splice($state['batches'], $bIdx, 1);
+                    saveState($pdo, $state);
+                    sendJson(['ok' => true, 'batch' => null, 'jobs' => []]);
+                } else {
+                    $shop = resolveShop($state, (string) $b['shopId']);
+                    $jobsOut = syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+                    saveState($pdo, $state);
+                    sendJson(['ok' => true, 'batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut, 'qrDataUrl' => '']);
+                }
+            }
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'batch' => null, 'jobs' => []]);
+}
+
+// 8c-batch. Multi-File Batch Upload & Payment Routes
+if ($route === '/api/jobs/batch' && $method === 'POST') {
+    $shop = resolveShop($state, (string) ($_POST['shopId'] ?? ''));
+    $settings = $shop['settings'];
+    $rawPhone = trim((string) ($_POST['customerPhone'] ?? ''));
+    $phoneKey = normalizeTenDigitPhone($rawPhone);
+    if ($phoneKey === '') {
+        sendJson(['error' => 'Valid 10-digit customer mobile number is required before uploading for print.'], 400);
+    }
+    if (empty($_FILES['files']) || !is_array($_FILES['files']['name'] ?? null)) {
+        sendJson(['error' => 'Select one or more files to create a multi-print batch.'], 400);
+    }
+    $names = $_FILES['files']['name'];
+    $tmps = $_FILES['files']['tmp_name'];
+    $sizes = $_FILES['files']['size'];
+    $types = $_FILES['files']['type'];
+    $errs = $_FILES['files']['error'];
+    $count = count($names);
+    if ($count === 0) {
+        sendJson(['error' => 'Select one or more files.'], 400);
+    }
+    $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    $allowed = array_map('strtolower', (array) ($settings['formats']['allowedExtensions'] ?? []));
+    for ($i = 0; $i < $count; $i++) {
+        if (($errs[$i] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            sendJson(['error' => 'File upload error on item #' . ($i + 1)], 400);
+        }
+        if ((int) $sizes[$i] > $maxBytes) {
+            sendJson(['error' => 'File exceeds max size of ' . $settings['formats']['maxFileSizeMb'] . ' MB.'], 400);
+        }
+        $ext = '.' . strtolower(pathinfo(basename((string) $names[$i]), PATHINFO_EXTENSION) ?: 'bin');
+        if (!in_array($ext, $allowed, true)) {
+            sendJson(['error' => "Unsupported file format ({$ext})."], 400);
+        }
+    }
+
+    $batchIdx = -1;
+    $exBatchId = trim((string) ($_POST['existingBatchId'] ?? ''));
+    if ($exBatchId !== '') {
+        foreach ($state['batches'] as $idx => $b) {
+            if (($b['id'] ?? '') === $exBatchId && ($b['paymentStatus'] ?? '') !== 'paid') {
+                $batchIdx = $idx;
+                break;
+            }
+        }
+    }
+    $acctName = (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '');
+    $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: ($acctName ?: 'Walk-in Customer');
+    $src = in_array((string) ($_POST['source'] ?? ''), ['kiosk_qr', 'whatsapp'], true) ? (string) $_POST['source'] : 'web_upload';
+    if ($batchIdx < 0) {
+        $bId = uuidv4();
+        $bCode = 'PB-' . random_int(1000, 9999);
+        $newBatch = [
+            'id' => $bId,
+            'batchCode' => $bCode,
+            'shopId' => $shop['id'],
+            'shopName' => $settings['shopName'],
+            'source' => $src,
+            'customerName' => $custName,
+            'customerPhone' => substr($rawPhone, 0, 20),
+            'jobIds' => [],
+            'totalJobs' => 0,
+            'totalPages' => 0,
+            'totalAmount' => 0,
+            'paymentStatus' => 'pending',
+            'upiUri' => '',
+            'createdAt' => gmdate('c'),
+        ];
+        $exJobId = trim((string) ($_POST['existingJobId'] ?? ''));
+        if ($exJobId !== '') {
+            foreach ($state['jobs'] as $jIdx => $j) {
+                if (($j['id'] ?? '') === $exJobId && ($j['paymentStatus'] ?? '') !== 'paid' && ($j['shopId'] ?? '') === $shop['id']) {
+                    $state['jobs'][$jIdx]['batchId'] = $bId;
+                    $state['jobs'][$jIdx]['batchCode'] = $bCode;
+                    $newBatch['jobIds'][] = $exJobId;
+                    break;
+                }
+            }
+        }
+        array_unshift($state['batches'], $newBatch);
+        $batchIdx = 0;
+    }
+
+    $batchId = (string) $state['batches'][$batchIdx]['id'];
+    $batchCode = (string) $state['batches'][$batchIdx]['batchCode'];
+    $perOpts = json_decode((string) ($_POST['optionsJson'] ?? '[]'), true);
+    if (!is_array($perOpts)) {
+        $perOpts = [];
+    }
+    $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+    for ($i = 0; $i < $count; $i++) {
+        $origName = basename((string) $names[$i]);
+        $ext = '.' . strtolower(pathinfo($origName, PATHINFO_EXTENSION) ?: 'bin');
+        $stored = uuidv4() . $ext;
+        $dest = resolveUploadFilePath($stored);
+        if (!@move_uploaded_file((string) $tmps[$i], $dest)) {
+            sendJson(['error' => 'Failed to save uploaded file.'], 500);
+        }
+        $detected = detectPageCountPhp($dest, $ext);
+        $mime = (string) ($types[$i] ?: 'application/octet-stream');
+        $isImg = str_starts_with(strtolower($mime), 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
+        $ov = is_array($perOpts[$i] ?? null) ? $perOpts[$i] : [];
+        $colorMode = in_array((string) ($ov['colorMode'] ?? ''), ['bw', 'color'], true)
+            ? (string) $ov['colorMode']
+            : ($isImg ? 'color' : (($_POST['defaultColorMode'] ?? 'bw') === 'color' ? 'color' : 'bw'));
+        $paperSize = in_array((string) ($ov['paperSize'] ?? ''), $allowedPapers, true) ? (string) $ov['paperSize'] : 'A4';
+        $sides = ($ov['sides'] ?? 'single') === 'double' ? 'double' : 'single';
+        $copies = max(1, min(200, (int) ($ov['copies'] ?? 1)));
+        $pageRange = substr((string) ($ov['pageRange'] ?? 'all'), 0, 64);
+        $orientation = in_array((string) ($ov['orientation'] ?? ''), ['portrait', 'landscape'], true) ? (string) $ov['orientation'] : 'auto';
+        $printable = parsePageRangeCount($pageRange, $detected);
+        $opts = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+        $pricing = computePricing($printable, $opts, $settings, 'pickup');
+        $id = uuidv4();
+        $code = 'PF-' . random_int(1000, 9999);
+        $job = [
+            'id' => $id,
+            'shopId' => $shop['id'],
+            'shopName' => $settings['shopName'],
+            'code' => $code,
+            'pin' => (string) random_int(100000, 999999),
+            'source' => $src,
+            'customerName' => $state['batches'][$batchIdx]['customerName'],
+            'customerPhone' => $state['batches'][$batchIdx]['customerPhone'],
+            'originalFilename' => $origName,
+            'storedFilename' => $stored,
+            'mimeType' => $mime,
+            'fileExtension' => $ext,
+            'fileSizeBytes' => (int) $sizes[$i],
+            'detectedPages' => $detected,
+            'printablePages' => $printable,
+            'options' => $opts,
+            'pricingBreakdown' => $pricing,
+            'paymentStatus' => 'pending',
+            'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $settings),
+            'printStatus' => 'awaiting_payment',
+            'assignedPrinter' => pickAssignedPrinter($opts, $settings, $mime, $ext),
+            'createdAt' => gmdate('c'),
+            'notes' => "Batch {$batchCode} ({$origName})",
+            'batchId' => $batchId,
+            'batchCode' => $batchCode,
+            'loyaltyPointsEarned' => computeJobLoyaltyPoints($printable, $copies, (float) $pricing['totalAmount'], $settings['loyalty']),
+            'loyaltyAwarded' => false,
+        ];
+        array_unshift($state['jobs'], $job);
+        $state['batches'][$batchIdx]['jobIds'][] = $id;
+    }
+    linkCustomerPhoneToShopPhp($state, $state['batches'][$batchIdx]['customerPhone'], (string) $shop['id']);
+    $jobsOut = syncBatchTotalsPhp($state, $batchIdx, $settings);
+    saveState($pdo, $state);
+    sendJson(['batch' => $state['batches'][$batchIdx], 'jobs' => $jobsOut, 'qrDataUrl' => ''], 201);
+}
+
+if (preg_match('#^/api/batches/([^/]+)$#', $route, $m) && $method === 'GET') {
+    $q = strtoupper(trim($m[1]));
+    foreach ($state['batches'] as $bIdx => $b) {
+        if (strtoupper((string) ($b['id'] ?? '')) === $q || strtoupper((string) ($b['batchCode'] ?? '')) === $q) {
+            $shop = resolveShop($state, (string) $b['shopId']);
+            $jobsOut = syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+            sendJson(['batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut, 'qrDataUrl' => '']);
+        }
+    }
+    sendJson(['error' => 'Print batch not found.'], 404);
+}
+
+if (preg_match('#^/api/batches/([^/]+)/delivery$#', $route, $m) && $method === 'POST') {
+    $bIdx = -1;
+    foreach ($state['batches'] as $idx => $b) {
+        if (($b['id'] ?? '') === $m[1]) {
+            $bIdx = $idx;
+            break;
+        }
+    }
+    if ($bIdx < 0) {
+        sendJson(['error' => 'Print batch not found.'], 404);
+    }
+    if (($state['batches'][$bIdx]['paymentStatus'] ?? '') === 'paid' || ($state['batches'][$bIdx]['paymentMethod'] ?? '') === 'cod') {
+        sendJson(['error' => 'Delivery options cannot be modified after confirmation.'], 400);
+    }
+    $body = getJsonBody();
+    $shop = resolveShop($state, (string) $state['batches'][$bIdx]['shopId']);
+    $jobIdSet = array_flip((array) ($state['batches'][$bIdx]['jobIds'] ?? []));
+    $mode = ($body['fulfillmentMode'] ?? 'pickup') === 'delivery' ? 'delivery' : 'pickup';
+    if ($mode === 'pickup') {
+        $state['batches'][$bIdx]['fulfillmentMode'] = 'pickup';
+        unset($state['batches'][$bIdx]['deliveryAddress']);
+        foreach ($state['jobs'] as $jIdx => $j) {
+            if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+                $state['jobs'][$jIdx]['fulfillmentMode'] = 'pickup';
+                unset($state['jobs'][$jIdx]['deliveryAddress']);
+            }
+        }
+        $jobsOut = syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+        saveState($pdo, $state);
+        sendJson(['batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut, 'qrDataUrl' => '']);
+    }
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to your Customer Account to use Home Delivery.'], 401);
+    }
+    $delCfg = $shop['settings']['delivery'] ?? [];
+    if (empty($delCfg['enabled'])) {
+        sendJson(['error' => 'Home delivery is currently inactive for this shop.'], 403);
+    }
+    $totalPages = 0;
+    foreach ($state['jobs'] as $j) {
+        if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+            $totalPages += ((int) ($j['printablePages'] ?? 1)) * max(1, (int) ($j['options']['copies'] ?? 1));
+        }
+    }
+    $minPages = max(1, (int) ($delCfg['minPages'] ?? 100));
+    if ($totalPages < $minPages) {
+        sendJson(['error' => "Home delivery requires at least {$minPages} printable pages (batch total: {$totalPages})."], 400);
+    }
+    $cleanAddress = sanitizeDeliveryAddressPhp($body['address'] ?? null, (string) ($state['batches'][$bIdx]['customerPhone'] ?: $phoneKey));
+    if ($cleanAddress === null) {
+        sendJson(['error' => 'Enter valid full name, 10-digit phone, street address, city, and pincode.'], 400);
+    }
+    $state['batches'][$bIdx]['fulfillmentMode'] = 'delivery';
+    $state['batches'][$bIdx]['deliveryAddress'] = $cleanAddress;
+    $state['batches'][$bIdx]['deliveryStatus'] = 'pending';
+    foreach ($state['jobs'] as $jIdx => $j) {
+        if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+            $state['jobs'][$jIdx]['fulfillmentMode'] = 'delivery';
+            $state['jobs'][$jIdx]['deliveryAddress'] = $cleanAddress;
+            $state['jobs'][$jIdx]['deliveryStatus'] = 'pending';
+            if (!empty($delCfg['shopLocation'])) {
+                $state['jobs'][$jIdx]['shopLocation'] = $delCfg['shopLocation'];
+            }
+        }
+    }
+    $jobsOut = syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+    upsertCustomerSavedAddressPhp($state, $phoneKey, $cleanAddress);
+    saveState($pdo, $state);
+    sendJson(['batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut, 'qrDataUrl' => '']);
+}
+
+if (preg_match('#^/api/batches/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
+    $bIdx = -1;
+    foreach ($state['batches'] as $idx => $b) {
+        if (($b['id'] ?? '') === $m[1]) {
+            $bIdx = $idx;
+            break;
+        }
+    }
+    if ($bIdx < 0) {
+        sendJson(['error' => 'Print batch not found.'], 404);
+    }
+    $shop = resolveShop($state, (string) $state['batches'][$bIdx]['shopId']);
+    $jobIdSet = array_flip((array) ($state['batches'][$bIdx]['jobIds'] ?? []));
+    $body = getJsonBody();
+    $mode = (string) ($body['mode'] ?? 'upi_sandbox');
+    if ($mode === 'cod') {
+        $token = getBearerToken();
+        if ($token === '' || verifyCustomerTokenPhp($token) === null) {
+            sendJson(['error' => 'Please sign in to place a COD order.'], 401);
+        }
+        if (empty($shop['settings']['delivery']['enabled']) || empty($shop['settings']['delivery']['cashOnDeliveryEnabled'])) {
+            sendJson(['error' => 'Cash on Delivery (COD) is currently disabled.'], 403);
+        }
+        if (($state['batches'][$bIdx]['fulfillmentMode'] ?? '') !== 'delivery' || empty($state['batches'][$bIdx]['deliveryAddress'])) {
+            sendJson(['error' => 'Save delivery address before placing a COD order.'], 400);
+        }
+        $utr = 'COD-' . preg_replace('/[^A-Z0-9]/', '', (string) $state['batches'][$bIdx]['batchCode']);
+        $state['batches'][$bIdx]['paymentMethod'] = 'cod';
+        $state['batches'][$bIdx]['paymentStatus'] = 'pending';
+        $state['batches'][$bIdx]['utrNumber'] = $utr;
+        foreach ($state['jobs'] as $jIdx => $j) {
+            if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+                $state['jobs'][$jIdx]['paymentMethod'] = 'cod';
+                $state['jobs'][$jIdx]['paymentStatus'] = 'pending';
+                $state['jobs'][$jIdx]['utrNumber'] = $utr;
+                $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'COD Batch placed');
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                    completeAutoPrintPhp($state, $jIdx);
+                }
+            }
+        }
+    } else {
+        if ($mode === 'upi_sandbox' && empty($shop['settings']['payment']['sandboxInstantPayEnabled'])) {
+            sendJson(['error' => 'Sandbox instant confirmation is disabled.'], 403);
+        }
+        $now = gmdate('c');
+        $utr = substr(trim((string) ($body['utrNumber'] ?? '')), 0, 40) ?: ('UPI' . substr((string) time(), -8));
+        $pm = $mode === 'upi_sandbox' ? 'upi_sandbox' : 'upi_qr';
+        $state['batches'][$bIdx]['paymentStatus'] = 'paid';
+        $state['batches'][$bIdx]['paymentMethod'] = $pm;
+        $state['batches'][$bIdx]['utrNumber'] = $utr;
+        $state['batches'][$bIdx]['paidAt'] = $now;
+        foreach ($state['jobs'] as $jIdx => $j) {
+            if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+                $state['jobs'][$jIdx]['paymentStatus'] = 'paid';
+                $state['jobs'][$jIdx]['paymentMethod'] = $pm;
+                $state['jobs'][$jIdx]['utrNumber'] = $utr;
+                $state['jobs'][$jIdx]['paidAt'] = $now;
+                $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Batch paid & queued');
+                applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                    completeAutoPrintPhp($state, $jIdx);
+                }
+            }
+        }
+    }
+    $jobsOut = [];
+    foreach ($state['jobs'] as $j) {
+        if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+            $jobsOut[] = sanitizeJobForPublic($j);
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut]);
+}
+
+if (preg_match('#^/api/batches/([^/]+)/pay-loyalty$#', $route, $m) && $method === 'POST') {
+    $bIdx = -1;
+    foreach ($state['batches'] as $idx => $b) {
+        if (($b['id'] ?? '') === $m[1]) {
+            $bIdx = $idx;
+            break;
+        }
+    }
+    if ($bIdx < 0) {
+        sendJson(['error' => 'Print batch not found.'], 404);
+    }
+    $shop = resolveShop($state, (string) $state['batches'][$bIdx]['shopId']);
+    if (empty($shop['settings']['loyalty']['enabled'])) {
+        sendJson(['error' => 'Loyalty points redemption is disabled.'], 403);
+    }
+    syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+    $token = getBearerToken();
+    $tokenPhone = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    $batchPhone = normalizeTenDigitPhone((string) ($state['batches'][$bIdx]['customerPhone'] ?? ''));
+    $body = getJsonBody();
+    $bodyPhone = normalizeTenDigitPhone((string) ($body['phone'] ?? ''));
+    $targetPhone = $tokenPhone ?? (($batchPhone !== '' && $bodyPhone === $batchPhone) ? $batchPhone : '');
+    if ($targetPhone === '' || ($tokenPhone !== null && $batchPhone !== '' && $tokenPhone !== $batchPhone)) {
+        sendJson(['error' => 'Verify mobile number or sign in to redeem points.'], 403);
+    }
+    $acct = $state['loyaltyAccounts'][$targetPhone] ?? null;
+    $avail = is_array($acct) ? max(0, (int) ($acct['points'] ?? 0)) : 0;
+    $totalAmt = (float) ($state['batches'][$bIdx]['totalAmount'] ?? 0);
+    $reqPts = $totalAmt > 0 ? max(1, (int) ceil($totalAmt * 10)) : 0;
+    if ($reqPts <= 0 || $avail < $reqPts) {
+        sendJson(['error' => "Insufficient loyalty points. Need {$reqPts} points, available {$avail}."], 400);
+    }
+    $newBal = $avail - $reqPts;
+    $now = gmdate('c');
+    $state['loyaltyAccounts'][$targetPhone]['points'] = $newBal;
+    $state['loyaltyAccounts'][$targetPhone]['updatedAt'] = $now;
+    $state['batches'][$bIdx]['paymentStatus'] = 'paid';
+    $state['batches'][$bIdx]['paymentMethod'] = 'loyalty_points';
+    $state['batches'][$bIdx]['utrNumber'] = 'PTS-' . $reqPts;
+    $state['batches'][$bIdx]['paidAt'] = $now;
+    $jobIdSet = array_flip((array) ($state['batches'][$bIdx]['jobIds'] ?? []));
+    $jobsOut = [];
+    foreach ($state['jobs'] as $jIdx => $j) {
+        if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+            $state['jobs'][$jIdx]['paymentStatus'] = 'paid';
+            $state['jobs'][$jIdx]['paymentMethod'] = 'loyalty_points';
+            $state['jobs'][$jIdx]['utrNumber'] = 'PTS-' . $reqPts;
+            $state['jobs'][$jIdx]['loyaltyPointsEarned'] = 0;
+            $state['jobs'][$jIdx]['loyaltyAwarded'] = true;
+            $state['jobs'][$jIdx]['loyaltyCustomerBalance'] = $newBal;
+            $state['jobs'][$jIdx]['paidAt'] = $now;
+            $state['jobs'][$jIdx]['printStatus'] = 'queued';
+            ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Paid via Loyalty Points');
+            applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
+            if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                completeAutoPrintPhp($state, $jIdx);
+            }
+            $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut, 'redeemedPoints' => $reqPts, 'remainingPoints' => $newBal]);
+}
+
+if (preg_match('#^/api/batches/([^/]+)/gateway/(checkout|verify)$#', $route, $m) && $method === 'POST') {
+    $bIdx = -1;
+    foreach ($state['batches'] as $idx => $b) {
+        if (($b['id'] ?? '') === $m[1]) {
+            $bIdx = $idx;
+            break;
+        }
+    }
+    if ($bIdx < 0) {
+        sendJson(['error' => 'Print batch not found.'], 404);
+    }
+    $shop = resolveShop($state, (string) $state['batches'][$bIdx]['shopId']);
+    $payCfg = $shop['settings']['payment'];
+    $body = getJsonBody();
+    $gw = (string) ($body['gateway'] ?? $payCfg['activeGateway'] ?? 'cashfree');
+    if ($m[2] === 'checkout') {
+        syncBatchTotalsPhp($state, $bIdx, $shop['settings']);
+        $demoOrderId = 'demo_' . $gw . '_' . substr((string) time(), -8);
+        $state['batches'][$bIdx]['gatewayOrderId'] = $demoOrderId;
+        saveState($pdo, $state);
+        sendJson(['mode' => 'sandbox_demo', 'gateway' => $gw, 'environment' => 'sandbox', 'orderId' => $demoOrderId, 'amount' => $state['batches'][$bIdx]['totalAmount']]);
+    } else {
+        $now = gmdate('c');
+        $state['batches'][$bIdx]['paymentStatus'] = 'paid';
+        $state['batches'][$bIdx]['paymentMethod'] = in_array($gw, ['cashfree', 'razorpay', 'phonepe', 'paytm'], true) ? $gw : 'upi_qr';
+        $state['batches'][$bIdx]['utrNumber'] = strtoupper($gw) . '-GW-' . substr((string) time(), -6);
+        $state['batches'][$bIdx]['paidAt'] = $now;
+        $jobIdSet = array_flip((array) ($state['batches'][$bIdx]['jobIds'] ?? []));
+        $jobsOut = [];
+        foreach ($state['jobs'] as $jIdx => $j) {
+            if (isset($jobIdSet[(string) ($j['id'] ?? '')])) {
+                $state['jobs'][$jIdx]['paymentStatus'] = 'paid';
+                $state['jobs'][$jIdx]['paymentMethod'] = $state['batches'][$bIdx]['paymentMethod'];
+                $state['jobs'][$jIdx]['utrNumber'] = $state['batches'][$bIdx]['utrNumber'];
+                $state['jobs'][$jIdx]['paidAt'] = $now;
+                $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Verified & queued');
+                applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                    completeAutoPrintPhp($state, $jIdx);
+                }
+                $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
+            }
+        }
+        saveState($pdo, $state);
+        sendJson(['verified' => true, 'batch' => $state['batches'][$bIdx], 'jobs' => $jobsOut]);
+    }
+}
+
+// 8d. Set Job Fulfillment Mode ('pickup' or 100+ Page 'delivery')
+if (preg_match('#^/api/jobs/([^/]+)/delivery$#', $route, $m) && $method === 'POST') {
+    $jobId = $m[1];
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $jobId) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid' || ($state['jobs'][$jobIdx]['paymentMethod'] ?? '') === 'cod') {
+        sendJson(['error' => 'Delivery options cannot be modified after order confirmation.'], 400);
+    }
+    $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
+    $body = getJsonBody();
+    $reqMode = (($body['fulfillmentMode'] ?? '') === 'delivery') ? 'delivery' : 'pickup';
+
+    if ($reqMode === 'pickup') {
+        $pricing = computePricing(
+            (int) $state['jobs'][$jobIdx]['printablePages'],
+            $state['jobs'][$jobIdx]['options'],
+            $shop['settings'],
+            'pickup'
+        );
+        $state['jobs'][$jobIdx]['fulfillmentMode'] = 'pickup';
+        $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
+        $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $shop['settings']);
+        $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints(
+            (int) $state['jobs'][$jobIdx]['printablePages'],
+            (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1),
+            (float) $pricing['totalAmount'],
+            $shop['settings']['loyalty']
+        );
+        saveState($pdo, $state);
+        sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
+    }
+
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to your Customer Account to use Home Delivery.'], 401);
+    }
+    $delCfg = $shop['settings']['delivery'] ?? [];
+    if (empty($delCfg['enabled'])) {
+        sendJson(['error' => 'Home delivery is currently inactive for this shop.'], 403);
+    }
+    $totalPages = ((int) $state['jobs'][$jobIdx]['printablePages']) * max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
+    $minPages = max(1, (int) ($delCfg['minPages'] ?? 100));
+    if ($totalPages < $minPages) {
+        sendJson(['error' => "Home delivery requires at least {$minPages} printable pages (current job: {$totalPages} pages)."], 400);
+    }
+    $cleanAddr = sanitizeDeliveryAddressPhp($body['address'] ?? null, (string) ($state['jobs'][$jobIdx]['customerPhone'] ?? $phoneKey));
+    if ($cleanAddr === null) {
+        sendJson(['error' => 'Enter valid full name, 10-digit phone, street address, city, and pincode for delivery.'], 400);
+    }
+    $pricing = computePricing(
+        (int) $state['jobs'][$jobIdx]['printablePages'],
+        $state['jobs'][$jobIdx]['options'],
+        $shop['settings'],
+        'delivery'
+    );
+    $state['jobs'][$jobIdx]['fulfillmentMode'] = 'delivery';
+    $state['jobs'][$jobIdx]['deliveryAddress'] = $cleanAddr;
+    $state['jobs'][$jobIdx]['deliveryStatus'] = 'pending';
+    if (!empty($delCfg['shopLocation'])) {
+        $state['jobs'][$jobIdx]['shopLocation'] = $delCfg['shopLocation'];
+    }
+    $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
+    $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $shop['settings']);
+    $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints(
+        (int) $state['jobs'][$jobIdx]['printablePages'],
+        (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1),
+        (float) $pricing['totalAmount'],
+        $shop['settings']['loyalty']
+    );
+    upsertCustomerSavedAddressPhp($state, $phoneKey, $cleanAddr);
     saveState($pdo, $state);
     sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'qrDataUrl' => '']);
 }
@@ -2238,7 +3336,7 @@ if (preg_match('#^/api/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
         sendJson(['error' => 'File not found.'], 404);
     }
     $wantOriginal = (($_GET['original'] ?? '') === '1');
-    $wantPrintable = (($_GET['forPrint'] ?? '') === '1') || (($job['paymentStatus'] ?? '') === 'paid');
+    $wantPrintable = (($_GET['forPrint'] ?? '') === '1') || canDispatchOrPrintJobPhp($job);
     $filePath = resolveUploadFilePath((string) $job['storedFilename']);
     $sliced = false;
     if (!$wantOriginal && $wantPrintable) {
@@ -2266,7 +3364,7 @@ if (preg_match('#^/api/jobs/([^/]+)/file$#', $route, $m) && $method === 'GET') {
     exit;
 }
 
-// 10. Job Pay (UPI QR / Sandbox)
+// 10. Job Pay (UPI QR / Sandbox / COD)
 if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $jobId = $m[1];
     $jobIdx = -1;
@@ -2286,6 +3384,34 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $body = getJsonBody();
     $payMode = (string) ($body['mode'] ?? 'upi_qr');
     $utr = substr(trim((string) ($body['utrNumber'] ?? '')), 0, 40);
+
+    if ($payMode === 'cod') {
+        if (($state['jobs'][$jobIdx]['paymentMethod'] ?? '') === 'cod') {
+            sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx]), 'alreadyPlaced' => true]);
+        }
+        $token = getBearerToken();
+        $custPhone = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+        if ($custPhone === null) {
+            sendJson(['error' => 'Please sign in to place a Cash on Delivery (COD) order.'], 401);
+        }
+        if (empty($shop['settings']['delivery']['enabled']) || empty($shop['settings']['delivery']['cashOnDeliveryEnabled'])) {
+            sendJson(['error' => 'Cash on Delivery (COD) is currently disabled for this shop.'], 403);
+        }
+        if (($state['jobs'][$jobIdx]['fulfillmentMode'] ?? '') !== 'delivery' || empty($state['jobs'][$jobIdx]['deliveryAddress'])) {
+            sendJson(['error' => 'Save your delivery address before placing a Cash on Delivery order.'], 400);
+        }
+        $state['jobs'][$jobIdx]['paymentMethod'] = 'cod';
+        $state['jobs'][$jobIdx]['paymentStatus'] = 'pending';
+        $state['jobs'][$jobIdx]['utrNumber'] = 'COD-' . preg_replace('/[^A-Z0-9]/', '', (string) $state['jobs'][$jobIdx]['code']);
+        $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+        ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Cash on Delivery (COD) order placed');
+        if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+            completeAutoPrintPhp($state, $jobIdx);
+        }
+        saveState($pdo, $state);
+        sendJson(['job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
+    }
+
     if ($payMode === 'upi_qr' && array_key_exists('upiQrEnabled', $shop['settings']['payment']) && empty($shop['settings']['payment']['upiQrEnabled'])) {
         sendJson(['error' => 'Direct UPI QR payment is disabled by the shop admin.'], 403);
     }
@@ -2300,6 +3426,7 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = $utr !== '' ? $utr : ('UPI' . substr((string) time(), -8));
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Order paid & queued for printing');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
@@ -2378,6 +3505,7 @@ if (preg_match('#^/api/jobs/([^/]+)/pay-loyalty$#', $route, $m) && $method === '
     $state['jobs'][$jobIdx]['loyaltyCustomerBalance'] = $newBal;
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Paid via Loyalty Points & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
@@ -2658,6 +3786,7 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     $state['jobs'][$jobIdx]['utrNumber'] = substr($refId, 0, 48);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Payment verified & queued for delivery');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
@@ -2683,8 +3812,8 @@ if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method =
     if (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jobIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
         sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
     }
-    if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') !== 'paid') {
-        sendJson(['error' => 'Payment must be verified before confirming print.'], 400);
+    if (!canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
+        sendJson(['error' => 'Payment must be verified (or COD placed) before confirming print.'], 400);
     }
     $body = getJsonBody();
     $reqStatus = (($body['status'] ?? '') === 'printing') ? 'printing' : 'completed';
@@ -2711,6 +3840,7 @@ if (preg_match('#^/api/jobs/([^/]+)/browser-printed$#', $route, $m) && $method =
             }
         }
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+        markDeliveryPrintedIfApplicablePhp($state['jobs'][$jobIdx], (string) $state['jobs'][$jobIdx]['dispatchMessage']);
     }
     saveState($pdo, $state);
     sendJson(['ok' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
@@ -2826,6 +3956,12 @@ if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET'
         'agentDeviceName' => $shop['agentDeviceName'] ?? null,
         'printedAt' => $job['printedAt'] ?? null,
         'dispatchedToPcAt' => $job['dispatchedToPcAt'] ?? null,
+        'fulfillmentMode' => $job['fulfillmentMode'] ?? 'pickup',
+        'deliveryStatus' => $job['deliveryStatus'] ?? null,
+        'deliveryHistory' => $job['deliveryHistory'] ?? [],
+        'liveRiderLocation' => $job['liveRiderLocation'] ?? null,
+        'deliveryAddress' => $publicJob['deliveryAddress'] ?? null,
+        'shopLocation' => $job['shopLocation'] ?? ($shop['settings']['delivery']['shopLocation'] ?? null),
         'updatedAt' => gmdate('c'),
         'job' => $publicJob,
     ]);
@@ -2859,6 +3995,7 @@ if ($route === '/api/webhook/payment' && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = substr((string) ($body['utrNumber'] ?? ('WH-' . time())), 0, 40);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Webhook payment confirmed & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
     if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
         completeAutoPrintPhp($state, $jobIdx);
@@ -2939,7 +4076,7 @@ if ($route === '/api/webhook/whatsapp' && $method === 'POST') {
             'paymentStatus' => 'pending',
             'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $shop['settings']),
             'printStatus' => 'awaiting_payment',
-            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings']),
+            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], (string) ($msg['document']['mime_type'] ?? $msg['image']['mime_type'] ?? 'application/pdf'), $ext),
             'createdAt' => gmdate('c'),
             'notes' => 'WhatsApp: ' . ($caption ?: 'Default print'),
             'loyaltyPointsEarned' => computeJobLoyaltyPoints(1, $opts['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']),
@@ -3015,7 +4152,7 @@ if ($route === '/api/whatsapp/simulate' && $method === 'POST') {
         'paymentStatus' => 'pending',
         'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $shop['settings']),
         'printStatus' => 'awaiting_payment',
-        'assignedPrinter' => pickAssignedPrinter($options, $shop['settings']),
+        'assignedPrinter' => pickAssignedPrinter($options, $shop['settings'], (string) ($file['type'] ?: ''), $ext),
         'createdAt' => gmdate('c'),
         'notes' => 'WhatsApp caption: "' . $caption . '"',
         'loyaltyPointsEarned' => computeJobLoyaltyPoints($detectedPages, $options['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']),
@@ -3121,7 +4258,7 @@ if ($route === '/api/agent/pending' && $method === 'GET') {
     $pending = [];
     $dirtyJobs = false;
     foreach ($state['jobs'] as $jIdx => $j) {
-        if (($j['shopId'] ?? '') === $shop['id'] && ($j['paymentStatus'] ?? '') === 'paid' && ($j['printStatus'] ?? '') === 'queued') {
+        if (($j['shopId'] ?? '') === $shop['id'] && canDispatchOrPrintJobPhp($j) && ($j['printStatus'] ?? '') === 'queued') {
             $ep = resolveJobNetworkEndpointPhp($j, $shop);
             $state['jobs'][$jIdx]['networkEndpoint'] = $ep;
             if (($j['dispatchStage'] ?? '') === 'not_sent_pc_offline') {
@@ -3265,6 +4402,7 @@ if (preg_match('#^/api/agent/jobs/([^/]+)/status$#', $route, $m) && $method === 
             }
         }
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+        markDeliveryPrintedIfApplicablePhp($state['jobs'][$jobIdx], (string) $state['jobs'][$jobIdx]['dispatchMessage']);
     }
     saveState($pdo, $state);
     sendJson(['ok' => true, 'job' => sanitizeJobForPublic($state['jobs'][$jobIdx])]);
@@ -3939,6 +5077,7 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
         ]),
     ];
     $state['shops'][] = $newShop;
+    $state['services'] = array_merge($state['services'], createDefaultDigitalServicesForShopPhp((string) $newShop['id']));
     saveState($pdo, $state);
     sendJson(['shop' => maskShopForAdmin($newShop)], 201);
 }
@@ -4047,17 +5186,22 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
     $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
 
     if ($action === 'mark_paid') {
+        $wasCod = (($state['jobs'][$jobIdx]['paymentMethod'] ?? '') === 'cod');
+        $alreadyPrinted = in_array((string) ($state['jobs'][$jobIdx]['printStatus'] ?? ''), ['completed', 'printing'], true);
         $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
-        $state['jobs'][$jobIdx]['paymentMethod'] = 'cash_counter';
-        $state['jobs'][$jobIdx]['utrNumber'] = 'CASH-' . substr((string) time(), -6);
+        $state['jobs'][$jobIdx]['paymentMethod'] = $wasCod ? 'cod' : 'cash_counter';
+        $state['jobs'][$jobIdx]['utrNumber'] = ($wasCod ? 'COD-CASH-' : 'CASH-') . substr((string) time(), -6);
         $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
-        $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+        if (!$alreadyPrinted) {
+            $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+        }
         applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-        if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+        awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+        if (!$alreadyPrinted && !empty($shop['settings']['payment']['autoPrintOnPayment'])) {
             completeAutoPrintPhp($state, $jobIdx);
         }
     } elseif ($action === 'print_now' || $action === 'reprint') {
-        if (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') !== 'paid') {
+        if (!canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
             $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
             $state['jobs'][$jobIdx]['paymentMethod'] = 'cash_counter';
             $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
@@ -4092,6 +5236,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
             }
         }
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+        markDeliveryPrintedIfApplicablePhp($state['jobs'][$jobIdx], (string) $state['jobs'][$jobIdx]['dispatchMessage']);
     } elseif ($action === 'set_status') {
         $nextStatus = trim((string) ($body['status'] ?? ''));
         $allowedStatuses = ['queued', 'printing', 'completed', 'error', 'cancelled'];
@@ -4103,10 +5248,10 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         $state['jobs'][$jobIdx]['printStatus'] = $nextStatus;
         if ($nextStatus === 'queued') {
             $pcOnline = isShopPcAgentOnlinePhp($shop);
-            $paid = (($state['jobs'][$jobIdx]['paymentStatus'] ?? '') === 'paid');
+            $paidOrCod = canDispatchOrPrintJobPhp($state['jobs'][$jobIdx]);
             $state['jobs'][$jobIdx]['dispatchStage'] = $pcOnline
                 ? 'waiting_for_pc'
-                : ($paid ? 'not_sent_pc_offline' : 'awaiting_payment');
+                : ($paidOrCod ? 'not_sent_pc_offline' : 'awaiting_payment');
             $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Moved to print queue by Admin / Shop Owner';
             unset($state['jobs'][$jobIdx]['lastPrinterError']);
         } elseif ($nextStatus === 'printing') {
@@ -4135,6 +5280,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
                 }
             }
             awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+            markDeliveryPrintedIfApplicablePhp($state['jobs'][$jobIdx], (string) $state['jobs'][$jobIdx]['dispatchMessage']);
         } elseif ($nextStatus === 'error') {
             $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
             $state['jobs'][$jobIdx]['dispatchMessage'] = $msgRaw !== '' ? $msgRaw : 'Marked printer error by Admin / Shop Owner';
@@ -4150,6 +5296,119 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
     }
     saveState($pdo, $state);
     sendJson(['job' => $state['jobs'][$jobIdx]]);
+}
+
+// 22a-2. Admin / Shop Owner Delivery Stage Update
+if (preg_match('#^/api/admin/jobs/([^/]+)/delivery-status$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $m[1]) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jobIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
+    }
+    $body = getJsonBody();
+    $allowedDel = ['pending', 'printed', 'packed', 'shipped', 'delivered', 'cancelled'];
+    $nextSt = trim((string) ($body['status'] ?? ''));
+    if (!in_array($nextSt, $allowedDel, true)) {
+        sendJson(['error' => 'Invalid delivery stage.'], 400);
+    }
+    $shop = resolveShop($state, (string) $state['jobs'][$jobIdx]['shopId']);
+    $now = gmdate('c');
+    $defaults = [
+        'pending' => 'Delivery order received',
+        'printed' => 'Print Ho Gaya — Document printed',
+        'packed' => 'Pack Ho Gaya — Packed cleanly for dispatch',
+        'shipped' => 'Ship Ho Gaya — Out for delivery',
+        'delivered' => 'Delivered Ho Gaya — Handed over to customer',
+        'cancelled' => 'Delivery cancelled by shop',
+    ];
+    $note = substr(trim((string) ($body['note'] ?? '')), 0, 200) ?: $defaults[$nextSt];
+
+    $state['jobs'][$jobIdx]['fulfillmentMode'] = 'delivery';
+    $state['jobs'][$jobIdx]['deliveryStatus'] = $nextSt;
+    if (empty($state['jobs'][$jobIdx]['shopLocation']) && !empty($shop['settings']['delivery']['shopLocation'])) {
+        $state['jobs'][$jobIdx]['shopLocation'] = $shop['settings']['delivery']['shopLocation'];
+    }
+    $hist = is_array($state['jobs'][$jobIdx]['deliveryHistory'] ?? null) ? array_values($state['jobs'][$jobIdx]['deliveryHistory']) : [];
+    $hist[] = ['status' => $nextSt, 'timestamp' => $now, 'note' => $note];
+    $state['jobs'][$jobIdx]['deliveryHistory'] = array_slice($hist, -20);
+
+    if (in_array($nextSt, ['printed', 'packed', 'shipped', 'delivered'], true) && ($state['jobs'][$jobIdx]['printStatus'] ?? '') !== 'completed') {
+        $state['jobs'][$jobIdx]['printStatus'] = 'completed';
+        $state['jobs'][$jobIdx]['printedAt'] = $state['jobs'][$jobIdx]['printedAt'] ?: $now;
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'printed_by_pc';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $note;
+        $pages = (int) ($state['jobs'][$jobIdx]['printablePages'] ?? 1);
+        $copies = max(1, (int) ($state['jobs'][$jobIdx]['options']['copies'] ?? 1));
+        $sheets = (($state['jobs'][$jobIdx]['options']['sides'] ?? 'single') === 'double') ? (int) ceil(($pages * $copies) / 2) : ($pages * $copies);
+        foreach ($state['shops'] as $sIdx => $sh) {
+            if (($sh['id'] ?? '') === ($state['jobs'][$jobIdx]['shopId'] ?? '')) {
+                $curr = (int) ($sh['settings']['printers']['paperTrayRemaining'] ?? 0);
+                $state['shops'][$sIdx]['settings']['printers']['paperTrayRemaining'] = max(0, $curr - $sheets);
+                break;
+            }
+        }
+        awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+    }
+    if ($nextSt === 'delivered' && !empty($body['markCodPaid']) && ($state['jobs'][$jobIdx]['paymentMethod'] ?? '') === 'cod' && ($state['jobs'][$jobIdx]['paymentStatus'] ?? '') !== 'paid') {
+        $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
+        $state['jobs'][$jobIdx]['utrNumber'] = 'COD-CASH-' . substr((string) time(), -6);
+        $state['jobs'][$jobIdx]['paidAt'] = $now;
+        applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
+        awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
+    }
+    saveState($pdo, $state);
+    sendJson(['job' => $state['jobs'][$jobIdx]]);
+}
+
+// 22a-3. Admin / Shop Owner Live Rider GPS Broadcast
+if (preg_match('#^/api/admin/jobs/([^/]+)/delivery-location$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    $jobIdx = -1;
+    foreach ($state['jobs'] as $idx => $j) {
+        if (($j['id'] ?? '') === $m[1]) {
+            $jobIdx = $idx;
+            break;
+        }
+    }
+    if ($jobIdx < 0) {
+        sendJson(['error' => 'Print job not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jobIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied. Job belongs to another shop.'], 403);
+    }
+    $body = getJsonBody();
+    if (!isset($body['lat'], $body['lng']) || !is_numeric($body['lat']) || !is_numeric($body['lng'])) {
+        sendJson(['error' => 'Valid GPS coordinates (lat, lng) are required.'], 400);
+    }
+    $lat = (float) $body['lat'];
+    $lng = (float) $body['lng'];
+    if (abs($lat) > 90 || abs($lng) > 180) {
+        sendJson(['error' => 'GPS coordinates out of range.'], 400);
+    }
+    $loc = [
+        'lat' => round($lat, 6),
+        'lng' => round($lng, 6),
+        'updatedAt' => gmdate('c'),
+    ];
+    if (isset($body['accuracy']) && is_numeric($body['accuracy']) && (float) $body['accuracy'] >= 0) {
+        $loc['accuracy'] = (int) round((float) $body['accuracy']);
+    }
+    $note = substr(trim((string) ($body['note'] ?? '')), 0, 120);
+    if ($note !== '') {
+        $loc['note'] = $note;
+    }
+    $state['jobs'][$jobIdx]['liveRiderLocation'] = $loc;
+    saveState($pdo, $state);
+    sendJson(['job' => $state['jobs'][$jobIdx], 'liveRiderLocation' => $loc]);
 }
 
 // 22b. Admin / Shop Owner Free Print Portal (Role-Scoped)
@@ -4231,7 +5490,7 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
         'utrNumber' => 'SHOP-FREE',
         'upiUri' => '',
         'printStatus' => 'queued',
-        'assignedPrinter' => pickAssignedPrinter($options, $settings),
+        'assignedPrinter' => pickAssignedPrinter($options, $settings, (string) ($file['type'] ?: ''), $ext),
         'createdAt' => $now,
         'paidAt' => $now,
         'notes' => $notes,
@@ -4251,6 +5510,146 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
     }
     saveState($pdo, $state);
     sendJson(['job' => $state['jobs'][0]], 201);
+}
+
+// 22c. Admin / Shop Owner Multi-File Free Print Batch Portal
+if ($route === '/api/admin/jobs/free-print-batch' && $method === 'POST') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_POST['shopId'] ?? ''));
+    if (empty($_FILES['files']) || !is_array($_FILES['files']['name'] ?? null)) {
+        sendJson(['error' => 'Select one or more files to print.'], 400);
+    }
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
+    $settings = $shop['settings'];
+    $names = $_FILES['files']['name'];
+    $tmps = $_FILES['files']['tmp_name'];
+    $sizes = $_FILES['files']['size'];
+    $types = $_FILES['files']['type'];
+    $errs = $_FILES['files']['error'];
+    $count = count($names);
+    $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    $allowed = array_map('strtolower', (array) ($settings['formats']['allowedExtensions'] ?? []));
+    for ($i = 0; $i < $count; $i++) {
+        if (($errs[$i] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            sendJson(['error' => 'Upload failed on item #' . ($i + 1)], 400);
+        }
+        if ((int) $sizes[$i] > $maxBytes) {
+            sendJson(['error' => 'File exceeds max size of ' . $settings['formats']['maxFileSizeMb'] . ' MB.'], 400);
+        }
+        $ext = '.' . strtolower(pathinfo(basename((string) $names[$i]), PATHINFO_EXTENSION) ?: 'bin');
+        if (!in_array($ext, $allowed, true)) {
+            sendJson(['error' => "Unsupported format ({$ext})."], 400);
+        }
+    }
+    $perOpts = json_decode((string) ($_POST['optionsJson'] ?? '[]'), true);
+    if (!is_array($perOpts)) {
+        $perOpts = [];
+    }
+    $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+    $now = gmdate('c');
+    $batchId = uuidv4();
+    $batchCode = 'PB-' . random_int(1000, 9999);
+    $custPhone = substr(trim((string) ($_POST['customerPhone'] ?? '')), 0, 20);
+    $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: 'Shop Owner Batch';
+    $notes = substr(trim((string) ($_POST['notes'] ?? '')), 0, 200) ?: "Free Shop Batch {$batchCode}";
+    $autoDisp = (string) ($_POST['autoDispatch'] ?? 'true') !== 'false';
+    $createdJobs = [];
+    $totalPages = 0;
+    for ($i = 0; $i < $count; $i++) {
+        $origName = basename((string) $names[$i]);
+        $ext = '.' . strtolower(pathinfo($origName, PATHINFO_EXTENSION) ?: 'bin');
+        $stored = uuidv4() . $ext;
+        $dest = resolveUploadFilePath($stored);
+        if (!@move_uploaded_file((string) $tmps[$i], $dest)) {
+            sendJson(['error' => 'Failed to save file.'], 500);
+        }
+        $detected = detectPageCountPhp($dest, $ext);
+        $mime = (string) ($types[$i] ?: 'application/octet-stream');
+        $isImg = str_starts_with(strtolower($mime), 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
+        $ov = is_array($perOpts[$i] ?? null) ? $perOpts[$i] : [];
+        $colorMode = in_array((string) ($ov['colorMode'] ?? ''), ['bw', 'color'], true)
+            ? (string) $ov['colorMode']
+            : ($isImg ? 'color' : (($_POST['colorMode'] ?? 'bw') === 'color' ? 'color' : 'bw'));
+        $paperSize = in_array((string) ($ov['paperSize'] ?? ''), $allowedPapers, true)
+            ? (string) $ov['paperSize']
+            : (in_array((string) ($_POST['paperSize'] ?? ''), $allowedPapers, true) ? (string) $_POST['paperSize'] : 'A4');
+        $sides = (($ov['sides'] ?? $_POST['sides'] ?? 'single') === 'double') ? 'double' : 'single';
+        $copies = max(1, min(200, (int) ($ov['copies'] ?? $_POST['copies'] ?? 1)));
+        $pageRange = substr((string) ($ov['pageRange'] ?? $_POST['pageRange'] ?? 'all'), 0, 64);
+        $orientation = in_array((string) ($ov['orientation'] ?? $_POST['orientation'] ?? ''), ['portrait', 'landscape'], true)
+            ? (string) ($ov['orientation'] ?? $_POST['orientation'])
+            : 'auto';
+        $printable = parsePageRangeCount($pageRange, $detected);
+        $opts = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+        $id = uuidv4();
+        $code = 'PF-' . random_int(1000, 9999);
+        $job = [
+            'id' => $id,
+            'shopId' => $shop['id'],
+            'shopName' => $settings['shopName'],
+            'code' => $code,
+            'pin' => (string) random_int(100000, 999999),
+            'source' => 'web_upload',
+            'customerName' => $custName,
+            'customerPhone' => $custPhone,
+            'originalFilename' => $origName,
+            'storedFilename' => $stored,
+            'mimeType' => $mime,
+            'fileExtension' => $ext,
+            'fileSizeBytes' => (int) $sizes[$i],
+            'detectedPages' => $detected,
+            'printablePages' => $printable,
+            'options' => $opts,
+            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
+            'paymentStatus' => 'paid',
+            'paymentMethod' => 'admin_free',
+            'utrNumber' => 'SHOP-FREE',
+            'upiUri' => '',
+            'printStatus' => 'queued',
+            'assignedPrinter' => pickAssignedPrinter($opts, $settings, $mime, $ext),
+            'createdAt' => $now,
+            'paidAt' => $now,
+            'notes' => $notes,
+            'batchId' => $batchId,
+            'batchCode' => $batchCode,
+            'loyaltyPointsEarned' => 0,
+            'loyaltyAwarded' => true,
+            'commissionPercent' => 0,
+            'commissionAmount' => 0,
+            'shopNetAmount' => 0,
+        ];
+        array_unshift($state['jobs'], $job);
+        if ($autoDisp) {
+            completeAutoPrintPhp($state, 0);
+        }
+        $createdJobs[] = $state['jobs'][0];
+        $totalPages += $printable * $copies;
+    }
+    $batch = [
+        'id' => $batchId,
+        'batchCode' => $batchCode,
+        'shopId' => $shop['id'],
+        'shopName' => $settings['shopName'],
+        'source' => 'web_upload',
+        'customerName' => $custName,
+        'customerPhone' => $custPhone,
+        'jobIds' => array_map(static fn($j) => $j['id'], $createdJobs),
+        'totalJobs' => count($createdJobs),
+        'totalPages' => $totalPages,
+        'totalAmount' => 0,
+        'paymentStatus' => 'paid',
+        'paymentMethod' => 'admin_free',
+        'utrNumber' => 'SHOP-FREE',
+        'upiUri' => '',
+        'createdAt' => $now,
+        'paidAt' => $now,
+    ];
+    array_unshift($state['batches'], $batch);
+    if ($custPhone !== '') {
+        linkCustomerPhoneToShopPhp($state, $custPhone, (string) $shop['id']);
+    }
+    saveState($pdo, $state);
+    sendJson(['batch' => $batch, 'jobs' => $createdJobs], 201);
 }
 
 if (preg_match('#^/api/admin/jobs/([^/]+)$#', $route, $m) && $method === 'DELETE') {
@@ -4403,6 +5802,40 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
                 ];
             })()
             : $curr['adsense'],
+        'delivery' => (static function () use ($body, $curr): array {
+            $curDel = is_array($curr['delivery'] ?? null) ? $curr['delivery'] : defaultSettings()['delivery'];
+            $bdel = is_array($body['delivery'] ?? null) ? $body['delivery'] : $curDel;
+            $curLoc = is_array($curDel['shopLocation'] ?? null) ? $curDel['shopLocation'] : ['lat' => null, 'lng' => null, 'address' => ''];
+            $bloc = is_array($bdel['shopLocation'] ?? null) ? $bdel['shopLocation'] : null;
+            $latOut = $curLoc['lat'] ?? null;
+            $lngOut = $curLoc['lng'] ?? null;
+            if ($bloc !== null) {
+                if (isset($bloc['lat'], $bloc['lng']) && is_numeric($bloc['lat']) && is_numeric($bloc['lng'])) {
+                    $la = (float) $bloc['lat'];
+                    $ln = (float) $bloc['lng'];
+                    if (abs($la) <= 90 && abs($ln) <= 180) {
+                        $latOut = round($la, 6);
+                        $lngOut = round($ln, 6);
+                    }
+                } elseif (array_key_exists('lat', $bloc) && $bloc['lat'] === null && array_key_exists('lng', $bloc) && $bloc['lng'] === null) {
+                    $latOut = null;
+                    $lngOut = null;
+                }
+            }
+            return [
+                'enabled' => array_key_exists('enabled', $bdel) ? (bool) $bdel['enabled'] : !empty($curDel['enabled']),
+                'minPages' => max(1, min(5000, (int) ($bdel['minPages'] ?? $curDel['minPages'] ?? 100))),
+                'deliveryCharge' => max(0.0, min(5000.0, round((float) ($bdel['deliveryCharge'] ?? $curDel['deliveryCharge'] ?? 40), 2))),
+                'cashOnDeliveryEnabled' => array_key_exists('cashOnDeliveryEnabled', $bdel) ? (bool) $bdel['cashOnDeliveryEnabled'] : !empty($curDel['cashOnDeliveryEnabled']),
+                'shopLocation' => [
+                    'lat' => $latOut,
+                    'lng' => $lngOut,
+                    'address' => ($bloc !== null && isset($bloc['address']))
+                        ? substr(trim((string) $bloc['address']), 0, 200)
+                        : (string) ($curLoc['address'] ?? ''),
+                ],
+            ];
+        })(),
     ];
 
     foreach ($state['shops'] as $idx => $s) {
@@ -4919,6 +6352,893 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
     readfile($tmpZip);
     @unlink($tmpZip);
     exit;
+}
+
+// 30. Digital Services, Customer Service Requests & Marquee Announcements
+if ($route === '/api/services' && $method === 'GET') {
+    $shop = resolveShop($state, (string) ($_GET['shop'] ?? ''));
+    $list = array_values(array_filter(
+        is_array($state['services'] ?? null) ? $state['services'] : [],
+        static fn($sv) => !empty($sv['active']) && ($sv['shopId'] ?? '') === $shop['id']
+    ));
+    sendJson(['shopId' => $shop['id'], 'shopName' => $shop['settings']['shopName'], 'services' => $list]);
+}
+
+if ($route === '/api/customer/service-requests' && $method === 'GET') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Sign in with your Customer Account to view your service requests.'], 401);
+    }
+    $items = array_values(array_filter(
+        is_array($state['serviceRequests'] ?? null) ? $state['serviceRequests'] : [],
+        static fn($r) => normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey
+    ));
+    usort($items, static fn($a, $b) => strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? '')));
+    foreach ($items as &$r) {
+        $sh = resolveShop($state, (string) ($r['shopId'] ?? ''));
+        refreshServiceRequestUpiPhp($r, $sh['settings']);
+    }
+    unset($r);
+    sendJson(['requests' => $items]);
+}
+
+if ($route === '/api/customer/service-requests' && $method === 'POST') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in before submitting a service request.'], 401);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    $serviceId = trim((string) ($_POST['serviceId'] ?? ''));
+    $service = null;
+    foreach ($state['services'] as $sv) {
+        if (($sv['id'] ?? '') === $serviceId && !empty($sv['active'])) {
+            $service = $sv;
+            break;
+        }
+    }
+    if ($service === null) {
+        sendJson(['error' => 'Selected service is unavailable or disabled.'], 404);
+    }
+    $shop = resolveShop($state, (string) ($_POST['shopId'] ?? $service['shopId']));
+    $allowedExt = array_unique(array_merge(array_map('strtolower', (array) $shop['settings']['formats']['allowedExtensions']), ['.pdf', '.png', '.jpg', '.jpeg', '.webp']));
+    $maxBytes = ((int) ($shop['settings']['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
+    $attachments = [];
+    $attachedFields = [];
+    foreach ($_FILES as $fieldKey => $fInfo) {
+        if (!is_array($fInfo) || ($fInfo['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            continue;
+        }
+        if (($fInfo['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || (int) $fInfo['size'] > $maxBytes) {
+            sendJson(['error' => 'Uploaded attachment is invalid or too large.'], 400);
+        }
+        $origName = basename((string) ($fInfo['name'] ?? 'attachment.pdf'));
+        $ext = '.' . strtolower(pathinfo($origName, PATHINFO_EXTENSION) ?: 'bin');
+        if (!in_array($ext, $allowedExt, true)) {
+            sendJson(['error' => "Unsupported attachment format ({$ext})."], 400);
+        }
+        $storedName = uuidv4() . $ext;
+        $dest = resolveUploadFilePath($storedName);
+        if (!@move_uploaded_file((string) $fInfo['tmp_name'], $dest)) {
+            sendJson(['error' => 'Failed to store attachment.'], 500);
+        }
+        $cleanField = preg_replace('/^file_/', '', (string) $fieldKey);
+        $fLabel = 'Uploaded Document';
+        foreach ((array) $service['fields'] as $fld) {
+            if (($fld['id'] ?? '') === $cleanField || ($fld['id'] ?? '') === $fieldKey) {
+                $cleanField = (string) $fld['id'];
+                $fLabel = (string) $fld['label'];
+                break;
+            }
+        }
+        $attachedFields[$cleanField] = true;
+        $attachments[] = [
+            'id' => uuidv4(),
+            'fieldId' => $cleanField,
+            'fieldLabel' => $fLabel,
+            'originalFilename' => $origName,
+            'storedFilename' => $storedName,
+            'mimeType' => (string) ($fInfo['type'] ?: 'application/octet-stream'),
+            'sizeBytes' => (int) $fInfo['size'],
+        ];
+    }
+
+    $decodedValues = json_decode((string) ($_POST['formValues'] ?? '{}'), true);
+    $rawValues = [];
+    if (is_array($decodedValues)) {
+        foreach ($decodedValues as $k => $v) {
+            $rawValues[substr((string) $k, 0, 60)] = substr(trim((string) $v), 0, 1000);
+        }
+    }
+    foreach ((array) $service['fields'] as $fld) {
+        if (!empty($fld['required'])) {
+            if (($fld['type'] ?? '') === 'file') {
+                if (empty($attachedFields[$fld['id'] ?? ''])) {
+                    sendJson(['error' => 'Required document missing: ' . $fld['label']], 400);
+                }
+            } elseif (trim((string) ($rawValues[$fld['id'] ?? ''] ?? '')) === '') {
+                sendJson(['error' => 'Please fill required field: ' . $fld['label']], 400);
+            }
+        }
+    }
+
+    $now = gmdate('c');
+    $id = uuidv4();
+    $reqCode = 'SR-' . random_int(10000, 99999);
+    $pMode = (string) ($service['pricingMode'] ?? 'quote_later');
+    $flat = max(0.0, (float) ($service['serviceFeeFlat'] ?? 0));
+    $pct = max(0.0, min(100.0, (float) ($service['serviceFeePercent'] ?? 0)));
+    $fixedBase = max(0.0, (float) ($service['basePrice'] ?? 0));
+    $baseAmount = 0.0;
+    $serviceFeeAmount = 0.0;
+    $quoted = null;
+
+    if ($pMode === 'fixed' || $pMode === 'auto_plus_fee') {
+        if ($pMode === 'auto_plus_fee') {
+            $sourceFieldId = (string) ($service['autoFeeSourceFieldId'] ?? '');
+            if ($sourceFieldId === '') {
+                foreach ((array) $service['fields'] as $fld) {
+                    if (($fld['id'] ?? '') === 'stamp_value') {
+                        $sourceFieldId = 'stamp_value';
+                        break;
+                    }
+                }
+                if ($sourceFieldId === '') {
+                    foreach ((array) $service['fields'] as $fld) {
+                        if (($fld['type'] ?? '') === 'number') {
+                            $sourceFieldId = (string) $fld['id'];
+                            break;
+                        }
+                    }
+                }
+            }
+            $dynPart = $sourceFieldId !== '' ? max(0.0, (float) ($rawValues[$sourceFieldId] ?? 0)) : 0.0;
+            $baseAmount = round($fixedBase + $dynPart, 2);
+        } else {
+            $baseAmount = round($fixedBase, 2);
+        }
+        $serviceFeeAmount = round($flat + ($baseAmount * $pct / 100.0), 2);
+        $computedTotal = round($baseAmount + $serviceFeeAmount, 2);
+        if ($computedTotal > 0) {
+            $quoted = $computedTotal;
+        }
+    }
+
+    $reqItem = [
+        'id' => $id,
+        'requestCode' => $reqCode,
+        'serviceId' => $service['id'],
+        'serviceTitle' => $service['title'],
+        'category' => $service['category'],
+        'shopId' => $shop['id'],
+        'shopName' => $shop['settings']['shopName'],
+        'customerPhone' => $phoneKey,
+        'customerName' => substr(trim((string) ($_POST['customerName'] ?? ($acct['name'] ?? 'Customer'))), 0, 60),
+        'formValues' => $rawValues,
+        'attachments' => $attachments,
+        'quotedAmount' => $quoted,
+        'paymentStatus' => 'pending',
+        'status' => ($quoted !== null && $quoted > 0) ? 'quoted' : 'submitted',
+        'createdAt' => $now,
+        'updatedAt' => $now,
+    ];
+    if ($quoted !== null) {
+        $reqItem['baseAmount'] = $baseAmount;
+        $reqItem['serviceFeeAmount'] = $serviceFeeAmount;
+    }
+    refreshServiceRequestUpiPhp($reqItem, $shop['settings']);
+    array_unshift($state['serviceRequests'], $reqItem);
+    linkCustomerPhoneToShopPhp($state, $phoneKey, (string) $shop['id']);
+    saveState($pdo, $state);
+    sendJson(['request' => $reqItem], 201);
+}
+
+if (preg_match('#^/api/customer/service-requests/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Sign in to pay.'], 401);
+    }
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1] && normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    $item = &$state['serviceRequests'][$rIdx];
+    if (($item['paymentStatus'] ?? '') === 'paid') {
+        sendJson(['request' => $item, 'alreadyPaid' => true]);
+    }
+    $amt = (float) ($item['quotedAmount'] ?? 0);
+    if ($amt <= 0) {
+        sendJson(['error' => 'Service fee has not been finalized yet.'], 400);
+    }
+    $shop = resolveShop($state, (string) $item['shopId']);
+    $body = getJsonBody();
+    $mode = (string) ($body['mode'] ?? 'upi_sandbox');
+    $now = gmdate('c');
+    if ($mode === 'loyalty_points') {
+        if (empty($shop['settings']['loyalty']['enabled'])) {
+            sendJson(['error' => 'Loyalty points redemption is disabled.'], 403);
+        }
+        $avail = (int) ($state['loyaltyAccounts'][$phoneKey]['points'] ?? 0);
+        $reqPts = max(1, (int) ceil($amt * 10));
+        if ($avail < $reqPts) {
+            sendJson(['error' => "Need {$reqPts} points (available {$avail})."], 400);
+        }
+        $state['loyaltyAccounts'][$phoneKey]['points'] = $avail - $reqPts;
+        $state['loyaltyAccounts'][$phoneKey]['updatedAt'] = $now;
+        $item['paymentMethod'] = 'loyalty_points';
+        $item['utrNumber'] = 'PTS-' . $reqPts;
+    } else {
+        if (empty($shop['settings']['payment']['sandboxInstantPayEnabled'])) {
+            sendJson(['error' => 'Sandbox payment is disabled.'], 403);
+        }
+        $item['paymentMethod'] = 'upi_sandbox';
+        $item['utrNumber'] = 'UPI' . substr((string) time(), -8);
+    }
+    $item['paymentStatus'] = 'paid';
+    $item['paidAt'] = $now;
+    if (!in_array((string) ($item['status'] ?? ''), ['ready', 'completed'], true)) {
+        $item['status'] = 'paid';
+    }
+    $item['updatedAt'] = $now;
+    refreshServiceRequestUpiPhp($item, $shop['settings']);
+    saveState($pdo, $state);
+    sendJson(['request' => $item]);
+}
+
+if (preg_match('#^/api/customer/service-requests/([^/]+)/gateway/(checkout|verify)$#', $route, $m) && $method === 'POST') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in first.'], 401);
+    }
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1] && normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    $shop = resolveShop($state, (string) $state['serviceRequests'][$rIdx]['shopId']);
+    $body = getJsonBody();
+    $gw = (string) ($body['gateway'] ?? $shop['settings']['payment']['activeGateway'] ?? 'cashfree');
+    if ($m[2] === 'checkout') {
+        $amt = (float) ($state['serviceRequests'][$rIdx]['quotedAmount'] ?? 0);
+        if ($amt <= 0) {
+            sendJson(['error' => 'Service fee has not been finalized yet.'], 400);
+        }
+        $demoOrderId = 'demo_' . $gw . '_' . substr((string) time(), -8);
+        sendJson(['mode' => 'sandbox_demo', 'gateway' => $gw, 'environment' => 'sandbox', 'orderId' => $demoOrderId, 'amount' => $amt]);
+    } else {
+        $now = gmdate('c');
+        $state['serviceRequests'][$rIdx]['paymentStatus'] = 'paid';
+        $state['serviceRequests'][$rIdx]['paymentMethod'] = in_array($gw, ['cashfree', 'razorpay', 'phonepe', 'paytm'], true) ? $gw : 'upi_qr';
+        $state['serviceRequests'][$rIdx]['utrNumber'] = strtoupper($gw) . '-SVC-' . substr((string) time(), -6);
+        $state['serviceRequests'][$rIdx]['paidAt'] = $now;
+        if (!in_array((string) ($state['serviceRequests'][$rIdx]['status'] ?? ''), ['ready', 'completed'], true)) {
+            $state['serviceRequests'][$rIdx]['status'] = 'paid';
+        }
+        $state['serviceRequests'][$rIdx]['updatedAt'] = $now;
+        refreshServiceRequestUpiPhp($state['serviceRequests'][$rIdx], $shop['settings']);
+        saveState($pdo, $state);
+        sendJson(['verified' => true, 'request' => $state['serviceRequests'][$rIdx]]);
+    }
+}
+
+if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $m) && $method === 'GET') {
+    $rawTok = getBearerToken() ?: trim((string) ($_GET['token'] ?? ''));
+    $custPhone = $rawTok !== '' ? verifyCustomerTokenPhp($rawTok) : null;
+    $admSess = $rawTok !== '' ? verifySessionToken($rawTok, $state) : null;
+    if ($custPhone === null && $admSess === null) {
+        sendJson(['error' => 'Unauthorized download request.'], 401);
+    }
+    $reqItem = null;
+    foreach ($state['serviceRequests'] as $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $reqItem = $r;
+            break;
+        }
+    }
+    if ($reqItem === null) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    if ($admSess !== null) {
+        if (($admSess['role'] ?? '') === 'shop_owner' && ($reqItem['shopId'] ?? '') !== ($admSess['shopId'] ?? '')) {
+            sendJson(['error' => 'Access denied.'], 403);
+        }
+    } elseif ($custPhone !== null && normalizeTenDigitPhone((string) ($reqItem['customerPhone'] ?? '')) !== $custPhone) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $att = null;
+    foreach ((array) ($reqItem['attachments'] ?? []) as $a) {
+        if (($a['id'] ?? '') === $m[2]) {
+            $att = $a;
+            break;
+        }
+    }
+    if ($att === null && is_array($reqItem['resultAttachment'] ?? null) && ($reqItem['resultAttachment']['id'] ?? '') === $m[2]) {
+        $att = $reqItem['resultAttachment'];
+    }
+    if ($att === null) {
+        sendJson(['error' => 'Attachment not found.'], 404);
+    }
+    $fullPath = resolveUploadFilePath((string) $att['storedFilename']);
+    if (!file_exists($fullPath)) {
+        sendJson(['error' => 'File not found on server.'], 404);
+    }
+    $safeName = str_replace(['"', "\r", "\n"], '', (string) $att['originalFilename']);
+    header('Content-Type: ' . ((string) ($att['mimeType'] ?? 'application/octet-stream')));
+    header('Content-Disposition: inline; filename="' . $safeName . '"');
+    readfile($fullPath);
+    exit;
+}
+
+if ($route === '/api/admin/services' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $targetShopId = $effectiveScope === 'all' ? (string) ($state['shops'][0]['id'] ?? '') : $effectiveScope;
+    $targetShop = resolveShop($state, $targetShopId);
+    $list = $effectiveScope === 'all'
+        ? $state['services']
+        : array_values(array_filter($state['services'], static fn($sv) => ($sv['shopId'] ?? '') === $targetShopId));
+    sendJson([
+        'role' => $session['role'],
+        'scope' => $effectiveScope,
+        'serviceAutoFee' => $targetShop['settings']['serviceAutoFee'] ?? defaultSettings()['serviceAutoFee'],
+        'services' => $list,
+    ]);
+}
+
+if ($route === '/api/admin/services/auto-fee-config' && $method === 'PUT') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $enabled = !empty($body['enabled']);
+    $flatFee = max(0.0, min(10000.0, round((float) ($body['flatFee'] ?? 0), 2)));
+    $percentFee = max(0.0, min(100.0, round((float) ($body['percentFee'] ?? 0), 2)));
+    $autoApplyNew = !array_key_exists('autoApplyToNewServices', $body) || !empty($body['autoApplyToNewServices']);
+
+    $targetIds = [];
+    if (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId'])) {
+        $targetIds = [(string) $session['shopId']];
+    } elseif (!empty($body['applyToAllShops'])) {
+        foreach ($state['shops'] as $sh) {
+            if (!empty($sh['active'])) {
+                $targetIds[] = (string) $sh['id'];
+            }
+        }
+    } else {
+        $eff = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+        $targetIds = [$eff === 'all' ? (string) $state['shops'][0]['id'] : $eff];
+    }
+
+    $nextCfg = [
+        'enabled' => $enabled,
+        'flatFee' => $flatFee,
+        'percentFee' => $percentFee,
+        'autoApplyToNewServices' => $autoApplyNew,
+    ];
+    $updatedServicesCount = 0;
+    $now = gmdate('c');
+    foreach ($targetIds as $sid) {
+        foreach ($state['shops'] as $sIdx => $sh) {
+            if (($sh['id'] ?? '') === $sid) {
+                $state['shops'][$sIdx]['settings']['serviceAutoFee'] = $nextCfg;
+            }
+        }
+        if (!empty($body['applyToExistingServices'])) {
+            foreach ($state['services'] as $svIdx => $sv) {
+                if (($sv['shopId'] ?? '') !== $sid) {
+                    continue;
+                }
+                $state['services'][$svIdx]['serviceFeeFlat'] = $enabled ? $flatFee : 0.0;
+                $state['services'][$svIdx]['serviceFeePercent'] = $enabled ? $percentFee : 0.0;
+                if ($enabled && !empty($body['convertDynamicServices']) && ($sv['pricingMode'] ?? '') === 'quote_later') {
+                    $numFieldId = '';
+                    foreach ((array) ($sv['fields'] ?? []) as $fld) {
+                        if (($fld['id'] ?? '') === 'stamp_value') {
+                            $numFieldId = 'stamp_value';
+                            break;
+                        }
+                    }
+                    if ($numFieldId === '') {
+                        foreach ((array) ($sv['fields'] ?? []) as $fld) {
+                            if (($fld['type'] ?? '') === 'number') {
+                                $numFieldId = (string) $fld['id'];
+                                break;
+                            }
+                        }
+                    }
+                    if ($numFieldId !== '') {
+                        $state['services'][$svIdx]['pricingMode'] = 'auto_plus_fee';
+                        $state['services'][$svIdx]['autoFeeSourceFieldId'] = $numFieldId;
+                    }
+                }
+                $state['services'][$svIdx]['updatedAt'] = $now;
+                $updatedServicesCount++;
+            }
+        }
+    }
+    saveState($pdo, $state);
+    sendJson([
+        'serviceAutoFee' => $nextCfg,
+        'updatedShopsCount' => count($targetIds),
+        'updatedServicesCount' => $updatedServicesCount,
+    ]);
+}
+
+if ($route === '/api/admin/services' && $method === 'POST') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $title = substr(trim((string) ($body['title'] ?? '')), 0, 80);
+    if ($title === '') {
+        sendJson(['error' => 'Service title is required.'], 400);
+    }
+    $fields = sanitizeServiceFieldsPhp($body['fields'] ?? []);
+    if (count($fields) === 0) {
+        sendJson(['error' => 'Add at least one application form field.'], 400);
+    }
+    $cat = substr(trim((string) ($body['category'] ?? 'Custom Service')), 0, 40) ?: 'Custom Service';
+    $desc = substr(trim((string) ($body['description'] ?? '')), 0, 240);
+    $pMode = in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee'], true) ? (string) $body['pricingMode'] : 'quote_later';
+    $basePrice = max(0.0, min(50000.0, round((float) ($body['basePrice'] ?? 0), 2)));
+    $hasExplicitFee = array_key_exists('serviceFeeFlat', $body) || array_key_exists('serviceFeePercent', $body);
+    $explicitFlat = max(0.0, min(10000.0, round((float) ($body['serviceFeeFlat'] ?? 0), 2)));
+    $explicitPct = max(0.0, min(100.0, round((float) ($body['serviceFeePercent'] ?? 0), 2)));
+    $sourceFieldId = ($pMode === 'auto_plus_fee' && is_string($body['autoFeeSourceFieldId'] ?? null) && trim((string) $body['autoFeeSourceFieldId']) !== '')
+        ? substr(trim((string) $body['autoFeeSourceFieldId']), 0, 60)
+        : null;
+    $code = substr(preg_replace('/[^A-Z0-9]/', '', strtoupper((string) ($body['code'] ?? $title))), 0, 10) ?: ('SVC' . random_int(100, 999));
+    $now = gmdate('c');
+    $targetIds = [];
+    if (($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId'])) {
+        $targetIds = [(string) $session['shopId']];
+    } elseif (!empty($body['applyToAllShops'])) {
+        foreach ($state['shops'] as $sh) {
+            if (!empty($sh['active'])) {
+                $targetIds[] = (string) $sh['id'];
+            }
+        }
+    } else {
+        $eff = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+        $targetIds = [$eff === 'all' ? (string) $state['shops'][0]['id'] : $eff];
+    }
+    $created = [];
+    foreach ($targetIds as $sid) {
+        $tShop = resolveShop($state, $sid);
+        $saf = $tShop['settings']['serviceAutoFee'] ?? [];
+        $inherit = !$hasExplicitFee && !empty($saf['enabled']) && !empty($saf['autoApplyToNewServices']);
+        $item = [
+            'id' => "svc-{$sid}-" . substr(uuidv4(), 0, 8),
+            'shopId' => $sid,
+            'code' => $code,
+            'title' => $title,
+            'category' => $cat,
+            'description' => $desc,
+            'pricingMode' => $pMode,
+            'basePrice' => $basePrice,
+            'serviceFeeFlat' => $inherit ? (float) ($saf['flatFee'] ?? 0) : $explicitFlat,
+            'serviceFeePercent' => $inherit ? (float) ($saf['percentFee'] ?? 0) : $explicitPct,
+            'active' => ($body['active'] ?? true) !== false,
+            'fields' => $fields,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ];
+        if ($sourceFieldId !== null) {
+            $item['autoFeeSourceFieldId'] = $sourceFieldId;
+        }
+        if (!empty($body['titleHi']) && is_string($body['titleHi'])) {
+            $item['titleHi'] = substr(trim($body['titleHi']), 0, 80);
+        }
+        $state['services'][] = $item;
+        $created[] = $item;
+    }
+    saveState($pdo, $state);
+    sendJson(['service' => $created[0], 'createdCount' => count($created)], 201);
+}
+
+if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'PUT') {
+    $session = requireAdmin();
+    $sIdx = -1;
+    foreach ($state['services'] as $idx => $sv) {
+        if (($sv['id'] ?? '') === $m[1]) {
+            $sIdx = $idx;
+            break;
+        }
+    }
+    if ($sIdx < 0) {
+        sendJson(['error' => 'Service not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['services'][$sIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $body = getJsonBody();
+    if (!empty($body['title']) && is_string($body['title'])) {
+        $state['services'][$sIdx]['title'] = substr(trim($body['title']), 0, 80);
+    }
+    if (isset($body['titleHi']) && is_string($body['titleHi'])) {
+        $state['services'][$sIdx]['titleHi'] = substr(trim($body['titleHi']), 0, 80);
+    }
+    if (!empty($body['category']) && is_string($body['category'])) {
+        $state['services'][$sIdx]['category'] = substr(trim($body['category']), 0, 40);
+    }
+    if (isset($body['description']) && is_string($body['description'])) {
+        $state['services'][$sIdx]['description'] = substr(trim($body['description']), 0, 240);
+    }
+    if (in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee', 'quote_later'], true)) {
+        $state['services'][$sIdx]['pricingMode'] = (string) $body['pricingMode'];
+    }
+    if (array_key_exists('basePrice', $body)) {
+        $state['services'][$sIdx]['basePrice'] = max(0.0, min(50000.0, round((float) $body['basePrice'], 2)));
+    }
+    if (array_key_exists('serviceFeeFlat', $body)) {
+        $state['services'][$sIdx]['serviceFeeFlat'] = max(0.0, min(10000.0, round((float) $body['serviceFeeFlat'], 2)));
+    }
+    if (array_key_exists('serviceFeePercent', $body)) {
+        $state['services'][$sIdx]['serviceFeePercent'] = max(0.0, min(100.0, round((float) $body['serviceFeePercent'], 2)));
+    }
+    if (array_key_exists('autoFeeSourceFieldId', $body)) {
+        $sf = trim((string) ($body['autoFeeSourceFieldId'] ?? ''));
+        if ($sf !== '') {
+            $state['services'][$sIdx]['autoFeeSourceFieldId'] = substr($sf, 0, 60);
+        } else {
+            unset($state['services'][$sIdx]['autoFeeSourceFieldId']);
+        }
+    }
+    if (array_key_exists('active', $body)) {
+        $state['services'][$sIdx]['active'] = (bool) $body['active'];
+    }
+    if (is_array($body['fields'] ?? null)) {
+        $flds = sanitizeServiceFieldsPhp($body['fields']);
+        if (count($flds) === 0) {
+            sendJson(['error' => 'Keep at least 1 form field.'], 400);
+        }
+        $state['services'][$sIdx]['fields'] = $flds;
+    }
+    $state['services'][$sIdx]['updatedAt'] = gmdate('c');
+    saveState($pdo, $state);
+    sendJson(['service' => $state['services'][$sIdx]]);
+}
+
+if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $session = requireAdmin();
+    foreach ($state['services'] as $idx => $sv) {
+        if (($sv['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && ($sv['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+                sendJson(['error' => 'Access denied.'], 403);
+            }
+            array_splice($state['services'], $idx, 1);
+            saveState($pdo, $state);
+            sendJson(['ok' => true]);
+        }
+    }
+    sendJson(['error' => 'Service not found.'], 404);
+}
+
+if ($route === '/api/admin/service-requests' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $list = $effectiveScope === 'all'
+        ? $state['serviceRequests']
+        : array_values(array_filter($state['serviceRequests'], static fn($r) => ($r['shopId'] ?? '') === $effectiveScope));
+    sendJson(['role' => $session['role'], 'scope' => $effectiveScope, 'requests' => $list]);
+}
+
+if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method === 'PATCH') {
+    $session = requireAdmin();
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['serviceRequests'][$rIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $shop = resolveShop($state, (string) $state['serviceRequests'][$rIdx]['shopId']);
+    $body = getJsonBody();
+    $allowedSt = ['submitted', 'quoted', 'payment_pending', 'paid', 'processing', 'ready', 'completed', 'rejected'];
+    if (isset($body['quotedAmount']) && $body['quotedAmount'] !== '' && is_numeric($body['quotedAmount'])) {
+        $q = round((float) $body['quotedAmount'], 2);
+        if ($q < 0 || $q > 100000) {
+            sendJson(['error' => 'Quoted amount must be between 0 and 100,000.'], 400);
+        }
+        $state['serviceRequests'][$rIdx]['quotedAmount'] = $q;
+        if (isset($body['baseAmount']) && is_numeric($body['baseAmount']) && (float) $body['baseAmount'] >= 0) {
+            $state['serviceRequests'][$rIdx]['baseAmount'] = round((float) $body['baseAmount'], 2);
+        }
+        if (isset($body['serviceFeeAmount']) && is_numeric($body['serviceFeeAmount']) && (float) $body['serviceFeeAmount'] >= 0) {
+            $state['serviceRequests'][$rIdx]['serviceFeeAmount'] = round((float) $body['serviceFeeAmount'], 2);
+        }
+        if (($state['serviceRequests'][$rIdx]['status'] ?? '') === 'submitted' && $q > 0) {
+            $state['serviceRequests'][$rIdx]['status'] = 'quoted';
+        }
+    }
+    if (!empty($body['status']) && in_array((string) $body['status'], $allowedSt, true)) {
+        $state['serviceRequests'][$rIdx]['status'] = (string) $body['status'];
+    }
+    if (isset($body['adminNote']) && is_string($body['adminNote'])) {
+        $state['serviceRequests'][$rIdx]['adminNote'] = substr(trim($body['adminNote']), 0, 300);
+    }
+    if (!empty($body['markPaid']) && ($state['serviceRequests'][$rIdx]['paymentStatus'] ?? '') !== 'paid') {
+        $state['serviceRequests'][$rIdx]['paymentStatus'] = 'paid';
+        $state['serviceRequests'][$rIdx]['paymentMethod'] = 'cash_counter';
+        $state['serviceRequests'][$rIdx]['utrNumber'] = 'CASH-' . substr((string) time(), -6);
+        $state['serviceRequests'][$rIdx]['paidAt'] = gmdate('c');
+        if (in_array((string) ($state['serviceRequests'][$rIdx]['status'] ?? ''), ['submitted', 'quoted', 'payment_pending'], true)) {
+            $state['serviceRequests'][$rIdx]['status'] = 'paid';
+        }
+    }
+    $state['serviceRequests'][$rIdx]['updatedAt'] = gmdate('c');
+    refreshServiceRequestUpiPhp($state['serviceRequests'][$rIdx], $shop['settings']);
+    saveState($pdo, $state);
+    sendJson(['request' => $state['serviceRequests'][$rIdx]]);
+}
+
+if (preg_match('#^/api/admin/service-requests/([^/]+)/result$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['serviceRequests'][$rIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    if (empty($_FILES['file']) || ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        sendJson(['error' => 'Select the final certificate/e-Stamp file.'], 400);
+    }
+    $file = $_FILES['file'];
+    $origName = basename((string) ($file['name'] ?? ($state['serviceRequests'][$rIdx]['requestCode'] . '.pdf')));
+    $ext = '.' . strtolower(pathinfo($origName, PATHINFO_EXTENSION) ?: 'pdf');
+    $stored = uuidv4() . $ext;
+    $dest = resolveUploadFilePath($stored);
+    if (!@move_uploaded_file((string) $file['tmp_name'], $dest)) {
+        sendJson(['error' => 'Failed to save result file.'], 500);
+    }
+    $now = gmdate('c');
+    $state['serviceRequests'][$rIdx]['resultAttachment'] = [
+        'id' => uuidv4(),
+        'fieldId' => 'result',
+        'fieldLabel' => 'Final Output',
+        'originalFilename' => $origName,
+        'storedFilename' => $stored,
+        'mimeType' => (string) ($file['type'] ?: 'application/pdf'),
+        'sizeBytes' => (int) $file['size'],
+    ];
+    if (($state['serviceRequests'][$rIdx]['status'] ?? '') !== 'completed') {
+        $state['serviceRequests'][$rIdx]['status'] = 'ready';
+    }
+    $state['serviceRequests'][$rIdx]['updatedAt'] = $now;
+    $printJob = null;
+    if ((string) ($_POST['sendToPrint'] ?? 'false') === 'true') {
+        $shop = resolveShop($state, (string) $state['serviceRequests'][$rIdx]['shopId']);
+        $printStored = uuidv4() . $ext;
+        @copy($dest, resolveUploadFilePath($printStored));
+        $pages = detectPageCountPhp(resolveUploadFilePath($printStored), $ext);
+        $opts = [
+            'colorMode' => (($_POST['colorMode'] ?? 'color') === 'bw') ? 'bw' : 'color',
+            'paperSize' => 'A4',
+            'sides' => 'single',
+            'copies' => 1,
+            'pageRange' => 'all',
+            'orientation' => 'auto',
+        ];
+        $jId = uuidv4();
+        $printJob = [
+            'id' => $jId,
+            'shopId' => $shop['id'],
+            'shopName' => $shop['settings']['shopName'],
+            'code' => 'PF-' . random_int(1000, 9999),
+            'pin' => (string) random_int(100000, 999999),
+            'source' => 'web_upload',
+            'customerName' => $state['serviceRequests'][$rIdx]['customerName'],
+            'customerPhone' => $state['serviceRequests'][$rIdx]['customerPhone'],
+            'originalFilename' => $origName,
+            'storedFilename' => $printStored,
+            'mimeType' => (string) ($file['type'] ?: 'application/pdf'),
+            'fileExtension' => $ext,
+            'fileSizeBytes' => (int) $file['size'],
+            'detectedPages' => $pages,
+            'printablePages' => $pages,
+            'options' => $opts,
+            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
+            'paymentStatus' => 'paid',
+            'paymentMethod' => 'admin_free',
+            'utrNumber' => $state['serviceRequests'][$rIdx]['requestCode'],
+            'upiUri' => '',
+            'printStatus' => 'queued',
+            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], (string) ($file['type'] ?: 'application/pdf'), $ext),
+            'createdAt' => $now,
+            'paidAt' => $now,
+            'notes' => 'Service Print ' . $state['serviceRequests'][$rIdx]['requestCode'] . ': ' . $state['serviceRequests'][$rIdx]['serviceTitle'],
+            'loyaltyPointsEarned' => 0,
+            'loyaltyAwarded' => true,
+        ];
+        array_unshift($state['jobs'], $printJob);
+        completeAutoPrintPhp($state, 0);
+        $state['serviceRequests'][$rIdx]['linkedPrintJobId'] = $jId;
+    }
+    saveState($pdo, $state);
+    sendJson(['request' => $state['serviceRequests'][$rIdx], 'printJob' => $printJob]);
+}
+
+if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $session = requireAdmin();
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && ($r['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+                sendJson(['error' => 'Access denied.'], 403);
+            }
+            array_splice($state['serviceRequests'], $idx, 1);
+            saveState($pdo, $state);
+            sendJson(['ok' => true]);
+        }
+    }
+    sendJson(['error' => 'Service request not found.'], 404);
+}
+
+if ($route === '/api/admin/announcements' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $list = ($session['role'] ?? '') === 'super_admin'
+        ? ($effectiveScope === 'all' ? $state['announcements'] : array_values(array_filter($state['announcements'], static fn($a) => ($a['scope'] ?? '') === 'global' || ($a['shopId'] ?? '') === $effectiveScope)))
+        : array_values(array_filter($state['announcements'], static fn($a) => ($a['shopId'] ?? '') === ($session['shopId'] ?? '') || ($a['scope'] ?? '') === 'global'));
+    sendJson(['role' => $session['role'], 'announcements' => array_values($list)]);
+}
+
+function normalizeAnnouncementLinkUrlPhp($raw): array {
+    if ($raw === null || $raw === '') {
+        return ['valid' => true, 'value' => null];
+    }
+    $trimmed = substr(trim((string) $raw), 0, 500);
+    if ($trimmed === '') {
+        return ['valid' => true, 'value' => null];
+    }
+    if (preg_match('/^(javascript|data|vbscript|file):/i', $trimmed) || str_starts_with($trimmed, '//')) {
+        return ['valid' => false, 'value' => null];
+    }
+    if (str_starts_with($trimmed, '/')) {
+        return ['valid' => true, 'value' => $trimmed];
+    }
+    $candidate = '';
+    if (preg_match('/^https?:\/\//i', $trimmed)) {
+        $candidate = $trimmed;
+    } elseif (preg_match('/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i', $trimmed)) {
+        $candidate = 'https://' . $trimmed;
+    }
+    if ($candidate === '' || filter_var($candidate, FILTER_VALIDATE_URL) === false) {
+        return ['valid' => false, 'value' => null];
+    }
+    $scheme = strtolower((string) parse_url($candidate, PHP_URL_SCHEME));
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        return ['valid' => false, 'value' => null];
+    }
+    return ['valid' => true, 'value' => $candidate];
+}
+
+if ($route === '/api/admin/announcements' && $method === 'POST') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $text = substr(trim((string) ($body['text'] ?? '')), 0, 220);
+    if ($text === '') {
+        sendJson(['error' => 'Announcement text is required.'], 400);
+    }
+    $linkCheck = normalizeAnnouncementLinkUrlPhp($body['linkUrl'] ?? null);
+    if (!$linkCheck['valid']) {
+        sendJson(['error' => 'Link URL must start with https://, http://, or /'], 400);
+    }
+    $linkLabel = null;
+    if ($linkCheck['value'] !== null && is_string($body['linkLabel'] ?? null) && trim((string) $body['linkLabel']) !== '') {
+        $linkLabel = substr(trim((string) $body['linkLabel']), 0, 40);
+    }
+    $tone = in_array((string) ($body['tone'] ?? ''), ['info', 'urgent', 'offer'], true) ? (string) $body['tone'] : 'info';
+    $scope = 'shop';
+    $shopId = (string) ($session['shopId'] ?? $state['shops'][0]['id']);
+    if (($session['role'] ?? '') === 'super_admin') {
+        if (($body['scope'] ?? '') === 'global' || in_array((string) ($body['shopId'] ?? ''), ['global', 'all'], true)) {
+            $scope = 'global';
+            $shopId = 'global';
+        } else {
+            $resShop = resolveShop($state, (string) ($body['shopId'] ?? ''));
+            $shopId = (string) $resShop['id'];
+        }
+    }
+    $item = [
+        'id' => 'ann-' . substr(uuidv4(), 0, 8),
+        'shopId' => $shopId,
+        'scope' => $scope,
+        'text' => $text,
+        'tone' => $tone,
+        'active' => ($body['active'] ?? true) !== false,
+        'createdAt' => gmdate('c'),
+    ];
+    if ($linkCheck['value'] !== null) {
+        $item['linkUrl'] = $linkCheck['value'];
+        if ($linkLabel !== null) {
+            $item['linkLabel'] = $linkLabel;
+        }
+    }
+    array_unshift($state['announcements'], $item);
+    saveState($pdo, $state);
+    sendJson(['announcement' => $item], 201);
+}
+
+if (preg_match('#^/api/admin/announcements/([^/]+)$#', $route, $m) && $method === 'PATCH') {
+    $session = requireAdmin();
+    foreach ($state['announcements'] as $idx => $a) {
+        if (($a['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && (($a['scope'] ?? '') === 'global' || ($a['shopId'] ?? '') !== ($session['shopId'] ?? ''))) {
+                sendJson(['error' => 'Access denied.'], 403);
+            }
+            $body = getJsonBody();
+            if (!empty($body['text']) && is_string($body['text'])) {
+                $state['announcements'][$idx]['text'] = substr(trim($body['text']), 0, 220);
+            }
+            if (array_key_exists('linkUrl', $body)) {
+                $linkCheck = normalizeAnnouncementLinkUrlPhp($body['linkUrl']);
+                if (!$linkCheck['valid']) {
+                    sendJson(['error' => 'Link URL must start with https://, http://, or /'], 400);
+                }
+                if ($linkCheck['value'] !== null) {
+                    $state['announcements'][$idx]['linkUrl'] = $linkCheck['value'];
+                } else {
+                    unset($state['announcements'][$idx]['linkUrl'], $state['announcements'][$idx]['linkLabel']);
+                }
+            }
+            if (array_key_exists('linkLabel', $body)) {
+                $cleanedLabel = substr(trim((string) ($body['linkLabel'] ?? '')), 0, 40);
+                if ($cleanedLabel !== '' && !empty($state['announcements'][$idx]['linkUrl'])) {
+                    $state['announcements'][$idx]['linkLabel'] = $cleanedLabel;
+                } else {
+                    unset($state['announcements'][$idx]['linkLabel']);
+                }
+            }
+            if (in_array((string) ($body['tone'] ?? ''), ['info', 'urgent', 'offer'], true)) {
+                $state['announcements'][$idx]['tone'] = (string) $body['tone'];
+            }
+            if (array_key_exists('active', $body)) {
+                $state['announcements'][$idx]['active'] = (bool) $body['active'];
+            }
+            $state['announcements'][$idx]['updatedAt'] = gmdate('c');
+            saveState($pdo, $state);
+            sendJson(['announcement' => $state['announcements'][$idx]]);
+        }
+    }
+    sendJson(['error' => 'Announcement not found.'], 404);
+}
+
+if (preg_match('#^/api/admin/announcements/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $session = requireAdmin();
+    foreach ($state['announcements'] as $idx => $a) {
+        if (($a['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && (($a['scope'] ?? '') === 'global' || ($a['shopId'] ?? '') !== ($session['shopId'] ?? ''))) {
+                sendJson(['error' => 'Access denied.'], 403);
+            }
+            array_splice($state['announcements'], $idx, 1);
+            saveState($pdo, $state);
+            sendJson(['ok' => true]);
+        }
+    }
+    sendJson(['error' => 'Announcement not found.'], 404);
 }
 
 sendJson(['error' => 'API route not found: ' . $route], 404);

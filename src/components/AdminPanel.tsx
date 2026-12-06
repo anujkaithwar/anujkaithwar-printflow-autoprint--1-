@@ -6,23 +6,34 @@ import {
   Bell,
   Bluetooth,
   Cable,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   CreditCard,
+  Crop,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  FileKey2,
   FileText,
+  Grid2x2,
+  IdCard,
   IndianRupee,
   KeyRound,
   Laptop,
+  LayoutGrid,
   Loader2,
   Lock,
   LogOut,
+  MapPin,
   Megaphone,
   Monitor,
+  Navigation,
   Network,
+  Package,
   Plus,
   Printer,
   QrCode,
@@ -34,8 +45,10 @@ import {
   Smartphone,
   Store,
   Trash2,
+  Truck,
   Upload,
   Usb,
+  UserSquare2,
   Users,
   Volume2,
   VolumeX,
@@ -44,8 +57,15 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { copy, getDispatchStageLabel, getStatusLabel } from '../i18n';
-import { slicePdfByPageRange } from '../utils/documentStudioUtils';
+import { copy, getDeliveryStatusLabel, getDispatchStageLabel, getStatusLabel } from '../i18n';
+import {
+  inspectPdfProtection,
+  parsePageRangeNumbers,
+  readFileAsDataUrl,
+  renderPdfPagesAsImages,
+  slicePdfByPageRange,
+  unlockPdfToFile,
+} from '../utils/documentStudioUtils';
 import {
   filterAndSortJobs,
   getJobFileCategory,
@@ -55,6 +75,9 @@ import {
 } from '../utils/jobFilters';
 import { apiUrl, getAppBasePath } from '../utils/api';
 import { generateQrDataUrl } from '../utils/qrHelper';
+import { AdminServicesAndNotices } from './AdminServicesAndNotices';
+import { DeliveryLiveMap } from './DeliveryLiveMap';
+import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
 import { PrintStatus } from './PrintStatus';
 
 const AdminStatsView = lazy(() =>
@@ -66,11 +89,13 @@ import type {
   AuthStatus,
   BusinessSettings,
   CommissionOverviewResponse,
+  DeliveryStatus,
   GatewayEnvironment,
   IntegrationStatus,
   Language,
   PaymentGatewayProvider,
   PlatformCommissionSettings,
+  PrintBatch,
   PrinterConnectionType,
   PrintJob,
   ShopConfig,
@@ -137,6 +162,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<
     | 'queue'
     | 'portal'
+    | 'services'
     | 'stats'
     | 'customers'
     | 'commission'
@@ -293,6 +319,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Admin / Shop Owner Free Print Portal State
   const portalFileInputRef = useRef<HTMLInputElement | null>(null);
   const [portalFile, setPortalFile] = useState<File | null>(null);
+  const [portalPreviewUrl, setPortalPreviewUrl] = useState<string>('');
+  const [portalDetectedPages, setPortalDetectedPages] = useState<number>(1);
+  const [portalLockedPdf, setPortalLockedPdf] = useState<File | null>(null);
+  const [portalPdfPwd, setPortalPdfPwd] = useState<string>('');
+  const [showPortalPdfPwd, setShowPortalPdfPwd] = useState<boolean>(false);
+  const [portalPdfUnlockErr, setPortalPdfUnlockErr] = useState<string>('');
+  const [portalUnlocking, setPortalUnlocking] = useState<boolean>(false);
+  const [portalUnlockProgress, setPortalUnlockProgress] = useState<string>('');
+  const [portalStudioOpen, setPortalStudioOpen] = useState<boolean>(false);
+  const [portalStudioMode, setPortalStudioMode] = useState<StudioToolMode>('crop');
+  const [portalStudioInitImg, setPortalStudioInitImg] = useState<string | undefined>(undefined);
   const [portalShopId, setPortalShopId] = useState<string>('');
   const [portalColorMode, setPortalColorMode] = useState<'bw' | 'color'>('bw');
   const [portalPaperSize, setPortalPaperSize] = useState<'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6'>('A4');
@@ -305,6 +342,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [portalSubmitting, setPortalSubmitting] = useState<boolean>(false);
   const [portalError, setPortalError] = useState<string>('');
   const [portalResultJob, setPortalResultJob] = useState<PrintJob | null>(null);
+  const [portalBatchQueue, setPortalBatchQueue] = useState<
+    Array<{
+      file: File;
+      colorMode: 'bw' | 'color';
+      paperSize: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
+      copies: number;
+    }>
+  >([]);
+  const [portalBatchResult, setPortalBatchResult] = useState<{
+    batch: PrintBatch;
+    jobs: PrintJob[];
+  } | null>(null);
+
+  // Delivery Management & Rider Live GPS State
+  const [expandedDeliveryJobId, setExpandedDeliveryJobId] = useState<string | null>(null);
+  const [updatingDeliveryJobId, setUpdatingDeliveryJobId] = useState<string | null>(null);
+  const [activeRiderJobId, setActiveRiderJobId] = useState<string | null>(null);
+  const [riderGpsNotice, setRiderGpsNotice] = useState<string>('');
+  const [locatingShopGps, setLocatingShopGps] = useState<boolean>(false);
+  const riderWatchIdRef = useRef<number | null>(null);
+  const lastRiderPostAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (portalPreviewUrl) {
+        URL.revokeObjectURL(portalPreviewUrl);
+      }
+    };
+  }, [portalPreviewUrl]);
+
+  useEffect(() => {
+    if (!token && riderWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(riderWatchIdRef.current);
+      riderWatchIdRef.current = null;
+      setActiveRiderJobId(null);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    return () => {
+      if (riderWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+        navigator.geolocation.clearWatch(riderWatchIdRef.current);
+        riderWatchIdRef.current = null;
+      }
+    };
+  }, []);
 
   const playPaymentChime = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -1248,6 +1331,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   async function handlePortalFreePrint(e: React.FormEvent) {
     e.preventDefault();
     if (!token) return;
+    const targetShopId = portalShopId || editingShopId || shops[0]?.id || '';
+
+    if (portalBatchQueue.length > 0) {
+      setPortalSubmitting(true);
+      setPortalError('');
+      setPortalResultJob(null);
+      setPortalBatchResult(null);
+      try {
+        const form = new FormData();
+        for (const item of portalBatchQueue) {
+          form.append('files', item.file);
+        }
+        form.append('shopId', targetShopId);
+        if (portalCustomerName.trim()) form.append('customerName', portalCustomerName.trim());
+        if (portalNotes.trim()) form.append('notes', portalNotes.trim());
+        form.append(
+          'optionsJson',
+          JSON.stringify(
+            portalBatchQueue.map((item) => ({
+              colorMode: item.colorMode,
+              paperSize: item.paperSize,
+              sides: portalSides,
+              copies: Math.max(1, item.copies || 1),
+              orientation: portalOrientation,
+            }))
+          )
+        );
+        const res = await fetch(apiUrl('/api/admin/jobs/free-print-batch'), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        });
+        const data = (await res.json()) as {
+          batch?: PrintBatch;
+          jobs?: PrintJob[];
+          error?: string;
+        };
+        if (!res.ok || !data.batch) {
+          setPortalError(data.error || 'Could not dispatch free multi-file batch.');
+          return;
+        }
+        setPortalBatchResult({ batch: data.batch, jobs: Array.isArray(data.jobs) ? data.jobs : [] });
+        setPortalBatchQueue([]);
+        setPortalNotes('');
+        await fetchAdminData(token, selectedShopId);
+      } catch {
+        setPortalError(
+          lang === 'hi'
+            ? 'मल्टी-फाइल फ्री प्रिंट भेजने में त्रुटि आई।'
+            : 'Network error while dispatching multi-file free print.'
+        );
+      } finally {
+        setPortalSubmitting(false);
+      }
+      return;
+    }
+
     if (!portalFile) {
       setPortalError(
         lang === 'hi'
@@ -1257,12 +1397,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
-    const targetShopId = portalShopId || editingShopId || shops[0]?.id || '';
     const trimmedRange = portalPageRange.trim() || 'all';
 
     setPortalSubmitting(true);
     setPortalError('');
     setPortalResultJob(null);
+    setPortalBatchResult(null);
     try {
       const form = new FormData();
       form.append('file', portalFile);
@@ -1329,6 +1469,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       setPortalResultJob(created);
       setPortalFile(null);
+      setPortalPreviewUrl('');
+      setPortalDetectedPages(1);
       setPortalPageRange('all');
       setPortalNotes('');
       await fetchAdminData(token, selectedShopId);
@@ -1350,6 +1492,256 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally {
       setPortalSubmitting(false);
     }
+  }
+
+  function handlePortalMultiFilesAdd(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList);
+    if (incoming.length === 1 && !portalFile && portalBatchQueue.length === 0) {
+      void handlePortalFileSelect(incoming[0]);
+      return;
+    }
+
+    const toQueueItem = (
+      f: File,
+      forcedColor?: 'bw' | 'color',
+      forcedPaper?: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6',
+      forcedCopies?: number
+    ) => {
+      const isImg = /\.(jpe?g|png|webp|bmp|gif)$/i.test(f.name) || f.type.startsWith('image/');
+      return {
+        file: f,
+        colorMode: forcedColor || (isImg ? ('color' as const) : portalColorMode),
+        paperSize: forcedPaper || portalPaperSize,
+        copies: forcedCopies || Math.max(1, portalCopies || 1),
+      };
+    };
+
+    const nextItems: typeof portalBatchQueue = [...portalBatchQueue];
+    if (portalFile) {
+      nextItems.push(toQueueItem(portalFile, portalColorMode, portalPaperSize, portalCopies));
+      setPortalFile(null);
+      setPortalPreviewUrl('');
+      setPortalDetectedPages(1);
+    }
+    for (const f of incoming) {
+      nextItems.push(toQueueItem(f));
+    }
+    setPortalBatchQueue(nextItems);
+    setPortalBatchResult(null);
+    setPortalError('');
+  }
+
+  async function handlePortalFileSelect(chosen: File | null, skipPasswordCheck = false) {
+    setPortalError('');
+    setPortalPdfUnlockErr('');
+    if (!chosen) {
+      setPortalFile(null);
+      setPortalPreviewUrl('');
+      setPortalDetectedPages(1);
+      setPortalLockedPdf(null);
+      return;
+    }
+
+    if (!skipPasswordCheck && /\.pdf$/i.test(chosen.name)) {
+      try {
+        const info = await inspectPdfProtection(chosen);
+        if (info.needsPassword) {
+          setPortalLockedPdf(chosen);
+          setPortalPdfPwd('');
+          setShowPortalPdfPwd(false);
+          setPortalPdfUnlockErr('');
+          return;
+        }
+        setPortalDetectedPages(Math.max(1, info.pageCount || 1));
+      } catch {
+        setPortalDetectedPages(1);
+      }
+    } else if (/\.pdf$/i.test(chosen.name)) {
+      try {
+        const info = await inspectPdfProtection(chosen);
+        setPortalDetectedPages(Math.max(1, info.pageCount || 1));
+      } catch {
+        setPortalDetectedPages(1);
+      }
+    } else {
+      setPortalDetectedPages(1);
+    }
+
+    setPortalLockedPdf(null);
+    setPortalFile(chosen);
+    setPortalPageRange('all');
+    const url = URL.createObjectURL(chosen);
+    setPortalPreviewUrl(url);
+  }
+
+  async function handleUnlockPortalPdf(e: React.FormEvent) {
+    e.preventDefault();
+    if (!portalLockedPdf || !portalPdfPwd.trim()) {
+      setPortalPdfUnlockErr(
+        lang === 'hi' ? 'कृपया PDF पासवर्ड लिखें।' : 'Please enter the PDF password.'
+      );
+      return;
+    }
+    setPortalUnlocking(true);
+    setPortalPdfUnlockErr('');
+    try {
+      const check = await inspectPdfProtection(portalLockedPdf, portalPdfPwd);
+      if (check.incorrectPassword) {
+        setPortalPdfUnlockErr(
+          lang === 'hi' ? 'पासवर्ड गलत है। कृपया दोबारा जांचें।' : 'Incorrect PDF password. Please check and try again.'
+        );
+        return;
+      }
+      const unlocked = await unlockPdfToFile(portalLockedPdf, portalPdfPwd, (cur, total) => {
+        setPortalUnlockProgress(`${cur}/${total}`);
+      });
+      await handlePortalFileSelect(unlocked, true);
+      setPortalPdfPwd('');
+      setPortalUnlockProgress('');
+    } catch {
+      setPortalPdfUnlockErr(
+        lang === 'hi' ? 'PDF अनलॉक नहीं हो सकी।' : 'Could not unlock this PDF.'
+      );
+    } finally {
+      setPortalUnlocking(false);
+    }
+  }
+
+  async function openPortalDocumentStudio(mode: StudioToolMode) {
+    setPortalError('');
+    setPortalStudioMode(mode);
+    if (portalFile && /\.(jpe?g|png|webp|bmp|gif)$/i.test(portalFile.name)) {
+      try {
+        const dataUrl = await readFileAsDataUrl(portalFile);
+        setPortalStudioInitImg(dataUrl);
+      } catch {
+        setPortalStudioInitImg(undefined);
+      }
+    } else if (portalFile && /\.pdf$/i.test(portalFile.name) && mode !== 'unlock' && mode !== 'camera' && mode !== 'collage') {
+      try {
+        const pages = await renderPdfPagesAsImages(portalFile, undefined, 1);
+        setPortalStudioInitImg(pages[0] || undefined);
+      } catch {
+        setPortalStudioInitImg(undefined);
+      }
+    } else {
+      setPortalStudioInitImg(undefined);
+    }
+    setPortalStudioOpen(true);
+  }
+
+  async function handleDeliveryStatusChange(
+    jobId: string,
+    nextStatus: DeliveryStatus,
+    markCodPaid = false
+  ) {
+    if (!token) return;
+    setUpdatingDeliveryJobId(jobId);
+    try {
+      const res = await fetch(apiUrl(`/api/admin/jobs/${jobId}/delivery-status`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: nextStatus, markCodPaid }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.job) {
+          setJobs((prev) => prev.map((j) => (j.id === jobId ? data.job : j)));
+        }
+      }
+      await fetchAdminData(token, selectedShopId);
+    } finally {
+      setUpdatingDeliveryJobId((prev) => (prev === jobId ? null : prev));
+    }
+  }
+
+  async function postRiderCoords(jobId: string, lat: number, lng: number, accuracy?: number) {
+    if (!token) return;
+    try {
+      const res = await fetch(apiUrl(`/api/admin/jobs/${jobId}/delivery-location`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ lat, lng, accuracy }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.job) {
+          setJobs((prev) => prev.map((j) => (j.id === jobId ? data.job : j)));
+        }
+        setRiderGpsNotice(
+          lang === 'hi'
+            ? `लाइव राइडर लोकेशन अपडेट हो गई (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+            : `Live rider location updated (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+        );
+      }
+    } catch {
+      setRiderGpsNotice(
+        lang === 'hi' ? 'राइडर GPS भेजने में नेटवर्क त्रुटि।' : 'Network error sending rider GPS.'
+      );
+    }
+  }
+
+  function stopRiderLiveTracking() {
+    if (riderWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(riderWatchIdRef.current);
+      riderWatchIdRef.current = null;
+    }
+    setActiveRiderJobId(null);
+  }
+
+  function toggleRiderLiveTracking(jobId: string) {
+    if (activeRiderJobId === jobId) {
+      stopRiderLiveTracking();
+      setRiderGpsNotice(lang === 'hi' ? 'लाइव राइडर GPS बंद किया गया।' : 'Live rider GPS stopped.');
+      return;
+    }
+    stopRiderLiveTracking();
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setRiderGpsNotice(
+        lang === 'hi' ? 'इस डिवाइस में GPS उपलब्ध नहीं है।' : 'GPS geolocation is not supported on this browser.'
+      );
+      return;
+    }
+    setActiveRiderJobId(jobId);
+    setRiderGpsNotice(lang === 'hi' ? 'लाइव राइडर GPS शुरू हो रहा है...' : 'Starting live rider GPS broadcast...');
+    lastRiderPostAtRef.current = 0;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const now = Date.now();
+        if (now - lastRiderPostAtRef.current < 5000) return;
+        lastRiderPostAtRef.current = now;
+        void postRiderCoords(jobId, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+      },
+      (err) => {
+        setRiderGpsNotice(err.message || (lang === 'hi' ? 'GPS लोकेशन नहीं मिली।' : 'Could not acquire rider GPS.'));
+        stopRiderLiveTracking();
+      },
+      { enableHighAccuracy: true, maximumAge: 4000, timeout: 15000 }
+    );
+    riderWatchIdRef.current = watchId;
+  }
+
+  function pingRiderLocationNow(jobId: string) {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setRiderGpsNotice(lang === 'hi' ? 'GPS उपलब्ध नहीं है।' : 'GPS not available on this device.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        void postRiderCoords(jobId, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+      },
+      (err) => {
+        setRiderGpsNotice(err.message || (lang === 'hi' ? 'GPS लोकेशन पढ़ने में त्रुटि।' : 'Failed to read current GPS location.'));
+      },
+      { enableHighAccuracy: true, timeout: 12000 }
+    );
   }
 
   function copyText(text: string) {
@@ -1852,8 +2244,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const editingShop = shops.find((s) => s.id === editingShopId) || shops[0] || null;
   const subTabsList = (
     isSuperAdmin
-      ? (['queue', 'portal', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
-      : (['queue', 'portal', 'stats', 'customers', 'commission', 'settings', 'clients', 'integrations'] as const)
+      ? (['queue', 'portal', 'services', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
+      : (['queue', 'portal', 'services', 'stats', 'customers', 'commission', 'settings', 'clients', 'integrations'] as const)
   );
 
   return (
@@ -2371,6 +2763,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     { id: 'pending', label: lang === 'hi' ? 'पेंडिंग' : 'Pending' },
                     { id: 'printing', label: lang === 'hi' ? 'प्रिंटिंग' : 'Printing' },
                     { id: 'completed', label: lang === 'hi' ? 'पूर्ण' : 'Completed' },
+                    { id: 'delivery', label: lang === 'hi' ? 'डिलीवरी' : 'Delivery' },
                     { id: 'whatsapp', label: 'WhatsApp' },
                   ] as const).map((f) => (
                     <button
@@ -2489,19 +2882,45 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           : cat === 'word'
                           ? 'Word'
                           : job.fileExtension.replace('.', '').toUpperCase() || 'File';
+                      const isDelivery = job.fulfillmentMode === 'delivery';
+                      const delStatus: DeliveryStatus = job.deliveryStatus || 'pending';
+                      const jobShop = shops.find((s) => s.id === job.shopId);
+                      const shopLoc = jobShop?.settings.delivery?.shopLocation || settings?.delivery?.shopLocation || null;
+                      const isDeliveryExpanded = expandedDeliveryJobId === job.id && isDelivery;
+                      const isRiderLive = activeRiderJobId === job.id;
+
                       return (
-                      <tr key={job.id} className="hover:bg-slate-50/80">
+                      <React.Fragment key={job.id}>
+                      <tr className="hover:bg-slate-50/80">
                         <td className="py-3 pr-3 whitespace-nowrap">
                           <div className="font-mono font-bold tabular-nums text-slate-900">
                             {job.code} · PIN {job.pin}
                           </div>
-                          <div className="text-[11px] text-blue-700 font-medium">{job.shopName}</div>
+                          <div className="text-[11px] text-blue-700 font-medium">
+                            {job.shopName}
+                            {job.batchCode ? ` · Batch ${job.batchCode}` : ''}
+                          </div>
+                          {isDelivery && (
+                            <span className="mt-1 inline-flex items-center gap-1 rounded bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                              <Truck className="w-2.5 h-2.5" />
+                              <span>HOME DELIVERY</span>
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 pr-3 whitespace-nowrap">
                           <div className="font-medium text-slate-900">{job.customerName}</div>
                           <div className="text-[11px] text-slate-500 font-mono">
                             {job.source} {job.customerPhone ? `· ${job.customerPhone}` : ''}
                           </div>
+                          {isDelivery && job.deliveryAddress && (
+                            <div
+                              className="mt-0.5 text-[11px] text-indigo-700 max-w-[190px] truncate"
+                              title={[job.deliveryAddress.addressLine1, job.deliveryAddress.addressLine2, job.deliveryAddress.city].filter(Boolean).join(', ')}
+                            >
+                              {job.deliveryAddress.pincode ? `${job.deliveryAddress.pincode} · ` : ''}
+                              {job.deliveryAddress.addressLine1}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 pr-3 max-w-[230px]">
                           <div className="font-medium text-slate-900 truncate">{job.originalFilename}</div>
@@ -2522,7 +2941,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 ? 'Shop Portal Print'
                                 : job.paymentMethod === 'loyalty_points'
                                 ? `Paid (${job.loyaltyPointsRedeemed || ''} pts)`
+                                : job.paymentMethod === 'cod'
+                                ? 'COD Collected'
                                 : `Paid (${job.utrNumber || 'UPI'})`
+                              : job.paymentMethod === 'cod'
+                              ? 'COD Cash Due'
                               : 'Unpaid'}
                           </div>
                           {job.paymentStatus === 'paid' && (job.commissionAmount ?? 0) > 0 && (
@@ -2532,7 +2955,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             </div>
                           )}
                         </td>
-                        <td className="py-3 pr-3 max-w-[230px]">
+                        <td className="py-3 pr-3 max-w-[250px]">
                           <div className="inline-flex items-center gap-1.5">
                             {(job.printStatus === 'error' ||
                               job.dispatchStage === 'not_sent_pc_offline' ||
@@ -2614,9 +3037,57 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               </option>
                             </select>
                           </div>
+                          {isDelivery && (
+                            <div className="mt-1.5 space-y-1">
+                              <div className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
+                                <Package className="w-2.5 h-2.5" />
+                                <span>{getDeliveryStatusLabel(delStatus, lang)}</span>
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {(['printed', 'packed', 'shipped', 'delivered'] as const).map((st) => (
+                                  <button
+                                    key={st}
+                                    type="button"
+                                    disabled={updatingDeliveryJobId === job.id || delStatus === st}
+                                    onClick={() => void handleDeliveryStatusChange(job.id, st)}
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border cursor-pointer disabled:opacity-50 ${
+                                      delStatus === st
+                                        ? 'border-indigo-600 bg-indigo-600 text-white'
+                                        : 'border-slate-200 bg-white text-slate-700 hover:bg-indigo-50'
+                                    }`}
+                                  >
+                                    {st === 'printed'
+                                      ? lang === 'hi' ? 'प्रिंटेड' : 'Printed'
+                                      : st === 'packed'
+                                      ? lang === 'hi' ? 'पैक्ड' : 'Packed'
+                                      : st === 'shipped'
+                                      ? lang === 'hi' ? 'शिप्ड' : 'Shipped'
+                                      : lang === 'hi' ? 'डिलीवर्ड' : 'Delivered'}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {isDelivery && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedDeliveryJobId((prev) => (prev === job.id ? null : job.id))
+                                }
+                                className={`inline-flex items-center gap-1 rounded border px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                                  isDeliveryExpanded || isRiderLive
+                                    ? 'border-indigo-600 bg-indigo-600 text-white'
+                                    : 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                                }`}
+                                title={lang === 'hi' ? 'डिलीवरी मैप व राइडर GPS' : 'Delivery Map & Live Rider GPS'}
+                              >
+                                <MapPin className="w-3 h-3" />
+                                <span>{isRiderLive ? 'GPS LIVE' : 'Map'}</span>
+                              </button>
+                            )}
                             {job.paymentStatus !== 'paid' && job.printStatus !== 'cancelled' && (
                               <button
                                 type="button"
@@ -2624,7 +3095,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 onClick={() => void handleJobAction(job.id, 'mark_paid')}
                                 className="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
                               >
-                                Mark Paid
+                                {job.paymentMethod === 'cod' ? 'Collect COD' : 'Mark Paid'}
                               </button>
                             )}
                             {(job.printStatus === 'queued' ||
@@ -2708,6 +3179,98 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           </div>
                         </td>
                       </tr>
+                      {isDeliveryExpanded && (
+                        <tr className="bg-slate-50/90">
+                          <td colSpan={6} className="p-4">
+                            <div className="rounded-xl border border-indigo-200 bg-white p-4 space-y-3">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="space-y-1 text-xs">
+                                  <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                                    <Truck className="w-4 h-4 text-indigo-600" />
+                                    <span>
+                                      {lang === 'hi' ? 'होम डिलीवरी पता व लाइव राइडर ट्रैकिंग' : 'Home Delivery Address & Live Rider Tracking'}
+                                    </span>
+                                  </p>
+                                  {job.deliveryAddress ? (
+                                    <p className="text-slate-700">
+                                      <strong>{job.deliveryAddress.fullName || job.customerName}</strong> ({job.deliveryAddress.phone || job.customerPhone}) — {[job.deliveryAddress.addressLine1, job.deliveryAddress.addressLine2].filter(Boolean).join(', ')}
+                                      {job.deliveryAddress.landmark ? `, Near ${job.deliveryAddress.landmark}` : ''}
+                                      {job.deliveryAddress.city ? `, ${job.deliveryAddress.city}` : ''}
+                                      {job.deliveryAddress.pincode ? ` - ${job.deliveryAddress.pincode}` : ''}
+                                    </p>
+                                  ) : (
+                                    <p className="text-slate-500">Address not available</p>
+                                  )}
+                                  {job.deliveryAddress?.lat != null && job.deliveryAddress?.lng != null && (
+                                    <p className="font-mono text-[11px] text-indigo-700">
+                                      Customer GPS: {job.deliveryAddress.lat.toFixed(5)}, {job.deliveryAddress.lng.toFixed(5)}
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {job.paymentMethod === 'cod' && job.paymentStatus !== 'paid' && (
+                                    <button
+                                      type="button"
+                                      disabled={updatingDeliveryJobId === job.id}
+                                      onClick={() => void handleDeliveryStatusChange(job.id, 'delivered', true)}
+                                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                                    >
+                                      {lang === 'hi' ? 'COD कैश मिला व डिलीवर' : 'Collect COD & Mark Delivered'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => pingRiderLocationNow(job.id)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                                  >
+                                    <Navigation className="w-3.5 h-3.5 text-blue-600" />
+                                    <span>{lang === 'hi' ? 'अभी GPS पिंग करें' : 'Ping GPS Now'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleRiderLiveTracking(job.id)}
+                                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                                      isRiderLive
+                                        ? 'bg-red-600 text-white hover:bg-red-700'
+                                        : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                                    }`}
+                                  >
+                                    <Navigation className="w-3.5 h-3.5" />
+                                    <span>
+                                      {isRiderLive
+                                        ? lang === 'hi' ? 'लाइव राइडर GPS रोकें' : 'Stop Live Rider GPS'
+                                        : lang === 'hi' ? 'लाइव राइडर GPS शुरू करें' : 'Start Live Rider GPS'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                              {riderGpsNotice && (
+                                <p className="text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-1.5">
+                                  {riderGpsNotice}
+                                </p>
+                              )}
+                              <DeliveryLiveMap
+                                mode="tracker"
+                                lang={lang}
+                                shopLocation={shopLoc}
+                                customerLocation={
+                                  job.deliveryAddress?.lat != null && job.deliveryAddress?.lng != null
+                                    ? {
+                                        lat: job.deliveryAddress.lat,
+                                        lng: job.deliveryAddress.lng,
+                                        address: [job.deliveryAddress.addressLine1, job.deliveryAddress.city].filter(Boolean).join(', '),
+                                      }
+                                    : null
+                                }
+                                riderLocation={job.liveRiderLocation || null}
+                                heightClass="h-[240px]"
+                                showSearch={false}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                      </React.Fragment>
                       );
                     })}
                   </tbody>
@@ -2792,47 +3355,286 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
+            {/* Smart Document, Photo Collage & Camera Editing Toolbar */}
+            <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-slate-900">
+                  {lang === 'hi'
+                    ? 'स्मार्ट फोटो व डॉक्यूमेंट स्टूडियो (फोटो खींचें / कोलाज / एडिट / पासपोर्ट / ID कार्ड)'
+                    : 'Smart Photo & Document Studio (Camera / Collage / Edit / Passport / ID Card)'}
+                </p>
+                {portalDetectedPages > 1 && portalFile && (
+                  <span className="rounded bg-blue-100 px-2 py-0.5 text-[11px] font-bold font-mono text-blue-800">
+                    {portalDetectedPages} {lang === 'hi' ? 'पेज' : 'pages'}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {([
+                  { mode: 'camera' as const, icon: Camera, label: lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo' },
+                  { mode: 'collage' as const, icon: LayoutGrid, label: lang === 'hi' ? 'फोटो कोलाज' : 'Photo Collage' },
+                  { mode: 'crop' as const, icon: Crop, label: lang === 'hi' ? 'क्रॉप व एडिट' : 'Crop & Edit' },
+                  { mode: 'passport' as const, icon: UserSquare2, label: lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo' },
+                  { mode: 'a4grid' as const, icon: Grid2x2, label: lang === 'hi' ? 'A4 फोटो ग्रिड' : 'Images / A4' },
+                  { mode: 'idcard' as const, icon: IdCard, label: lang === 'hi' ? 'ID कार्ड 1-पेज' : 'ID Card 1-Page' },
+                  { mode: 'unlock' as const, icon: FileKey2, label: lang === 'hi' ? 'PDF अनलॉक' : 'Unlock PDF' },
+                ]).map((tool) => {
+                  const Icon = tool.icon;
+                  return (
+                    <button
+                      key={tool.mode}
+                      type="button"
+                      onClick={() => void openPortalDocumentStudio(tool.mode)}
+                      className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 hover:border-blue-400 hover:bg-blue-50 cursor-pointer"
+                    >
+                      <Icon className="w-3.5 h-3.5 text-blue-600" />
+                      <span>{tool.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {portalLockedPdf && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                <div className="flex items-start gap-2.5">
+                  <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="text-xs">
+                    <p className="font-bold text-amber-950">
+                      {lang === 'hi'
+                        ? 'यह PDF पासवर्ड से सुरक्षित है — प्रिंट करने के लिए अनलॉक करें:'
+                        : 'This PDF is password-protected — unlock to print:'}{' '}
+                      <span className="font-mono">{portalLockedPdf.name}</span>
+                    </p>
+                    {portalPdfUnlockErr && (
+                      <p className="mt-1 font-semibold text-red-700">{portalPdfUnlockErr}</p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[190px]">
+                    <input
+                      type={showPortalPdfPwd ? 'text' : 'password'}
+                      value={portalPdfPwd}
+                      onChange={(e) => setPortalPdfPwd(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleUnlockPortalPdf(e);
+                        }
+                      }}
+                      placeholder={lang === 'hi' ? 'PDF पासवर्ड लिखें' : 'Enter PDF password'}
+                      className="w-full min-h-[38px] rounded-lg border border-amber-300 bg-white px-3 pr-9 text-xs text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPortalPdfPwd((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+                    >
+                      {showPortalPdfPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={portalUnlocking}
+                    onClick={(e) => void handleUnlockPortalPdf(e)}
+                    className="min-h-[38px] rounded-lg bg-amber-700 px-3.5 text-xs font-semibold text-white hover:bg-amber-800 cursor-pointer disabled:opacity-50"
+                  >
+                    {portalUnlocking
+                      ? portalUnlockProgress
+                        ? `${portalUnlockProgress}...`
+                        : 'Unlocking...'
+                      : lang === 'hi'
+                      ? 'अनलॉक करें'
+                      : 'Unlock PDF'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div>
               <input
                 ref={portalFileInputRef}
                 type="file"
+                multiple
                 accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.jpg,.jpeg,.png,.webp,.txt,.csv"
                 onChange={(e) => {
-                  const chosen = e.target.files?.[0] || null;
-                  setPortalFile(chosen);
-                  setPortalError('');
+                  handlePortalMultiFilesAdd(e.target.files);
+                  e.target.value = '';
                 }}
                 className="hidden"
               />
               <button
                 type="button"
                 onClick={() => portalFileInputRef.current?.click()}
-                className="w-full rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:bg-blue-50/40 hover:border-blue-400 p-6 text-center transition-colors cursor-pointer"
+                className="w-full rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:bg-blue-50/40 hover:border-blue-400 p-5 text-center transition-colors cursor-pointer"
               >
                 <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
-                {portalFile ? (
+                {portalBatchQueue.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-900">
+                      {portalBatchQueue.length}{' '}
+                      {lang === 'hi'
+                        ? 'फाइलें मल्टी-प्रिंट बैच में तैयार (और जोड़ने के लिए क्लिक करें)'
+                        : 'files queued in Multi-Print Batch (click to add more)'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {lang === 'hi'
+                        ? 'फोटो, कलर व ब्लैक-एंड-व्हाइट अलग-अलग प्रिंटर पर ऑटो-रूट होंगी'
+                        : 'Photo, Color & B&W files auto-route to their configured printers'}
+                    </p>
+                  </div>
+                ) : portalFile ? (
                   <div className="space-y-1">
                     <p className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
                       <FileText className="w-4 h-4 text-blue-600" />
                       <span>{portalFile.name}</span>
                     </p>
                     <p className="text-xs text-slate-500">
-                      {(portalFile.size / 1024).toFixed(1)} KB ·{' '}
-                      {lang === 'hi' ? 'बदलने के लिए क्लिक करें' : 'Click to choose a different file'}
+                      {(portalFile.size / 1024).toFixed(1)} KB · {portalDetectedPages}{' '}
+                      {lang === 'hi' ? 'पेज' : 'page(s)'} ·{' '}
+                      {lang === 'hi' ? 'और फाइलें जोड़ने के लिए क्लिक करें' : 'Click to replace or add more files'}
                     </p>
                   </div>
                 ) : (
                   <div className="space-y-1">
                     <p className="text-sm font-semibold text-slate-800">
-                      {lang === 'hi' ? 'प्रिंट करने के लिए फाइल चुनें' : 'Choose Document or Photo to Print'}
+                      {lang === 'hi'
+                        ? '1 या कई फाइलें चुनें (Multi-File + Photo Printer Routing)'
+                        : 'Choose 1 or Multiple Documents & Photos to Print'}
                     </p>
                     <p className="text-xs text-slate-500">
-                      PDF, Word, Excel, PowerPoint, JPG, PNG supported
+                      PDF, Word, Excel, PowerPoint, JPG, PNG supported — Photo / Color / B&amp;W auto-routed
                     </p>
                   </div>
                 )}
               </button>
             </div>
+
+            {portalBatchQueue.length > 0 && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-slate-900">
+                    {lang === 'hi' ? 'मल्टी-फाइल कतार व प्रिंटर रूट:' : 'Batch Queue & Printer Routing:'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPortalBatchQueue([])}
+                    className="text-red-600 font-semibold hover:underline cursor-pointer"
+                  >
+                    {lang === 'hi' ? 'सभी हटाएं' : 'Clear All'}
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-200 bg-white rounded-lg border border-slate-200">
+                  {portalBatchQueue.map((item, idx) => {
+                    const pShop = shops.find((s) => s.id === (portalShopId || editingShopId || shops[0]?.id));
+                    const isImgFile = /\.(jpe?g|png|webp|bmp|gif)$/i.test(item.file.name) || item.file.type.startsWith('image/');
+                    const routedPrinter =
+                      item.paperSize === 'Photo_4x6' || (isImgFile && item.colorMode === 'color')
+                        ? pShop?.settings.printers.photoPrinterName ||
+                          pShop?.settings.printers.colorPrinterName ||
+                          'Photo Printer'
+                        : item.colorMode === 'color'
+                        ? pShop?.settings.printers.colorPrinterName || 'Color Printer'
+                        : pShop?.settings.printers.bwPrinterName || 'B&W Printer';
+
+                    return (
+                      <div key={`${item.file.name}-${idx}`} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-slate-900 truncate max-w-[200px]">{item.file.name}</p>
+                          <p className="text-[11px] font-mono text-blue-700">{routedPrinter}</p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={item.colorMode}
+                            onChange={(e) => {
+                              const v = e.target.value as 'bw' | 'color';
+                              setPortalBatchQueue((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, colorMode: v } : it))
+                              );
+                            }}
+                            className="rounded border border-slate-300 px-1.5 py-1 bg-white"
+                          >
+                            <option value="bw">B&amp;W</option>
+                            <option value="color">Color</option>
+                          </select>
+                          <select
+                            value={item.paperSize}
+                            onChange={(e) => {
+                              const v = e.target.value as 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
+                              setPortalBatchQueue((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, paperSize: v } : it))
+                              );
+                            }}
+                            className="rounded border border-slate-300 px-1.5 py-1 bg-white"
+                          >
+                            <option value="A4">A4</option>
+                            <option value="A3">A3</option>
+                            <option value="Photo_4x6">Photo 4×6</option>
+                          </select>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={item.copies}
+                            onChange={(e) => {
+                              const c = Math.max(1, Number(e.target.value) || 1);
+                              setPortalBatchQueue((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, copies: c } : it))
+                              );
+                            }}
+                            className="w-12 rounded border border-slate-300 px-1.5 py-1 font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPortalBatchQueue((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1 text-red-500 hover:text-red-700 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {portalFile && portalPreviewUrl && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-800">
+                    {lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Document / Photo Preview'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handlePortalFileSelect(null)}
+                    className="text-red-600 hover:underline font-semibold cursor-pointer"
+                  >
+                    {lang === 'hi' ? 'हटाएं' : 'Remove'}
+                  </button>
+                </div>
+                {/\.(jpe?g|png|webp|bmp|gif)$/i.test(portalFile.name) ? (
+                  <img
+                    src={portalPreviewUrl}
+                    alt={portalFile.name}
+                    className="max-h-56 mx-auto rounded-lg border border-slate-200 object-contain bg-white"
+                  />
+                ) : /\.pdf$/i.test(portalFile.name) ? (
+                  <iframe
+                    src={portalPreviewUrl}
+                    title={portalFile.name}
+                    className="w-full h-56 rounded-lg border border-slate-200 bg-white"
+                  />
+                ) : (
+                  <p className="text-xs text-slate-600 font-mono">
+                    {portalFile.name} ({(portalFile.size / 1024).toFixed(1)} KB)
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <div>
@@ -2903,6 +3705,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   placeholder="all or 1-3,5"
                   className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono text-slate-900"
                 />
+                {portalDetectedPages > 1 && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    {(['all', '1', `1-${Math.min(5, portalDetectedPages)}`] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setPortalPageRange(preset)}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-mono cursor-pointer ${
+                          portalPageRange.trim().toLowerCase() === preset
+                            ? 'border-blue-600 bg-blue-50 text-blue-800 font-bold'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                    <span className="text-[10px] font-semibold text-blue-700 ml-auto tabular-nums">
+                      {parsePageRangeNumbers(portalPageRange, portalDetectedPages).length}/{portalDetectedPages}p
+                    </span>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -2937,7 +3760,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
             <button
               type="submit"
-              disabled={portalSubmitting || !portalFile}
+              disabled={portalSubmitting || (!portalFile && portalBatchQueue.length === 0)}
               className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
             >
               {portalSubmitting ? (
@@ -2946,7 +3769,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <Printer className="w-4 h-4" />
               )}
               <span>
-                {lang === 'hi'
+                {portalBatchQueue.length > 0
+                  ? lang === 'hi'
+                    ? `${portalBatchQueue.length} फाइलों का फ्री बैच प्रिंट भेजें (₹0.00)`
+                    : `Dispatch Free Batch Print (${portalBatchQueue.length} files · ₹0.00)`
+                  : lang === 'hi'
                   ? 'फ्री प्रिंट भेजें (बिना पेमेंट)'
                   : 'Dispatch Free Shop Print (No Payment)'}
               </span>
@@ -2957,7 +3784,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <h3 className="text-sm font-bold text-slate-900">
               {lang === 'hi' ? 'तुरंत प्रिंट स्टेटस' : 'Direct Print Dispatch Status'}
             </h3>
-            {portalResultJob ? (
+            {portalBatchResult ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-900">
+                  {lang === 'hi'
+                    ? `बैच ${portalBatchResult.batch.batchCode} (${portalBatchResult.jobs.length} फाइलें) डिस्पैच हो गया!`
+                    : `Batch ${portalBatchResult.batch.batchCode} (${portalBatchResult.jobs.length} files) dispatched!`}
+                </div>
+                <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+                  {portalBatchResult.jobs.map((bj) => (
+                    <div key={bj.id} className="p-3 text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 truncate max-w-[190px]">
+                          {bj.originalFilename}
+                        </span>
+                        <span className="font-mono text-slate-700">{bj.code}</span>
+                      </div>
+                      <p className="text-[11px] font-mono text-blue-700">
+                        {bj.assignedPrinter} · {getStatusLabel(bj.printStatus, lang)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : portalResultJob ? (
               <div className="space-y-4">
                 {(() => {
                   const resShop = shops.find((s) => s.id === portalResultJob.shopId);
@@ -3011,8 +3861,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </li>
                   <li>
                     {lang === 'hi'
-                      ? 'इस पर कोई एडमिन कमीशन नहीं कटता।'
-                      : 'Zero admin commission applied on shop internal prints.'}
+                      ? 'फोटो, कलर PDF व B&W दस्तावेज़ एक साथ डालें — अलग प्रिंटर पर ऑटो-प्रिंट होंगे।'
+                      : 'Upload photos, color PDFs & B&W docs together — each routes to its own printer.'}
                   </li>
                   <li>
                     {lang === 'hi'
@@ -3024,6 +3874,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* Tab 1c: Digital Services, Custom Form Builder, Service Requests & Flash Marquee */}
+      {activeSubTab === 'services' && (
+        <AdminServicesAndNotices
+          lang={lang}
+          token={token}
+          isSuperAdmin={isSuperAdmin}
+          shops={shops}
+          selectedShopId={selectedShopId}
+          liveEventCounter={liveEventCounter}
+          onPublicDataChanged={onSettingsUpdated}
+        />
       )}
 
       {/* Tab 2: Analytics & Stats (Recharts) */}
@@ -6028,6 +6891,189 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               );
             })()}
+            {/* 9. Home Delivery, COD & Shop Map Location (Main Admin & Shop Owners) */}
+            {(() => {
+              const delCfg = settings.delivery || {
+                enabled: false,
+                minPages: 100,
+                deliveryCharge: 30,
+                cashOnDeliveryEnabled: true,
+              };
+              const updateDelCfg = (patch: Partial<typeof delCfg>) =>
+                setSettings({
+                  ...settings,
+                  delivery: { ...delCfg, ...patch },
+                });
+
+              const detectShopGps = () => {
+                if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+                setLocatingShopGps(true);
+                navigator.geolocation.getCurrentPosition(
+                  async (pos) => {
+                    try {
+                      const lat = pos.coords.latitude;
+                      const lng = pos.coords.longitude;
+                      let address = settings.shopAddress || '';
+                      try {
+                        const res = await fetch(apiUrl(`/api/maps/geocode?lat=${lat}&lng=${lng}`));
+                        const data = await res.json();
+                        if (res.ok && data?.top?.formattedAddress) {
+                          address = data.top.formattedAddress;
+                        }
+                      } catch {
+                        // keep fallback shopAddress
+                      }
+                      updateDelCfg({
+                        shopLocation: {
+                          lat,
+                          lng,
+                          address,
+                          updatedAt: new Date().toISOString(),
+                        },
+                      });
+                    } finally {
+                      setLocatingShopGps(false);
+                    }
+                  },
+                  () => {
+                    setLocatingShopGps(false);
+                  },
+                  { enableHighAccuracy: true, timeout: 12000 }
+                );
+              };
+
+              return (
+                <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Truck className="w-5 h-5 text-indigo-600" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          {lang === 'hi'
+                            ? '9. होम डिलीवरी (100+ पेज), COD व शॉप GPS लोकेशन'
+                            : '9. Home Delivery (100+ Pages), Cash on Delivery & Shop GPS'}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {lang === 'hi'
+                            ? 'न्यूनतम पेज सीमा, डिलीवरी चार्ज, Cash on Delivery और लाइव ट्रैकिंग के लिए अपनी शॉप की लोकेशन सेट करें।'
+                            : 'Enable customer home delivery above minimum pages, set delivery fee, toggle COD, and pin shop origin on the live map.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={delCfg.enabled}
+                          onChange={(e) => updateDelCfg({ enabled: e.target.checked })}
+                          className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                        />
+                        <span>
+                          {lang === 'hi' ? 'होम डिलीवरी सक्रिय करें' : 'Enable Home Delivery'}
+                        </span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={delCfg.cashOnDeliveryEnabled}
+                          onChange={(e) => updateDelCfg({ cashOnDeliveryEnabled: e.target.checked })}
+                          className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                        />
+                        <span>
+                          {lang === 'hi' ? 'Cash on Delivery (COD) चालू करें' : 'Allow Cash on Delivery'}
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'न्यूनतम पेज (डिलीवरी हेतु)' : 'Minimum Pages for Delivery'}
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5000}
+                        value={delCfg.minPages}
+                        onChange={(e) =>
+                          updateDelCfg({ minPages: Math.max(1, Number(e.target.value) || 100) })
+                        }
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'डिलीवरी चार्ज (₹)' : 'Delivery Charge (₹)'}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={5000}
+                        value={delCfg.deliveryCharge}
+                        onChange={(e) =>
+                          updateDelCfg({ deliveryCharge: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900"
+                      />
+                    </div>
+
+                    <div className="flex flex-col justify-end">
+                      <button
+                        type="button"
+                        disabled={locatingShopGps}
+                        onClick={detectShopGps}
+                        className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer disabled:opacity-50"
+                      >
+                        {locatingShopGps ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Navigation className="w-4 h-4" />
+                        )}
+                        <span>
+                          {lang === 'hi' ? 'वर्तमान शॉप GPS लोकेशन लें' : 'Use Current Shop GPS'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-700">
+                        {lang === 'hi'
+                          ? 'शॉप का मूल पिन (मैप पर क्लिक करके या खोजकर सेट करें)'
+                          : 'Shop Origin Pin (Click map or search address to set)'}
+                      </span>
+                      {delCfg.shopLocation?.lat != null && (
+                        <span className="font-mono text-[11px] text-indigo-700">
+                          {delCfg.shopLocation.lat.toFixed(5)}, {delCfg.shopLocation.lng.toFixed(5)}
+                          {delCfg.shopLocation.address ? ` · ${delCfg.shopLocation.address}` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <DeliveryLiveMap
+                      mode="picker"
+                      lang={lang}
+                      shopLocation={delCfg.shopLocation || null}
+                      pickerLocation={delCfg.shopLocation || null}
+                      onPickLocation={(loc) => {
+                        updateDelCfg({
+                          shopLocation: {
+                            lat: loc.lat,
+                            lng: loc.lng,
+                            address: loc.formattedAddress || settings.shopAddress || '',
+                            updatedAt: new Date().toISOString(),
+                          },
+                        });
+                      }}
+                      heightClass="h-[230px]"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-3">
@@ -6664,6 +7710,21 @@ bash scripts/cpanel-safe-pull.sh main`}
           </div>
           )}
         </div>
+      )}
+      {portalStudioOpen && (
+        <DocumentStudio
+          lang={lang}
+          initialMode={portalStudioMode}
+          initialImageUrl={portalStudioInitImg}
+          initialFilename={portalFile?.name}
+          onClose={() => setPortalStudioOpen(false)}
+          onExportReady={async (exportedFile, recOpts) => {
+            setPortalStudioOpen(false);
+            if (recOpts?.colorMode) setPortalColorMode(recOpts.colorMode);
+            if (recOpts?.paperSize) setPortalPaperSize(recOpts.paperSize);
+            await handlePortalFileSelect(exportedFile, true);
+          }}
+        />
       )}
     </div>
   );

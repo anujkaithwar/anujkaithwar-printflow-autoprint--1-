@@ -4,14 +4,21 @@ import {
   CheckCircle2,
   Clock,
   Loader2,
+  MapPin,
   Monitor,
+  PackageCheck,
   Printer,
   RefreshCw,
+  Truck,
+  Wallet,
   X,
   XCircle,
 } from 'lucide-react';
-import { getDispatchStageLabel } from '../i18n';
+import { getDeliveryStatusLabel, getDispatchStageLabel } from '../i18n';
+import { DeliveryLiveMap } from './DeliveryLiveMap';
 import type {
+  DeliveryLocationPoint,
+  DeliveryStatus,
   Language,
   PrintJob,
   PrintStatus as PrintStatusType,
@@ -116,6 +123,10 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
           data.job.dispatchedToPcAt || '',
           data.job.utrNumber || '',
           data.job.loyaltyAwarded ? '1' : '0',
+          data.job.fulfillmentMode || '',
+          data.job.deliveryStatus || '',
+          String(data.job.deliveryHistory?.length || 0),
+          data.job.liveRiderLocation?.updatedAt || '',
         ].join('|');
         if (sig !== lastSignatureRef.current) {
           lastSignatureRef.current = sig;
@@ -133,7 +144,13 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
 
   const effectiveJob = snapshot?.job ?? initialJob;
   const effectiveStatus: PrintStatusType = snapshot?.printStatus ?? effectiveJob?.printStatus ?? 'queued';
-  const isTerminal = effectiveStatus === 'completed' || effectiveStatus === 'cancelled';
+  const effectiveFulfillment = snapshot?.fulfillmentMode ?? effectiveJob?.fulfillmentMode;
+  const effectiveDeliveryStatus: DeliveryStatus =
+    snapshot?.deliveryStatus ?? effectiveJob?.deliveryStatus ?? 'pending';
+  const isTerminal =
+    effectiveFulfillment === 'delivery'
+      ? effectiveStatus === 'cancelled' || effectiveDeliveryStatus === 'delivered' || effectiveDeliveryStatus === 'cancelled'
+      : effectiveStatus === 'completed' || effectiveStatus === 'cancelled';
 
   useEffect(() => {
     lastSignatureRef.current = '';
@@ -433,6 +450,152 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
           {lastPolledAt && <span className="text-slate-400">@{lastPolledAt}</span>}
         </div>
       </div>
+
+      {/* Live Home Delivery Stepper + Map Tracker */}
+      {effectiveFulfillment === 'delivery' && (() => {
+        const deliveryAddr = snapshot?.deliveryAddress ?? effectiveJob?.deliveryAddress;
+        const deliveryHist = snapshot?.deliveryHistory ?? effectiveJob?.deliveryHistory ?? [];
+        const riderLoc = snapshot?.liveRiderLocation ?? effectiveJob?.liveRiderLocation ?? null;
+        const shopLoc = snapshot?.shopLocation ?? null;
+        const customerPin: DeliveryLocationPoint | null =
+          deliveryAddr &&
+          typeof deliveryAddr.lat === 'number' &&
+          typeof deliveryAddr.lng === 'number' &&
+          Number.isFinite(deliveryAddr.lat) &&
+          Number.isFinite(deliveryAddr.lng)
+            ? {
+                lat: deliveryAddr.lat,
+                lng: deliveryAddr.lng,
+                address: `${deliveryAddr.addressLine1}${deliveryAddr.city ? `, ${deliveryAddr.city}` : ''}`,
+              }
+            : null;
+        const paymentMethod = effectiveJob?.paymentMethod;
+        const stages: Array<'printed' | 'packed' | 'shipped' | 'delivered'> = [
+          'printed',
+          'packed',
+          'shipped',
+          'delivered',
+        ];
+        const stageOrder: Record<DeliveryStatus, number> = {
+          pending: 0,
+          printed: 1,
+          packed: 2,
+          shipped: 3,
+          delivered: 4,
+          cancelled: -1,
+        };
+        const curStep = stageOrder[effectiveDeliveryStatus] ?? 0;
+
+        return (
+          <div className="mt-3 pt-3 border-t border-black/10 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                <Truck className="w-4 h-4 text-blue-600" />
+                <span>
+                  {lang === 'hi' ? 'होम डिलीवरी लाइव ट्रैकिंग' : 'Home Delivery Live Tracking'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="rounded-md border border-blue-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                  {getDeliveryStatusLabel(effectiveDeliveryStatus, lang)}
+                </span>
+                {paymentMethod === 'cod' && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                      paymentStatus === 'paid'
+                        ? 'border-emerald-200 bg-emerald-100 text-emerald-800'
+                        : 'border-amber-300 bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    <Wallet className="w-3 h-3" />
+                    <span>
+                      {paymentStatus === 'paid'
+                        ? lang === 'hi'
+                          ? 'COD कैश प्राप्त'
+                          : 'COD Cash Collected'
+                        : lang === 'hi'
+                        ? `COD डिलीवरी पर देय ₹${effectiveJob?.pricingBreakdown.totalAmount.toFixed(2) || ''}`
+                        : `COD Cash Due ₹${effectiveJob?.pricingBreakdown.totalAmount.toFixed(2) || ''}`}
+                    </span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {effectiveDeliveryStatus === 'cancelled' ? (
+              <div className="rounded-lg border border-red-200 bg-red-100/70 px-3 py-2 text-xs font-semibold text-red-800">
+                {lang === 'hi' ? 'यह डिलीवरी ऑर्डर रद्द किया गया है।' : 'This delivery order was cancelled.'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {stages.map((st, idx) => {
+                  const targetIdx = idx + 1;
+                  const done = curStep >= targetIdx;
+                  const histItem = deliveryHist.find((h) => h.status === st);
+                  return (
+                    <div
+                      key={st}
+                      className={`rounded-lg border p-2 text-[11px] transition-colors ${
+                        done
+                          ? 'border-emerald-300 bg-white text-emerald-900'
+                          : 'border-slate-200 bg-white/60 text-slate-500'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 font-semibold">
+                        {done ? (
+                          <PackageCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <span className="truncate">{getDeliveryStatusLabel(st, lang)}</span>
+                      </div>
+                      {histItem?.timestamp && (
+                        <span className="mt-0.5 block text-[10px] font-mono text-slate-400">
+                          {new Date(histItem.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {!compact && deliveryAddr && (
+              <div className="rounded-lg border border-slate-200 bg-white/90 px-3 py-2 text-[11px] text-slate-700 flex items-start gap-2">
+                <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-slate-900">
+                    {deliveryAddr.fullName} ({deliveryAddr.phone})
+                  </span>
+                  <p className="text-slate-600 break-words">
+                    {deliveryAddr.addressLine1}
+                    {deliveryAddr.addressLine2 ? `, ${deliveryAddr.addressLine2}` : ''}
+                    {deliveryAddr.landmark ? ` (${deliveryAddr.landmark})` : ''} — {deliveryAddr.city},{' '}
+                    {deliveryAddr.pincode}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!compact && (shopLoc || customerPin || riderLoc) && (
+              <div className="rounded-xl border border-slate-200 bg-white p-2.5">
+                <DeliveryLiveMap
+                  mode="tracker"
+                  lang={lang}
+                  shopLocation={shopLoc}
+                  customerLocation={customerPin}
+                  riderLocation={riderLoc}
+                  heightClass="h-[240px]"
+                  showSearch={false}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

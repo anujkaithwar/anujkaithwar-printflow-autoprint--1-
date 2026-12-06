@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Languages,
   LifeBuoy,
   Loader2,
@@ -8,6 +9,7 @@ import {
   QrCode,
   Settings,
   Store,
+  X,
 } from 'lucide-react';
 import { AdminPanel } from './components/AdminPanel';
 import { KioskDisplay } from './components/KioskDisplay';
@@ -42,7 +44,9 @@ export default function App() {
   const [liveEventCounter, setLiveEventCounter] = useState(0);
 
   const [initialJobCode, setInitialJobCode] = useState<string | undefined>(undefined);
+  const [initialBatchCode, setInitialBatchCode] = useState<string | undefined>(undefined);
   const [sourceMode, setSourceMode] = useState<'web_upload' | 'kiosk_qr'>('web_upload');
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const brandTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
 
   const t = copy[lang];
@@ -148,6 +152,7 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const shopParam = params.get('shop') || '';
     const jobParam = params.get('job');
+    const batchParam = params.get('batch');
     const kioskParam = params.get('kiosk');
     const tabParam = params.get('tab');
     const allowed = isAdminUrlEntry();
@@ -169,6 +174,9 @@ export default function App() {
       if (jobParam) {
         setInitialJobCode(jobParam);
       }
+      if (batchParam) {
+        setInitialBatchCode(batchParam);
+      }
       if (kioskParam) {
         setSourceMode('kiosk_qr');
       }
@@ -182,14 +190,20 @@ export default function App() {
       }
     };
 
+    const onMapsQuotaExceeded = () => {
+      setMapsQuotaExceeded(true);
+    };
+
     void loadConfigAndQueue(shopParam);
     window.addEventListener('popstate', syncEntryRoute);
     window.addEventListener('hashchange', syncEntryRoute);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('gmp-quota-exceeded', onMapsQuotaExceeded);
     return () => {
       window.removeEventListener('popstate', syncEntryRoute);
       window.removeEventListener('hashchange', syncEntryRoute);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('gmp-quota-exceeded', onMapsQuotaExceeded);
     };
   }, [loadConfigAndQueue, enterAdminView]);
 
@@ -228,6 +242,10 @@ export default function App() {
 
     es.addEventListener('settings_updated', () => {
       void loadConfigAndQueue(selectedShop);
+    });
+
+    es.addEventListener('service_request_updated', () => {
+      setLiveEventCounter((c) => c + 1);
     });
 
     const pollMs = activeTab === 'kiosk' ? 3000 : 10000;
@@ -325,6 +343,30 @@ export default function App() {
         </div>
       </header>
 
+      {/* Google Maps Quota Warning Banner (Case A Demo Project Protection) */}
+      {mapsQuotaExceeded && (
+        <div className="sticky top-[52px] md:top-16 z-20 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950 no-print">
+          <div className="mx-auto max-w-7xl flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                {lang === 'hi'
+                  ? 'Google Maps लाइव मैप का अस्थायी कोटा पूरा हो गया है — प्रिंटिंग, GPS कोऑर्डिनेट और डिलीवरी ट्रैकिंग सामान्य रूप से जारी है।'
+                  : 'Google Maps visual quota temporarily reached — printing, GPS coordinate capture, and delivery tracking remain fully functional.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMapsQuotaExceeded(false)}
+              className="p-1 rounded hover:bg-amber-100 text-amber-800 cursor-pointer shrink-0"
+              aria-label="Dismiss map warning"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Container */}
       <main className="mx-auto max-w-7xl px-4 sm:px-6 pt-5 sm:pt-7">
         {/* Workspace Bar: Shop Selector + PWA Install */}
@@ -387,8 +429,10 @@ export default function App() {
                 lang={lang}
                 config={config}
                 initialJobCode={initialJobCode}
+                initialBatchCode={initialBatchCode}
                 sourceMode={sourceMode}
                 liveJobUpdate={liveJobUpdate}
+                liveEventCounter={liveEventCounter}
               />
             )}
             {activeTab === 'whatsapp' && (

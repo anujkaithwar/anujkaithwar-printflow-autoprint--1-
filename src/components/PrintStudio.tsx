@@ -1,50 +1,65 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Award,
+  BellRing,
+  Briefcase,
+  Camera,
   CheckCircle2,
   CreditCard,
   Crop,
   Download,
+  ExternalLink,
   FileKey2,
   FileText,
   Grid2x2,
   History,
   IdCard,
   Image as ImageIcon,
+  LayoutGrid,
   Loader2,
   Lock,
   LogIn,
   LogOut,
+  MapPin,
   Minus,
+  Navigation,
   Phone,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
   Search,
+  Truck,
   Upload,
   User,
   UserPlus,
   UserSquare2,
+  Wallet,
   Wifi,
   X,
 } from 'lucide-react';
 import { copy, getStatusLabel } from '../i18n';
+import { BatchPrintWorkspace } from './BatchPrintWorkspace';
+import { DeliveryLiveMap } from './DeliveryLiveMap';
+import { DigitalServicesPortal } from './DigitalServicesPortal';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
 import { PrintStatus } from './PrintStatus';
 import type {
   AdSenseSettings,
   ColorMode,
   CustomerProfile,
+  DeliveryAddress,
+  FulfillmentMode,
   Language,
   PaperSize,
   PaymentGatewayProvider,
+  PrintBatch,
   PrintJob,
   PrintOrientation,
   PrintSides,
   PublicConfig,
 } from '../types';
-import { apiUrl, getAppBasePath } from '../utils/api';
+import { apiUrl, getAppBasePath, resolveSafeAnnouncementHref } from '../utils/api';
 import {
   inspectPdfProtection,
   parsePageRangeNumbers,
@@ -217,21 +232,29 @@ interface PrintStudioProps {
   lang: Language;
   config: PublicConfig;
   initialJobCode?: string;
+  initialBatchCode?: string;
   sourceMode: 'web_upload' | 'kiosk_qr';
   liveJobUpdate: PrintJob | null;
+  liveEventCounter?: number;
 }
 
 export const PrintStudio: React.FC<PrintStudioProps> = ({
   lang,
   config,
   initialJobCode,
+  initialBatchCode,
   sourceMode,
   liveJobUpdate,
+  liveEventCounter = 0,
 }) => {
   const t = copy[lang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const addMoreSingleRef = useRef<HTMLInputElement | null>(null);
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
   const printFrameRef = useRef<HTMLIFrameElement | null>(null);
+
+  const [studioPortalTab, setStudioPortalTab] = useState<'print' | 'services'>('print');
+  const [pendingServicesAuthResume, setPendingServicesAuthResume] = useState(false);
 
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -246,7 +269,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     file: File;
     opts?: { colorMode?: ColorMode; paperSize?: PaperSize };
   } | null>(null);
-  const [lookupInput, setLookupInput] = useState(initialJobCode || '');
+  const [lookupInput, setLookupInput] = useState(initialBatchCode || initialJobCode || '');
 
   // Regular Customer Account state (kept strictly in React memory)
   const [customerToken, setCustomerToken] = useState('');
@@ -262,6 +285,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [showCustomerOrders, setShowCustomerOrders] = useState(false);
 
   const [activeJob, setActiveJob] = useState<PrintJob | null>(null);
+  const [activeBatch, setActiveBatch] = useState<PrintBatch | null>(null);
+  const [batchJobs, setBatchJobs] = useState<PrintJob[]>([]);
+  const [batchUpdatingJobId, setBatchUpdatingJobId] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [loyaltyPayPhoneInput, setLoyaltyPayPhoneInput] = useState('');
   const [payingWithLoyalty, setPayingWithLoyalty] = useState(false);
@@ -309,6 +335,23 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [unlockingLockedPdf, setUnlockingLockedPdf] = useState(false);
   const [unlockProgressText, setUnlockProgressText] = useState('');
 
+  // Home Delivery & COD Checkout State
+  const [pendingDeliveryAuthResume, setPendingDeliveryAuthResume] = useState(false);
+  const [deliveryPanelExpanded, setDeliveryPanelExpanded] = useState(false);
+  const [addrFullName, setAddrFullName] = useState('');
+  const [addrPhone, setAddrPhone] = useState('');
+  const [addrLine1, setAddrLine1] = useState('');
+  const [addrLine2, setAddrLine2] = useState('');
+  const [addrLandmark, setAddrLandmark] = useState('');
+  const [addrCity, setAddrCity] = useState('');
+  const [addrPincode, setAddrPincode] = useState('');
+  const [addrLat, setAddrLat] = useState<number | null>(null);
+  const [addrLng, setAddrLng] = useState<number | null>(null);
+  const [showDeliveryMapPicker, setShowDeliveryMapPicker] = useState(false);
+  const [savingDelivery, setSavingDelivery] = useState(false);
+  const [locatingDeliveryGps, setLocatingDeliveryGps] = useState(false);
+  const [payingCod, setPayingCod] = useState(false);
+
   // Custom Page Range UX + Browser PDF Subset Slicing State
   const [pageRangeInput, setPageRangeInput] = useState('all');
   const [preparingRange, setPreparingRange] = useState(false);
@@ -320,17 +363,58 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }, [activeJob?.id, activeJob?.options.pageRange]);
 
   useEffect(() => {
-    if (initialJobCode) {
+    if (activeJob?.deliveryAddress) {
+      const a = activeJob.deliveryAddress;
+      setAddrFullName(a.fullName || '');
+      setAddrPhone(a.phone || '');
+      setAddrLine1(a.addressLine1 || '');
+      setAddrLine2(a.addressLine2 || '');
+      setAddrLandmark(a.landmark || '');
+      setAddrCity(a.city || '');
+      setAddrPincode(a.pincode || '');
+      setAddrLat(typeof a.lat === 'number' ? a.lat : null);
+      setAddrLng(typeof a.lng === 'number' ? a.lng : null);
+      if (activeJob.fulfillmentMode === 'delivery') {
+        setDeliveryPanelExpanded(true);
+      }
+    }
+  }, [activeJob?.id, activeJob?.deliveryAddress, activeJob?.fulfillmentMode]);
+
+  useEffect(() => {
+    if (initialBatchCode) {
+      void handleLookup(initialBatchCode);
+    } else if (initialJobCode) {
       void handleLookup(initialJobCode);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialJobCode]);
+  }, [initialJobCode, initialBatchCode]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const returnJob = params.get('job');
+    const returnBatch = params.get('batch');
     const returnGateway = params.get('gateway') as PaymentGatewayProvider | null;
     const returnOrderId = params.get('order_id');
+    if (returnBatch && returnGateway && returnOrderId && !activeBatch) {
+      void (async () => {
+        try {
+          const res = await fetch(apiUrl(`/api/batches/${encodeURIComponent(returnBatch)}`));
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.batch) {
+            setActiveBatch(data.batch);
+            setBatchJobs(data.jobs || []);
+            setQrDataUrl(data.qrDataUrl || '');
+            if (data.batch.paymentStatus !== 'paid') {
+              await verifyBatchGatewayOrder(data.batch.id, returnGateway, returnOrderId);
+            }
+          }
+        } catch {
+          // Ignore transient return URL lookup error
+        }
+      })();
+      return;
+    }
     if (returnJob && returnGateway && returnOrderId && !activeJob) {
       void (async () => {
         try {
@@ -353,10 +437,18 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }, []);
 
   useEffect(() => {
-    if (liveJobUpdate && activeJob && liveJobUpdate.id === activeJob.id) {
+    if (!liveJobUpdate) return;
+    if (activeJob && liveJobUpdate.id === activeJob.id) {
       setActiveJob(liveJobUpdate);
     }
-  }, [liveJobUpdate, activeJob]);
+    if (activeBatch) {
+      setBatchJobs((prev) =>
+        prev.some((j) => j.id === liveJobUpdate.id)
+          ? prev.map((j) => (j.id === liveJobUpdate.id ? liveJobUpdate : j))
+          : prev
+      );
+    }
+  }, [liveJobUpdate, activeJob, activeBatch]);
 
   // Auto-open browser print sheet once when bridgeMode is browser_auto and Counter PC Agent is offline
   useEffect(() => {
@@ -384,17 +476,56 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeJob?.id, activeJob?.paymentStatus, activeJob?.printStatus, config.printers.bridgeMode, config.printers.pcAgentOnline]);
 
+  async function refreshBatchSnapshot(batchIdOrCode: string) {
+    try {
+      const res = await fetch(apiUrl(`/api/batches/${encodeURIComponent(batchIdOrCode)}`));
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.batch) {
+        setActiveJob(null);
+        setActiveBatch(data.batch);
+        setBatchJobs(Array.isArray(data.jobs) ? data.jobs : []);
+        setQrDataUrl(data.qrDataUrl || (data.batch?.upiUri ? await generateQrDataUrl(data.batch.upiUri) : ''));
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }
+
   async function handleLookup(codeOrPin: string) {
     const trimmed = codeOrPin.trim();
     if (!trimmed) return;
     setErrorMsg('');
+    setStudioPortalTab('print');
     try {
+      if (/^PB-/i.test(trimmed)) {
+        const res = await fetch(apiUrl(`/api/batches/${encodeURIComponent(trimmed)}`));
+        const data = await res.json();
+        if (!res.ok) {
+          setErrorMsg(data.error || 'Batch not found');
+          return;
+        }
+        setActiveJob(null);
+        setActiveBatch(data.batch);
+        setBatchJobs(Array.isArray(data.jobs) ? data.jobs : []);
+        setQrDataUrl(
+          data.qrDataUrl || (data.batch?.upiUri ? await generateQrDataUrl(data.batch.upiUri) : '')
+        );
+        return;
+      }
+
       const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(trimmed)}`));
       const data = await res.json();
       if (!res.ok) {
         setErrorMsg(data.error || 'Job not found');
         return;
       }
+      if (data.job?.batchId) {
+        await refreshBatchSnapshot(data.job.batchId);
+        return;
+      }
+      setActiveBatch(null);
+      setBatchJobs([]);
       setActiveJob(data.job);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
     } catch {
@@ -482,15 +613,40 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         return;
       }
       if (data.token && data.customer) {
+        const cust = data.customer as CustomerProfile;
         setCustomerToken(data.token);
-        setCustomerProfile(data.customer);
+        setCustomerProfile(cust);
         setCustomerRecentJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
-        setCustomerName(data.customer.name || '');
-        setCustomerPhone(data.customer.phone || '');
+        setCustomerName(cust.name || '');
+        setCustomerPhone(cust.phone || '');
         setPhoneValidationError(false);
         setErrorMsg('');
         setCustAuthPin('');
         setShowCustomerAuthModal(false);
+
+        const firstAddr = cust.savedAddresses?.[0];
+        if (firstAddr && !addrLine1) {
+          setAddrFullName(firstAddr.fullName || cust.name || '');
+          setAddrPhone(firstAddr.phone || cust.phone || '');
+          setAddrLine1(firstAddr.addressLine1 || '');
+          setAddrLine2(firstAddr.addressLine2 || '');
+          setAddrLandmark(firstAddr.landmark || '');
+          setAddrCity(firstAddr.city || '');
+          setAddrPincode(firstAddr.pincode || '');
+          setAddrLat(typeof firstAddr.lat === 'number' ? firstAddr.lat : null);
+          setAddrLng(typeof firstAddr.lng === 'number' ? firstAddr.lng : null);
+        } else {
+          if (!addrFullName) setAddrFullName(cust.name || '');
+          if (!addrPhone) setAddrPhone(cust.phone || '');
+        }
+        if (pendingDeliveryAuthResume) {
+          setPendingDeliveryAuthResume(false);
+          setDeliveryPanelExpanded(true);
+        }
+        if (pendingServicesAuthResume) {
+          setPendingServicesAuthResume(false);
+          setStudioPortalTab('services');
+        }
       }
     } catch {
       setCustAuthError(
@@ -508,6 +664,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     setCustomerProfile(null);
     setCustomerRecentJobs([]);
     setShowCustomerOrders(false);
+    setPendingDeliveryAuthResume(false);
+    setPendingServicesAuthResume(false);
   }
 
   function requireValidPhoneOrFocus(): boolean {
@@ -524,6 +682,69 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     phoneInputRef.current?.focus();
     phoneInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return false;
+  }
+
+  async function uploadBatchFiles(fileInput: FileList | File[]) {
+    const list = Array.from(fileInput);
+    if (list.length === 0) return;
+    setErrorMsg('');
+    if (!requireValidPhoneOrFocus()) return;
+
+    setUploading(true);
+    try {
+      const form = new FormData();
+      for (const f of list) {
+        form.append('files', f);
+      }
+      form.append('shopId', config.shopId);
+      form.append('source', sourceMode);
+      if (customerName.trim()) form.append('customerName', customerName.trim());
+      form.append('customerPhone', customerPhone.trim());
+      if (activeBatch && activeBatch.paymentStatus !== 'paid') {
+        form.append('existingBatchId', activeBatch.id);
+      } else if (activeJob && activeJob.paymentStatus !== 'paid') {
+        form.append('existingJobId', activeJob.id);
+      }
+
+      const res = await fetch(apiUrl('/api/jobs/batch'), { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 400 && /mobile|phone/i.test(String(data.error || ''))) {
+          setPhoneValidationError(true);
+          phoneInputRef.current?.focus();
+        }
+        setErrorMsg(data.error || 'Batch upload failed');
+        return;
+      }
+      setPendingEditedUpload(null);
+      originalPdfBytesCacheRef.current = null;
+      setActiveJob(null);
+      setActiveBatch(data.batch);
+      setBatchJobs(Array.isArray(data.jobs) ? data.jobs : []);
+      setPreviewNonce((n) => n + 1);
+      setQrDataUrl(data.qrDataUrl || (data.batch?.upiUri ? await generateQrDataUrl(data.batch.upiUri) : ''));
+      if (customerToken) {
+        void refreshCustomerSession(customerToken);
+      }
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'फाइलें अपलोड नहीं हो सकीं।' : 'Could not upload multi-file batch.');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleFilesSelected(fileInput: FileList | File[]) {
+    const arr = Array.from(fileInput);
+    if (arr.length === 0) return;
+    if (
+      (activeBatch && activeBatch.paymentStatus !== 'paid') ||
+      (activeJob && activeJob.paymentStatus !== 'paid') ||
+      arr.length > 1
+    ) {
+      await uploadBatchFiles(arr);
+      return;
+    }
+    await uploadFile(arr[0]);
   }
 
   async function uploadFile(
@@ -582,6 +803,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       }
       setPendingEditedUpload(null);
       originalPdfBytesCacheRef.current = null;
+      setActiveBatch(null);
+      setBatchJobs([]);
       setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
       setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
@@ -618,9 +841,13 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         return;
       }
       originalPdfBytesCacheRef.current = null;
-      setActiveJob(data.job);
       setPreviewNonce((n) => n + 1);
-      setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
+      if (activeBatch) {
+        await refreshBatchSnapshot(activeBatch.id);
+      } else {
+        setActiveJob(data.job);
+        setQrDataUrl(data.qrDataUrl || (data.job?.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
+      }
     } catch {
       setErrorMsg(lang === 'hi' ? 'एडिट की गई फ़ाइल सेव नहीं हो सकी।' : 'Could not save edited document.');
     } finally {
@@ -628,24 +855,23 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   }
 
-  async function openStudioForActiveJob(targetMode: StudioToolMode) {
-    if (!activeJob) return;
+  async function openStudioForJob(job: PrintJob, targetMode: StudioToolMode) {
     setErrorMsg('');
-    setStudioEditingJobId(activeJob.id);
+    setStudioEditingJobId(job.id);
     setStudioMode(targetMode);
-    setStudioInitialName(activeJob.originalFilename);
+    setStudioInitialName(job.originalFilename);
 
-    if (activeJob.mimeType.startsWith('image/')) {
-      setStudioInitialImg(apiUrl(`/api/jobs/${activeJob.id}/file?original=1&v=${previewNonce}`));
+    if (job.mimeType.startsWith('image/')) {
+      setStudioInitialImg(apiUrl(`/api/jobs/${job.id}/file?original=1&v=${previewNonce}`));
       setStudioOpen(true);
       return;
     }
 
-    if (activeJob.fileExtension === '.pdf') {
+    if (job.fileExtension === '.pdf') {
       try {
-        const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/file?original=1&v=${previewNonce}`));
+        const res = await fetch(apiUrl(`/api/jobs/${job.id}/file?original=1&v=${previewNonce}`));
         const blob = await res.blob();
-        const file = new File([blob], activeJob.originalFilename, { type: 'application/pdf' });
+        const file = new File([blob], job.originalFilename, { type: 'application/pdf' });
         const pages = await renderPdfPagesAsImages(file, undefined, 1);
         setStudioInitialImg(pages[0] || undefined);
       } catch {
@@ -658,6 +884,303 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     setStudioInitialImg(undefined);
     setStudioOpen(true);
   }
+
+  async function openStudioForActiveJob(targetMode: StudioToolMode) {
+    if (!activeJob) return;
+    await openStudioForJob(activeJob, targetMode);
+  }
+
+  async function handleUpdateBatchJobOption(
+    jobId: string,
+    patch: {
+      colorMode?: ColorMode;
+      paperSize?: PaperSize;
+      sides?: PrintSides;
+      copies?: number;
+      pageRange?: string;
+    }
+  ) {
+    const target = batchJobs.find((j) => j.id === jobId);
+    if (!target || !activeBatch || activeBatch.paymentStatus === 'paid') return;
+    setBatchUpdatingJobId(jobId);
+    setErrorMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/jobs/${jobId}/options`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...target.options, ...patch }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Failed to update file option.');
+        return;
+      }
+      if (data.batch && Array.isArray(data.batchJobs)) {
+        setActiveBatch(data.batch);
+        setBatchJobs(data.batchJobs);
+        if (data.qrDataUrl) setQrDataUrl(data.qrDataUrl);
+      } else if (data.job) {
+        await refreshBatchSnapshot(activeBatch.id);
+      }
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'फाइल विकल्प अपडेट नहीं हो सका।' : 'Could not update batch item.');
+    } finally {
+      setBatchUpdatingJobId(null);
+    }
+  }
+
+  async function handleRemoveBatchJob(jobId: string) {
+    setErrorMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/jobs/${jobId}`), { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not remove file.');
+        return;
+      }
+      if (data.batch && Array.isArray(data.jobs) && data.jobs.length > 0) {
+        setActiveBatch(data.batch);
+        setBatchJobs(data.jobs);
+        if (data.qrDataUrl) setQrDataUrl(data.qrDataUrl);
+      } else {
+        setActiveBatch(null);
+        setBatchJobs([]);
+        setQrDataUrl('');
+      }
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'फाइल हटाई नहीं जा सकी।' : 'Could not remove file.');
+    }
+  }
+
+  async function handleBatchDeliveryMode(nextMode: FulfillmentMode) {
+    if (!activeBatch) return;
+    setErrorMsg('');
+    if (nextMode === 'delivery' && !customerToken) {
+      setPendingDeliveryAuthResume(true);
+      setCustomerAuthMode('login');
+      setCustAuthPhone(customerPhone);
+      setCustAuthError('');
+      setShowCustomerAuthModal(true);
+      return;
+    }
+
+    let addrPayload: DeliveryAddress | undefined;
+    if (nextMode === 'delivery') {
+      if (addrLine1.trim().length < 4 || !addrCity.trim() || !/^\d{4,10}$/.test(addrPincode.trim())) {
+        setErrorMsg(
+          lang === 'hi'
+            ? 'कृपया पूरा पता, शहर और पिनकोड दर्ज करें (या GPS से चुनें)।'
+            : 'Please fill street address, city, and valid pincode (or use Live GPS).'
+        );
+        return;
+      }
+      addrPayload = {
+        fullName: (addrFullName || customerProfile?.name || customerName || 'Customer').trim(),
+        phone: (addrPhone || customerProfile?.phone || customerPhone).trim(),
+        addressLine1: addrLine1.trim(),
+        landmark: addrLandmark.trim() || undefined,
+        city: addrCity.trim(),
+        pincode: addrPincode.trim(),
+        lat: typeof addrLat === 'number' ? addrLat : undefined,
+        lng: typeof addrLng === 'number' ? addrLng : undefined,
+      };
+    }
+
+    setSavingDelivery(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
+      const res = await fetch(apiUrl(`/api/batches/${activeBatch.id}/delivery`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ fulfillmentMode: nextMode, address: addrPayload }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not save batch delivery option.');
+        return;
+      }
+      if (data.batch) {
+        setActiveBatch(data.batch);
+        setBatchJobs(Array.isArray(data.jobs) ? data.jobs : batchJobs);
+        if (data.qrDataUrl) setQrDataUrl(data.qrDataUrl);
+      }
+      if (nextMode === 'pickup') setDeliveryPanelExpanded(false);
+      else setDeliveryPanelExpanded(true);
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'डिलीवरी विकल्प सेव नहीं हो सका।' : 'Could not update delivery mode.');
+    } finally {
+      setSavingDelivery(false);
+    }
+  }
+
+  async function handleBatchPaySandbox() {
+    if (!activeBatch) return;
+    setErrorMsg('');
+    setPaying(true);
+    try {
+      const res = await fetch(apiUrl(`/api/batches/${activeBatch.id}/pay`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'upi_sandbox' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Batch payment failed.');
+        return;
+      }
+      if (data.batch) setActiveBatch(data.batch);
+      if (Array.isArray(data.jobs)) setBatchJobs(data.jobs);
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'बैच पेमेंट पूरा नहीं हो सका।' : 'Could not confirm batch payment.');
+    } finally {
+      setPaying(false);
+    }
+  }
+
+  async function handleBatchPayCod() {
+    if (!activeBatch) return;
+    if (!customerToken) {
+      setPendingDeliveryAuthResume(true);
+      setShowCustomerAuthModal(true);
+      return;
+    }
+    setErrorMsg('');
+    setPayingCod(true);
+    try {
+      const res = await fetch(apiUrl(`/api/batches/${activeBatch.id}/pay`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${customerToken}`,
+        },
+        body: JSON.stringify({ mode: 'cod' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not place COD batch order.');
+        return;
+      }
+      if (data.batch) setActiveBatch(data.batch);
+      if (Array.isArray(data.jobs)) setBatchJobs(data.jobs);
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'COD बैच ऑर्डर विफल रहा।' : 'Could not place COD batch order.');
+    } finally {
+      setPayingCod(false);
+    }
+  }
+
+  async function handleBatchPayLoyalty(phoneToSend: string) {
+    if (!activeBatch) return;
+    setErrorMsg('');
+    setPayingWithLoyalty(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
+      const res = await fetch(apiUrl(`/api/batches/${activeBatch.id}/pay-loyalty`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ phone: phoneToSend }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not pay batch with loyalty points.');
+        return;
+      }
+      if (data.batch) setActiveBatch(data.batch);
+      if (Array.isArray(data.jobs)) setBatchJobs(data.jobs);
+      if (typeof data.remainingPoints === 'number') {
+        setLoyaltyBalance((prev) =>
+          prev
+            ? { ...prev, points: data.remainingPoints }
+            : { phone: phoneToSend, points: data.remainingPoints, totalJobsCompleted: 0 }
+        );
+        if (customerToken) void refreshCustomerSession(customerToken);
+      }
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'पॉइंट्स भुगतान विफल रहा।' : 'Loyalty redemption failed.');
+    } finally {
+      setPayingWithLoyalty(false);
+    }
+  }
+
+  async function verifyBatchGatewayOrder(
+    batchId: string,
+    gateway: PaymentGatewayProvider,
+    orderId: string,
+    paymentId?: string
+  ) {
+    setVerifyingGateway(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/batches/${batchId}/gateway/verify`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gateway, orderId, paymentId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Batch gateway verification failed.');
+        return;
+      }
+      if (data.batch) setActiveBatch(data.batch);
+      if (Array.isArray(data.jobs)) setBatchJobs(data.jobs);
+      setGatewaySession(null);
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'गेटवे वेरिफिकेशन विफल।' : 'Could not verify gateway.');
+    } finally {
+      setVerifyingGateway(false);
+    }
+  }
+
+  async function handleBatchGatewayCheckout(gateway: PaymentGatewayProvider) {
+    if (!activeBatch) return;
+    setErrorMsg('');
+    setPaying(true);
+    try {
+      const res = await fetch(apiUrl(`/api/batches/${activeBatch.id}/gateway/checkout`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gateway, basePath: getAppBasePath() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not start batch gateway checkout.');
+        return;
+      }
+      if (data.alreadyPaid && data.batch) {
+        setActiveBatch(data.batch);
+        if (Array.isArray(data.jobs)) setBatchJobs(data.jobs);
+        return;
+      }
+      if (data.mode === 'sandbox_demo' && data.orderId) {
+        await verifyBatchGatewayOrder(activeBatch.id, gateway, data.orderId);
+        return;
+      }
+      if (data.orderId) {
+        const env = data.environment || config.payment.gatewayEnvironment || 'sandbox';
+        setGatewaySession({
+          gateway,
+          orderId: data.orderId,
+          environment: env,
+          checkoutUrl: data.checkoutUrl,
+          paymentSessionId: data.paymentSessionId,
+          keyId: data.keyId,
+          amountPaise: data.amountPaise,
+          mode: data.mode || 'live_api',
+        });
+        if (data.checkoutUrl && window.self === window.top) {
+          window.location.assign(data.checkoutUrl);
+        }
+      }
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'गेटवे शुरू नहीं हो सका।' : 'Unable to start payment gateway.');
+    } finally {
+      setPaying(false);
+    }
+  }
+
+  // Removed redundant old openStudioForActiveJob block replaced above
 
   async function handleUnlockPendingPdf(openAsIdCard: boolean) {
     if (!pendingLockedPdf) return;
@@ -720,6 +1243,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   function syncPdfSubsetInBackground(job: PrintJob, nextRange: string): Promise<void> {
     if (
       job.paymentStatus === 'paid' ||
+      (job.paymentMethod === 'cod' && job.printStatus !== 'awaiting_payment') ||
       (job.fileExtension || '').toLowerCase() !== '.pdf' ||
       (job.detectedPages || 1) <= 1
     ) {
@@ -791,7 +1315,13 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     pageRange?: string;
     orientation?: PrintOrientation;
   }): Promise<PrintJob | null> {
-    if (!activeJob || activeJob.paymentStatus === 'paid') return activeJob;
+    if (
+      !activeJob ||
+      activeJob.paymentStatus === 'paid' ||
+      (activeJob.paymentMethod === 'cod' && activeJob.printStatus !== 'awaiting_payment')
+    ) {
+      return activeJob;
+    }
     const normalizedPatch = { ...patch };
     if (typeof normalizedPatch.pageRange === 'string') {
       const cleaned = normalizedPatch.pageRange.trim();
@@ -825,7 +1355,11 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }
 
   async function commitPendingRangeAndSubset(): Promise<void> {
-    if (activeJob && activeJob.paymentStatus !== 'paid') {
+    if (
+      activeJob &&
+      activeJob.paymentStatus !== 'paid' &&
+      !(activeJob.paymentMethod === 'cod' && activeJob.printStatus !== 'awaiting_payment')
+    ) {
       const desired = pageRangeInput.trim() || 'all';
       const current = (activeJob.options.pageRange || 'all').trim();
       if (desired !== current) {
@@ -838,7 +1372,13 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }
 
   useEffect(() => {
-    if (!activeJob || activeJob.paymentStatus === 'paid') return;
+    if (
+      !activeJob ||
+      activeJob.paymentStatus === 'paid' ||
+      (activeJob.paymentMethod === 'cod' && activeJob.printStatus !== 'awaiting_payment')
+    ) {
+      return;
+    }
     const trimmed = pageRangeInput.trim();
     const current = (activeJob.options.pageRange || 'all').trim();
     if (!trimmed || trimmed === current) return;
@@ -849,7 +1389,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }, 650);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageRangeInput, activeJob?.id, activeJob?.paymentStatus]);
+  }, [pageRangeInput, activeJob?.id, activeJob?.paymentStatus, activeJob?.paymentMethod, activeJob?.printStatus]);
 
   async function handlePayment(mode: 'upi_sandbox') {
     if (!activeJob) return;
@@ -872,6 +1412,175 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       setErrorMsg(lang === 'hi' ? 'पेमेंट वेरिफाई नहीं हो सका।' : 'Could not confirm payment.');
     } finally {
       setPaying(false);
+    }
+  }
+
+  function applySavedAddressToForm(a: DeliveryAddress) {
+    setAddrFullName(a.fullName || customerProfile?.name || '');
+    setAddrPhone(a.phone || customerProfile?.phone || '');
+    setAddrLine1(a.addressLine1 || '');
+    setAddrLine2(a.addressLine2 || '');
+    setAddrLandmark(a.landmark || '');
+    setAddrCity(a.city || '');
+    setAddrPincode(a.pincode || '');
+    setAddrLat(typeof a.lat === 'number' ? a.lat : null);
+    setAddrLng(typeof a.lng === 'number' ? a.lng : null);
+  }
+
+  function handleFillDeliveryGps() {
+    if (!navigator.geolocation) {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'इस डिवाइस में GPS उपलब्ध नहीं है।'
+          : 'GPS geolocation is unavailable on this browser.'
+      );
+      return;
+    }
+    setLocatingDeliveryGps(true);
+    setErrorMsg('');
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        setAddrLat(lat);
+        setAddrLng(lng);
+        try {
+          const res = await fetch(
+            apiUrl(`/api/maps/geocode?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`)
+          );
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            top?: { formattedAddress?: string; city?: string; pincode?: string; landmark?: string };
+          };
+          if (res.ok && data.ok && data.top) {
+            if (data.top.formattedAddress && !addrLine1.trim()) setAddrLine1(data.top.formattedAddress);
+            if (data.top.city && !addrCity.trim()) setAddrCity(data.top.city);
+            if (data.top.pincode && !addrPincode.trim()) setAddrPincode(data.top.pincode);
+            if (data.top.landmark && !addrLandmark.trim()) setAddrLandmark(data.top.landmark);
+          }
+        } catch {
+          // GPS coords saved even if reverse geocode fails
+        } finally {
+          setLocatingDeliveryGps(false);
+          setShowDeliveryMapPicker(true);
+        }
+      },
+      (err) => {
+        setLocatingDeliveryGps(false);
+        setErrorMsg(
+          err.message ||
+            (lang === 'hi' ? 'GPS लोकेशन नहीं मिल सकी।' : 'Could not fetch GPS coordinates.')
+        );
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 }
+    );
+  }
+
+  async function handleSetFulfillmentMode(nextMode: FulfillmentMode, addressOverride?: DeliveryAddress) {
+    if (!activeJob) return;
+    setErrorMsg('');
+    if (nextMode === 'delivery' && !customerToken) {
+      setPendingDeliveryAuthResume(true);
+      setCustomerAuthMode('login');
+      setCustAuthPhone(customerPhone);
+      setCustAuthError('');
+      setShowCustomerAuthModal(true);
+      return;
+    }
+
+    let addrPayload: DeliveryAddress | undefined = addressOverride;
+    if (nextMode === 'delivery' && !addrPayload) {
+      if (addrLine1.trim().length < 4 || !addrCity.trim() || !/^\d{4,10}$/.test(addrPincode.trim())) {
+        setErrorMsg(
+          lang === 'hi'
+            ? 'कृपया पूरा पता, शहर और पिनकोड दर्ज करें (या GPS से चुनें)।'
+            : 'Please fill street address, city, and valid pincode (or use Live GPS).'
+        );
+        return;
+      }
+      addrPayload = {
+        fullName: (addrFullName || customerProfile?.name || customerName || 'Customer').trim(),
+        phone: (addrPhone || customerProfile?.phone || customerPhone).trim(),
+        addressLine1: addrLine1.trim(),
+        addressLine2: addrLine2.trim() || undefined,
+        landmark: addrLandmark.trim() || undefined,
+        city: addrCity.trim(),
+        pincode: addrPincode.trim(),
+        lat: typeof addrLat === 'number' ? addrLat : undefined,
+        lng: typeof addrLng === 'number' ? addrLng : undefined,
+      };
+    }
+
+    setSavingDelivery(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
+      const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/delivery`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          fulfillmentMode: nextMode,
+          address: addrPayload,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not update delivery option.');
+        return;
+      }
+      if (data.job) {
+        setActiveJob(data.job);
+        setQrDataUrl(data.qrDataUrl || (data.job.upiUri ? await generateQrDataUrl(data.job.upiUri) : ''));
+      }
+      if (nextMode === 'pickup') {
+        setDeliveryPanelExpanded(false);
+      } else {
+        setDeliveryPanelExpanded(true);
+        if (customerToken) void refreshCustomerSession(customerToken);
+      }
+    } catch {
+      setErrorMsg(
+        lang === 'hi' ? 'डिलीवरी विकल्प अपडेट नहीं हो सका।' : 'Could not save delivery option.'
+      );
+    } finally {
+      setSavingDelivery(false);
+    }
+  }
+
+  async function handleCodPayment() {
+    if (!activeJob) return;
+    if (!customerToken) {
+      setPendingDeliveryAuthResume(true);
+      setShowCustomerAuthModal(true);
+      return;
+    }
+    setErrorMsg('');
+    setPayingCod(true);
+    try {
+      await commitPendingRangeAndSubset();
+      const res = await fetch(apiUrl(`/api/jobs/${activeJob.id}/pay`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${customerToken}`,
+        },
+        body: JSON.stringify({ mode: 'cod' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not place Cash on Delivery order.');
+        return;
+      }
+      if (data.job) setActiveJob(data.job);
+      void refreshCustomerSession(customerToken);
+    } catch {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'कैश ऑन डिलीवरी ऑर्डर कन्फर्म नहीं हो सका।'
+          : 'Could not confirm Cash on Delivery order.'
+      );
+    } finally {
+      setPayingCod(false);
     }
   }
 
@@ -1211,12 +1920,98 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   };
 
   const isPaid = activeJob?.paymentStatus === 'paid';
+  const isCodConfirmed = Boolean(
+    activeJob?.paymentMethod === 'cod' && activeJob?.printStatus !== 'awaiting_payment'
+  );
+  const isOrderConfirmed = isPaid || isCodConfirmed;
   const isImage = activeJob?.mimeType.startsWith('image/');
   const isPdf = activeJob?.fileExtension === '.pdf';
 
   return (
     <div className="space-y-6">
       <AdSenseScriptLoader adsense={config.adsense} />
+
+      {/* Horizontal Flashing Marquee Banner (Main Admin / Shop Owner Updates) */}
+      {(config.announcements?.length || 0) > 0 && (
+        <div
+          aria-label="Shop Announcements"
+          className="rounded-xl border border-slate-200 bg-slate-900 text-white px-3 py-2 flex items-center gap-3 overflow-hidden"
+        >
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-amber-300 whitespace-nowrap shrink-0">
+            <BellRing className="w-3.5 h-3.5 animate-pulse" />
+            <span>{lang === 'hi' ? 'सूचना' : 'Notice'}</span>
+          </span>
+          <div className="pf-marquee-viewport flex-1 min-w-0">
+            <div className="pf-marquee-track gap-8 pr-8 text-xs font-medium">
+              {config.announcements!.map((ann) => {
+                const safeLink = resolveSafeAnnouncementHref(ann.linkUrl);
+                const dotColor =
+                  ann.tone === 'urgent'
+                    ? 'bg-rose-400'
+                    : ann.tone === 'offer'
+                    ? 'bg-emerald-400'
+                    : 'bg-sky-400';
+                return (
+                  <span key={`a1-${ann.id}`} className="inline-flex items-center gap-2 shrink-0">
+                    <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+                    {safeLink ? (
+                      <a
+                        href={safeLink.href}
+                        target={safeLink.external ? '_blank' : undefined}
+                        rel={safeLink.external ? 'noopener noreferrer' : undefined}
+                        className="inline-flex items-center gap-2 hover:text-amber-200 transition-colors"
+                      >
+                        <span className="underline decoration-white/40 underline-offset-2">{ann.text}</span>
+                        <span className="inline-flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 hover:bg-white/25">
+                          <span>{ann.linkLabel || (lang === 'hi' ? 'लिंक खोलें' : 'Open Link')}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </span>
+                      </a>
+                    ) : (
+                      <span>{ann.text}</span>
+                    )}
+                  </span>
+                );
+              })}
+              {config.announcements!.map((ann) => {
+                const safeLink = resolveSafeAnnouncementHref(ann.linkUrl);
+                const dotColor =
+                  ann.tone === 'urgent'
+                    ? 'bg-rose-400'
+                    : ann.tone === 'offer'
+                    ? 'bg-emerald-400'
+                    : 'bg-sky-400';
+                return (
+                  <span
+                    key={`a2-${ann.id}`}
+                    aria-hidden="true"
+                    className="pf-marquee-clone inline-flex items-center gap-2 shrink-0"
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+                    {safeLink ? (
+                      <a
+                        href={safeLink.href}
+                        target={safeLink.external ? '_blank' : undefined}
+                        rel={safeLink.external ? 'noopener noreferrer' : undefined}
+                        tabIndex={-1}
+                        className="inline-flex items-center gap-2 hover:text-amber-200 transition-colors"
+                      >
+                        <span className="underline decoration-white/40 underline-offset-2">{ann.text}</span>
+                        <span className="inline-flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 hover:bg-white/25">
+                          <span>{ann.linkLabel || (lang === 'hi' ? 'लिंक खोलें' : 'Open Link')}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </span>
+                      </a>
+                    ) : (
+                      <span>{ann.text}</span>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Header + Lookup Bar */}
       <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 pb-6">
@@ -1409,6 +2204,38 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         )}
       </section>
 
+      {/* Workspace Switcher: Multi-File Print vs Customer Digital Services */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+        <button
+          type="button"
+          onClick={() => setStudioPortalTab('print')}
+          className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            studioPortalTab === 'print'
+              ? 'bg-slate-900 text-white'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <Printer className="w-4 h-4" />
+          <span>{lang === 'hi' ? 'प्रिंट व फोटो स्टूडियो (Multi-File)' : 'Print & Photo Studio (Multi-File)'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStudioPortalTab('services')}
+          className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            studioPortalTab === 'services'
+              ? 'bg-blue-600 text-white'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <Briefcase className="w-4 h-4" />
+          <span>
+            {lang === 'hi'
+              ? 'ई-स्टाम्प, PAN, आय/जाति/निवास सेवाएं'
+              : 'e-Stamp, PAN & Certificate Services'}
+          </span>
+        </button>
+      </div>
+
       {/* Google AdSense Top Banner (when configured in Admin Settings) */}
       <AdSenseSlotBanner adsense={config.adsense} slotId={config.adsense?.topBannerSlotId} />
 
@@ -1418,7 +2245,25 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         </div>
       )}
 
-      {pendingEditedUpload && !activeJob && (
+      {studioPortalTab === 'services' ? (
+        <DigitalServicesPortal
+          lang={lang}
+          config={config}
+          customerToken={customerToken}
+          customerProfile={customerProfile}
+          liveEventCounter={liveEventCounter}
+          onRequireLogin={() => {
+            setPendingServicesAuthResume(true);
+            setCustomerAuthMode('login');
+            setCustAuthPhone(customerPhone);
+            setCustAuthError('');
+            setShowCustomerAuthModal(true);
+          }}
+          onRefreshCustomerSession={() => void refreshCustomerSession()}
+        />
+      ) : (
+        <>
+      {pendingEditedUpload && !activeJob && !activeBatch && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs sm:text-sm text-emerald-950">
             <span className="font-semibold">
@@ -1455,7 +2300,92 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       )}
 
       {/* Main 2-Column Workspace */}
-      {!activeJob ? (
+      {activeBatch && batchJobs.length > 0 ? (
+        <BatchPrintWorkspace
+          lang={lang}
+          config={config}
+          batch={activeBatch}
+          jobs={batchJobs}
+          qrDataUrl={qrDataUrl}
+          customerToken={customerToken}
+          customerProfile={customerProfile}
+          customerPhone={customerPhone}
+          loyaltyBalance={loyaltyBalance}
+          uploading={uploading}
+          updatingJobId={batchUpdatingJobId}
+          paying={paying}
+          payingCod={payingCod}
+          payingWithLoyalty={payingWithLoyalty}
+          verifyingGateway={verifyingGateway}
+          launchingCheckout={launchingCheckout}
+          gatewaySession={gatewaySession}
+          onAddMoreFiles={(files) => void uploadBatchFiles(files)}
+          onUpdateJobOption={(jobId, patch) => void handleUpdateBatchJobOption(jobId, patch)}
+          onRemoveJob={(jobId) => void handleRemoveBatchJob(jobId)}
+          onEditJobInStudio={(job) => void openStudioForJob(job, 'crop')}
+          onResetBatch={() => {
+            setActiveBatch(null);
+            setBatchJobs([]);
+            setQrDataUrl('');
+            setErrorMsg('');
+          }}
+          onPaySandbox={() => void handleBatchPaySandbox()}
+          onPayCod={() => void handleBatchPayCod()}
+          onPayLoyalty={(phoneToSend) => void handleBatchPayLoyalty(phoneToSend)}
+          onGatewayCheckout={(gw) => void handleBatchGatewayCheckout(gw)}
+          onLaunchCashfree={(psId, env, oid, tgt) => {
+            if (activeBatch) void launchCashfreeCheckout(psId, env, activeBatch.id, oid, tgt);
+          }}
+          onLaunchRazorpay={() => {
+            // Razorpay checkout handled via verify fallback or modal
+            if (gatewaySession && activeBatch) {
+              void verifyBatchGatewayOrder(activeBatch.id, gatewaySession.gateway, gatewaySession.orderId);
+            }
+          }}
+          onVerifyGateway={(gw, oid) => {
+            if (activeBatch) void verifyBatchGatewayOrder(activeBatch.id, gw, oid);
+          }}
+          onSetDeliveryMode={(mode) => void handleBatchDeliveryMode(mode)}
+          onRequireCustomerLogin={() => {
+            setPendingDeliveryAuthResume(true);
+            setCustomerAuthMode('login');
+            setCustAuthPhone(customerPhone);
+            setCustAuthError('');
+            setShowCustomerAuthModal(true);
+          }}
+          deliveryForm={{
+            expanded: deliveryPanelExpanded,
+            setExpanded: setDeliveryPanelExpanded,
+            fullName: addrFullName,
+            setFullName: setAddrFullName,
+            phone: addrPhone,
+            setPhone: setAddrPhone,
+            line1: addrLine1,
+            setLine1: setAddrLine1,
+            landmark: addrLandmark,
+            setLandmark: setAddrLandmark,
+            city: addrCity,
+            setCity: setAddrCity,
+            pincode: addrPincode,
+            setPincode: setAddrPincode,
+            lat: addrLat,
+            lng: addrLng,
+            setCoords: (lat, lng) => {
+              setAddrLat(lat);
+              setAddrLng(lng);
+            },
+            showMapPicker: showDeliveryMapPicker,
+            setShowMapPicker: setShowDeliveryMapPicker,
+            savingDelivery,
+            locatingGps: locatingDeliveryGps,
+            onFillGps: handleFillDeliveryGps,
+            onApplySavedAddress: applySavedAddressToForm,
+          }}
+          onJobLiveUpdate={(updated) => {
+            setBatchJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+          }}
+        />
+      ) : !activeJob ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left: Dropzone */}
           <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-6">
@@ -1526,8 +2456,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragActive(false);
-                const dropped = e.dataTransfer.files?.[0];
-                if (dropped) void uploadFile(dropped);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  void handleFilesSelected(e.dataTransfer.files);
+                }
               }}
               onClick={() => {
                 if (!requireValidPhoneOrFocus()) return;
@@ -1550,12 +2481,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 className="hidden"
                 accept={config.formats.allowedExtensions.join(',')}
                 onChange={(e) => {
-                  const selected = e.target.files?.[0];
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleFilesSelected(e.target.files);
+                  }
                   e.target.value = '';
-                  if (selected) void uploadFile(selected);
                 }}
               />
 
@@ -1566,7 +2499,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 {uploading ? t.uploading : t.uploadTitle}
               </p>
               <p className="mt-1.5 text-sm text-slate-600">
-                {t.uploadSub} · Max {config.formats.maxFileSizeMb} MB
+                {lang === 'hi'
+                  ? `एक या कई PDF, फोटो व इमेज एक साथ चुनें (ऑटो प्रिंटर रूटिंग) · Max ${config.formats.maxFileSizeMb} MB`
+                  : `Upload 1 or multiple PDFs, photos & docs together (auto printer routing) · Max ${config.formats.maxFileSizeMb} MB`}
               </p>
               <p className="mt-3 text-xs font-mono text-slate-500">
                 {config.formats.allowedExtensions.map((ext) => ext.replace('.', '').toUpperCase()).join(' · ')}
@@ -1581,12 +2516,22 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     : 'Document & Photo Edit Tools:'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
                 {[
+                  {
+                    id: 'camera' as StudioToolMode,
+                    icon: <Camera className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo',
+                  },
                   {
                     id: 'crop' as StudioToolMode,
                     icon: <Crop className="w-3.5 h-3.5 text-blue-600" />,
                     label: lang === 'hi' ? 'फोटो क्रॉप' : 'Crop / Edit',
+                  },
+                  {
+                    id: 'collage' as StudioToolMode,
+                    icon: <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />,
+                    label: lang === 'hi' ? 'कोलाज बनाएं' : 'Collage Maker',
                   },
                   {
                     id: 'passport' as StudioToolMode,
@@ -1730,6 +2675,12 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     {config.printers.colorPrinterName}
                   </span>
                 </div>
+                <div className="flex items-center justify-between py-1">
+                  <span>{lang === 'hi' ? 'फोटो प्रिंटर' : 'Photo Printer'}</span>
+                  <span className="font-mono text-slate-900 truncate max-w-[200px]">
+                    {config.printers.photoPrinterName || config.printers.colorPrinterName}
+                  </span>
+                </div>
                 {config.printers.ippEndpointConfigured && (
                   <div className="flex items-center justify-between py-1">
                     <span className="inline-flex items-center gap-1">
@@ -1843,23 +2794,65 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     {activeJob.originalFilename}
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveJob(null);
-                    setQrDataUrl('');
-                    setErrorMsg('');
-                  }}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>{t.newPrintBtn}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!isOrderConfirmed && (
+                    <>
+                      <input
+                        ref={addMoreSingleRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        accept={config.formats.allowedExtensions.join(',')}
+                        onChange={(e) => {
+                          if (e.target.files && e.target.files.length > 0) {
+                            void uploadBatchFiles(e.target.files);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploading}
+                        onClick={() => addMoreSingleRef.current?.click()}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                      >
+                        {uploading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="w-3.5 h-3.5" />
+                        )}
+                        <span>{lang === 'hi' ? 'और फाइलें जोड़ें' : 'Add More Files'}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveJob(null);
+                      setActiveBatch(null);
+                      setBatchJobs([]);
+                      setQrDataUrl('');
+                      setErrorMsg('');
+                    }}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{t.newPrintBtn}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Unpaid Job Quick Edit Bar */}
-              {!isPaid && (isImage || isPdf) && (
+              {!isOrderConfirmed && (isImage || isPdf) && (
                 <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('camera')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void openStudioForActiveJob('crop')}
@@ -1867,6 +2860,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   >
                     <Crop className="w-3.5 h-3.5 text-blue-600" />
                     <span>{lang === 'hi' ? 'क्रॉप / एडिट करें' : 'Crop / Edit'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openStudioForActiveJob('collage')}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{lang === 'hi' ? 'फोटो कोलाज' : 'Collage'}</span>
                   </button>
                   <button
                     type="button"
@@ -1947,7 +2948,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
                     <button
                       type="button"
-                      disabled={isPaid}
+                      disabled={isOrderConfirmed}
                       onClick={() => void updateOption({ colorMode: 'bw' })}
                       className={`min-h-[44px] rounded-lg px-3 py-2 text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                         activeJob.options.colorMode === 'bw'
@@ -1959,7 +2960,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={isPaid}
+                      disabled={isOrderConfirmed}
                       onClick={() => void updateOption({ colorMode: 'color' })}
                       className={`min-h-[44px] rounded-lg px-3 py-2 text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                         activeJob.options.colorMode === 'color'
@@ -1980,7 +2981,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                       <button
                         key={size}
                         type="button"
-                        disabled={isPaid}
+                        disabled={isOrderConfirmed}
                         onClick={() => void updateOption({ paperSize: size })}
                         className={`min-h-[44px] rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                           activeJob.options.paperSize === size
@@ -2001,7 +3002,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
                       <button
                         type="button"
-                        disabled={isPaid}
+                        disabled={isOrderConfirmed}
                         onClick={() => void updateOption({ sides: 'single' })}
                         className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                           activeJob.options.sides === 'single'
@@ -2013,7 +3014,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={isPaid}
+                        disabled={isOrderConfirmed}
                         onClick={() => void updateOption({ sides: 'double' })}
                         className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                           activeJob.options.sides === 'double'
@@ -2031,7 +3032,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-1">
                       <button
                         type="button"
-                        disabled={isPaid || activeJob.options.copies <= 1}
+                        disabled={isOrderConfirmed || activeJob.options.copies <= 1}
                         onClick={() =>
                           void updateOption({ copies: Math.max(1, activeJob.options.copies - 1) })
                         }
@@ -2045,7 +3046,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                       </span>
                       <button
                         type="button"
-                        disabled={isPaid}
+                        disabled={isOrderConfirmed}
                         onClick={() => void updateOption({ copies: activeJob.options.copies + 1 })}
                         className="w-11 h-11 flex items-center justify-center rounded-lg hover:bg-slate-100 text-slate-700 disabled:opacity-40 cursor-pointer"
                         aria-label="Increase copies"
@@ -2065,7 +3066,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     <div className="flex gap-1.5">
                       <input
                         type="text"
-                        disabled={isPaid}
+                        disabled={isOrderConfirmed}
                         value={pageRangeInput}
                         onChange={(e) => setPageRangeInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -2083,7 +3084,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                         placeholder="all or 1-3, 5"
                         className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-mono text-slate-900 disabled:bg-slate-100 focus:border-blue-600 focus:outline-none"
                       />
-                      {!isPaid && (
+                      {!isOrderConfirmed && (
                         <button
                           type="button"
                           disabled={updatingOptions || preparingRange}
@@ -2117,7 +3118,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                         <button
                           key={orient}
                           type="button"
-                          disabled={isPaid}
+                          disabled={isOrderConfirmed}
                           onClick={() => void updateOption({ orientation: orient })}
                           className={`min-h-[38px] rounded-lg text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
                             activeJob.options.orientation === orient
@@ -2179,6 +3180,17 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   </span>
                 </div>
               )}
+              {(activeJob.pricingBreakdown.deliveryCharge ?? 0) > 0 && (
+                <div className="flex justify-between text-blue-700">
+                  <span className="inline-flex items-center gap-1">
+                    <Truck className="w-3.5 h-3.5" />
+                    <span>{lang === 'hi' ? 'होम डिलीवरी शुल्क' : 'Home Delivery Charge'}</span>
+                  </span>
+                  <span className="font-mono tabular-nums font-semibold">
+                    +₹{(activeJob.pricingBreakdown.deliveryCharge ?? 0).toFixed(2)}
+                  </span>
+                </div>
+              )}
               {config.loyalty?.enabled && (activeJob.loyaltyPointsEarned ?? 0) > 0 && (
                 <div className="flex justify-between text-amber-700 text-xs pt-1">
                   <span className="inline-flex items-center gap-1 font-medium">
@@ -2198,9 +3210,276 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               </div>
             </div>
 
-            {/* Payment Gateways, UPI QR or Completed Auto-Print Card */}
-            {!isPaid ? (
+            {/* Payment Gateways, Home Delivery Selector, UPI QR or Confirmed Auto-Print Card */}
+            {!isOrderConfirmed ? (
               <div className="pt-4 border-t border-slate-100 space-y-4">
+                {/* Home Delivery Selector (Active when enabled in Admin Settings) */}
+                {config.delivery?.enabled && (() => {
+                  const minPages = Math.max(1, config.delivery.minPages || 100);
+                  const totalOrderedPages = activeJob.printablePages * Math.max(1, activeJob.options.copies);
+                  const eligible = totalOrderedPages >= minPages;
+                  const isDeliverySelected = activeJob.fulfillmentMode === 'delivery';
+                  const deliveryFee = Number(config.delivery.deliveryCharge || 0);
+
+                  return (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
+                          <Truck className="w-4 h-4 text-blue-600" />
+                          <span>
+                            {lang === 'hi' ? 'डिलीवरी विकल्प चुनें' : 'Pickup or Home Delivery'}
+                          </span>
+                        </span>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                            eligible
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {eligible
+                            ? lang === 'hi'
+                              ? `डिलीवरी उपलब्ध (${totalOrderedPages} पेज)`
+                              : `Unlocked (${totalOrderedPages} pages)`
+                            : lang === 'hi'
+                            ? `${minPages}+ पेज आवश्यक (${totalOrderedPages}/${minPages})`
+                            : `${minPages}+ pages needed (${totalOrderedPages}/${minPages})`}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={savingDelivery}
+                          onClick={() => void handleSetFulfillmentMode('pickup')}
+                          className={`min-h-[42px] rounded-xl border p-2 text-left text-xs transition-colors cursor-pointer ${
+                            !isDeliverySelected && !deliveryPanelExpanded
+                              ? 'border-blue-600 bg-white text-blue-900 shadow-xs'
+                              : 'border-slate-200 bg-white/70 text-slate-700 hover:bg-white'
+                          }`}
+                        >
+                          <span className="block font-bold">
+                            {lang === 'hi' ? 'शॉप काउंटर पिकअप' : 'Shop Counter Pickup'}
+                          </span>
+                          <span className="block text-[10px] text-slate-500">
+                            {lang === 'hi' ? 'फ्री · तुरंत कलेक्ट करें' : 'Free · Collect at shop'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={savingDelivery || !eligible}
+                          onClick={() => {
+                            if (!customerToken) {
+                              setPendingDeliveryAuthResume(true);
+                              setCustomerAuthMode('login');
+                              setCustAuthPhone(customerPhone);
+                              setCustAuthError('');
+                              setShowCustomerAuthModal(true);
+                              return;
+                            }
+                            setDeliveryPanelExpanded(true);
+                          }}
+                          className={`min-h-[42px] rounded-xl border p-2 text-left text-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                            isDeliverySelected || deliveryPanelExpanded
+                              ? 'border-blue-600 bg-blue-50/70 text-blue-900 shadow-xs'
+                              : 'border-slate-200 bg-white/70 text-slate-700 hover:bg-white'
+                          }`}
+                        >
+                          <span className="block font-bold">
+                            {lang === 'hi' ? 'होम डिलीवरी' : 'Home Delivery'}
+                          </span>
+                          <span className="block text-[10px] text-slate-600 font-mono">
+                            {deliveryFee > 0 ? `+₹${deliveryFee.toFixed(0)} fee` : 'Free delivery'}
+                            {!customerToken ? (lang === 'hi' ? ' · लॉगिन जरूरी' : ' · Login required') : ''}
+                          </span>
+                        </button>
+                      </div>
+
+                      {!eligible && (
+                        <p className="text-[11px] text-amber-800">
+                          {lang === 'hi'
+                            ? `होम डिलीवरी के लिए कम से कम ${minPages} पेज (पेज × कॉपी) प्रिंट करना आवश्यक है। अभी ${Math.max(
+                                1,
+                                minPages - totalOrderedPages
+                              )} पेज और जोड़ें।`
+                            : `Add ${Math.max(
+                                1,
+                                minPages - totalOrderedPages
+                              )} more page(s) or copies to unlock ${minPages}+ page Home Delivery.`}
+                        </p>
+                      )}
+
+                      {eligible && !customerToken && (
+                        <p className="text-[11px] text-slate-600">
+                          {lang === 'hi'
+                            ? 'होम डिलीवरी का पता देने और ऑर्डर ट्रैक करने के लिए कृपया पहले कस्टमर लॉगिन करें।'
+                            : 'Customer login is required to enter delivery address & track your delivery.'}
+                        </p>
+                      )}
+
+                      {eligible && customerToken && (deliveryPanelExpanded || isDeliverySelected) && (
+                        <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                          {customerProfile?.savedAddresses && customerProfile.savedAddresses.length > 0 && (
+                            <div className="space-y-1">
+                              <span className="text-[11px] font-semibold text-slate-600">
+                                {lang === 'hi' ? 'सेव किए गए पते:' : 'Saved Addresses:'}
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {customerProfile.savedAddresses.map((sa, idx) => (
+                                  <button
+                                    key={sa.id || idx}
+                                    type="button"
+                                    onClick={() => applySavedAddressToForm(sa)}
+                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:border-blue-500 cursor-pointer"
+                                  >
+                                    {sa.city || sa.pincode}: {sa.addressLine1.slice(0, 22)}...
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-800">
+                              {lang === 'hi' ? 'डिलीवरी का पता (Address)' : 'Delivery Address Details'}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={locatingDeliveryGps}
+                                onClick={handleFillDeliveryGps}
+                                className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
+                              >
+                                {locatingDeliveryGps ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Navigation className="w-3 h-3" />
+                                )}
+                                <span>{lang === 'hi' ? 'लाइव GPS भरें' : 'Use Live GPS'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowDeliveryMapPicker((v) => !v)}
+                                className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                              >
+                                <MapPin className="w-3 h-3 text-red-600" />
+                                <span>{lang === 'hi' ? 'मैप पर चुनें' : 'Pick on Map'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                            <input
+                              type="text"
+                              value={addrFullName}
+                              onChange={(e) => setAddrFullName(e.target.value)}
+                              placeholder={lang === 'hi' ? 'पूरा नाम *' : 'Full Name *'}
+                              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                            />
+                            <input
+                              type="tel"
+                              value={addrPhone}
+                              onChange={(e) => setAddrPhone(e.target.value)}
+                              placeholder={lang === 'hi' ? 'डिलीवरी मोबाइल नंबर *' : 'Delivery Phone *'}
+                              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+                            />
+                            <input
+                              type="text"
+                              value={addrLine1}
+                              onChange={(e) => setAddrLine1(e.target.value)}
+                              placeholder={lang === 'hi' ? 'मकान नंबर / गली / मोहल्ला *' : 'House No / Street / Area *'}
+                              className="sm:col-span-2 min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                            />
+                            <input
+                              type="text"
+                              value={addrLandmark}
+                              onChange={(e) => setAddrLandmark(e.target.value)}
+                              placeholder={lang === 'hi' ? 'नज़दीकी पहचान (Landmark)' : 'Landmark (Optional)'}
+                              className="sm:col-span-2 min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                            />
+                            <input
+                              type="text"
+                              value={addrCity}
+                              onChange={(e) => setAddrCity(e.target.value)}
+                              placeholder={lang === 'hi' ? 'शहर / कस्बा *' : 'City / Town *'}
+                              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                            />
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={addrPincode}
+                              onChange={(e) => setAddrPincode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                              placeholder={lang === 'hi' ? 'पिनकोड *' : 'Pincode *'}
+                              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+                            />
+                          </div>
+
+                          {typeof addrLat === 'number' && typeof addrLng === 'number' && (
+                            <p className="text-[11px] font-mono text-emerald-700">
+                              ✓ GPS Pin: {addrLat.toFixed(5)}, {addrLng.toFixed(5)}
+                            </p>
+                          )}
+
+                          {showDeliveryMapPicker && (
+                            <div className="rounded-xl border border-slate-200 bg-white p-2">
+                              <DeliveryLiveMap
+                                mode="picker"
+                                lang={lang}
+                                shopLocation={config.delivery.shopLocation || null}
+                                pickerLocation={
+                                  typeof addrLat === 'number' && typeof addrLng === 'number'
+                                    ? { lat: addrLat, lng: addrLng }
+                                    : null
+                                }
+                                onPickLocation={(loc) => {
+                                  setAddrLat(loc.lat);
+                                  setAddrLng(loc.lng);
+                                  if (loc.formattedAddress) setAddrLine1(loc.formattedAddress);
+                                  if (loc.city) setAddrCity(loc.city);
+                                  if (loc.pincode) setAddrPincode(loc.pincode);
+                                  if (loc.landmark) setAddrLandmark(loc.landmark);
+                                }}
+                                heightClass="h-[220px]"
+                              />
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={savingDelivery}
+                            onClick={() => void handleSetFulfillmentMode('delivery')}
+                            className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                          >
+                            {savingDelivery ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {isDeliverySelected
+                                ? lang === 'hi'
+                                  ? 'डिलीवरी पता अपडेट करें'
+                                  : 'Update Delivery Address'
+                                : lang === 'hi'
+                                ? `पता सेव करें व होम डिलीवरी चुनें${deliveryFee > 0 ? ` (+₹${deliveryFee})` : ''}`
+                                : `Save Address & Confirm Delivery${deliveryFee > 0 ? ` (+₹${deliveryFee})` : ''}`}
+                            </span>
+                          </button>
+
+                          {isDeliverySelected && activeJob.deliveryAddress && (
+                            <p className="text-[11px] font-semibold text-emerald-700">
+                              ✓{' '}
+                              {lang === 'hi'
+                                ? 'होम डिलीवरी सक्रिय! अब नीचे ऑनलाइन पेमेंट या Cash on Delivery चुनें।'
+                                : 'Home Delivery active! Complete via online payment or Cash on Delivery below.'}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {/* Online Payment Gateways (Cashfree, Razorpay, PhonePe, Paytm) */}
                 {(() => {
                   const gateways = config.payment.gateways;
@@ -2488,6 +3767,44 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   );
                 })()}
 
+                {activeJob.fulfillmentMode === 'delivery' &&
+                  activeJob.deliveryAddress &&
+                  config.delivery?.enabled &&
+                  config.delivery.cashOnDeliveryEnabled && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-3.5 space-y-2">
+                      <div className="flex items-center justify-between text-xs text-emerald-950">
+                        <span className="inline-flex items-center gap-1.5 font-bold">
+                          <Wallet className="w-4 h-4 text-emerald-700" />
+                          <span>
+                            {lang === 'hi'
+                              ? 'कैश ऑन डिलीवरी (Cash on Delivery)'
+                              : 'Cash on Delivery (COD)'}
+                          </span>
+                        </span>
+                        <span className="font-mono font-bold">
+                          ₹{activeJob.pricingBreakdown.totalAmount.toFixed(2)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={payingCod}
+                        onClick={() => void handleCodPayment()}
+                        className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {payingCod ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Truck className="w-4 h-4" />
+                        )}
+                        <span>
+                          {lang === 'hi'
+                            ? 'Cash on Delivery ऑर्डर कन्फर्म करें'
+                            : 'Place Cash on Delivery (COD) Order'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
                 {config.payment.sandboxInstantPayEnabled && (
                   <div className="space-y-2.5 pt-3 border-t border-slate-100">
                     <button
@@ -2504,6 +3821,21 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               </div>
             ) : (
               <div className="pt-4 border-t border-slate-100 space-y-4">
+                {isCodConfirmed && !isPaid && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-2 font-semibold">
+                      <Wallet className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        {lang === 'hi'
+                          ? 'Cash on Delivery ऑर्डर कन्फर्म हो गया! डिलीवरी पर कैश भुगतान करें:'
+                          : 'Cash on Delivery Order Confirmed — Pay cash on delivery:'}
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-sm shrink-0">
+                      ₹{activeJob.pricingBreakdown.totalAmount.toFixed(2)}
+                    </span>
+                  </div>
+                )}
                 <PrintStatus
                   jobId={activeJob.id}
                   lang={lang}
@@ -2628,6 +3960,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
             )}
           </div>
         </div>
+      )}
+        </>
       )}
 
       {/* Password-Protected PDF Unlock Prompt */}

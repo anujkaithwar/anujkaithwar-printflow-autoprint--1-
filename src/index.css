@@ -21,3 +21,37 @@
     display: none !important;
   }
 }
+
+@keyframes pf-marquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.pf-marquee-track {
+  display: inline-flex;
+  align-items: center;
+  width: max-content;
+  animation: pf-marquee 32s linear infinite;
+  will-change: transform;
+}
+
+.pf-marquee-viewport:hover .pf-marquee-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-marquee-track {
+    animation: none;
+    width: auto;
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+  }
+  .pf-marquee-clone {
+    display: none;
+  }
+}
+

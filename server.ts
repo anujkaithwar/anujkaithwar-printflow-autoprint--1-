@@ -16,11 +16,19 @@ import type {
   AdminCustomerSummary,
   AdminRole,
   AdSenseSettings,
+  AnnouncementItem,
+  AnnouncementTone,
   BusinessSettings,
   ColorMode,
   CommissionOverviewResponse,
   CommissionPayoutRecord,
   CustomerProfile,
+  DeliveryAddress,
+  DeliveryHistoryEvent,
+  DeliverySettings,
+  DeliveryStatus,
+  DigitalServiceItem,
+  FulfillmentMode,
   GatewayEnvironment,
   JobSource,
   LoyaltyAccount,
@@ -29,12 +37,19 @@ import type {
   PaymentGatewayProvider,
   PlatformCommissionSettings,
   PricingBreakdown,
+  PrintBatch,
   PrinterConnectionType,
   PrintJob,
   PrintOptions,
   PrintOrientation,
   PrintSides,
   PublicShopSummary,
+  ServiceAutoFeeSettings,
+  ServiceFieldType,
+  ServiceFormField,
+  ServiceRequestAttachment,
+  ServiceRequestItem,
+  ServiceRequestStatus,
   ShopCommissionLedger,
   ShopConfig,
   SystemPrinterInfo,
@@ -98,6 +113,7 @@ interface CustomerAccountRecord {
   pinHash: string;
   registeredShopId?: string;
   shopIds?: string[];
+  savedAddresses?: DeliveryAddress[];
   createdAt: string;
   lastLoginAt: string;
 }
@@ -105,12 +121,315 @@ interface CustomerAccountRecord {
 interface StoreSchema {
   shops: InternalShopConfig[];
   jobs: PrintJob[];
+  batches: PrintBatch[];
+  services: DigitalServiceItem[];
+  serviceRequests: ServiceRequestItem[];
+  announcements: AnnouncementItem[];
   whatsappLogs: WhatsAppMessageLog[];
   loyaltyAccounts: Record<string, LoyaltyAccount>;
   customerAccounts: Record<string, CustomerAccountRecord>;
   adminAuth: AdminAuthRecord | null;
   platformSettings: PlatformCommissionSettings;
   commissionPayouts: CommissionPayoutRecord[];
+}
+
+function createDefaultDigitalServicesForShop(shopId: string): DigitalServiceItem[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: `svc-${shopId}-estamp`,
+      shopId,
+      code: 'ESTAMP',
+      title: 'e-Stamp Paper Print',
+      titleHi: 'ई-स्टाम्प पेपर प्रिंट (e-Stamp)',
+      category: 'Stamp & Legal',
+      description: 'Apply for e-Stamp paper print (Affidavit, Rent Agreement, Loan, Indemnity). Fee depends on stamp duty.',
+      pricingMode: 'quote_later',
+      basePrice: 0,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: 'state',
+          label: 'State / Jurisdiction',
+          labelHi: 'राज्य चुनें',
+          type: 'select',
+          required: true,
+          options: ['Uttar Pradesh', 'Delhi', 'Madhya Pradesh', 'Bihar', 'Maharashtra', 'Rajasthan', 'Other'],
+        },
+        {
+          id: 'stamp_value',
+          label: 'Stamp Duty Amount (INR)',
+          labelHi: 'स्टाम्प कीमत (₹ जैसे 10, 50, 100, 500)',
+          type: 'number',
+          required: true,
+          placeholder: '100',
+        },
+        {
+          id: 'purpose',
+          label: 'Purpose / Article',
+          labelHi: 'किस काम के लिए (जैसे शपथ पत्र / किरायानामा)',
+          type: 'text',
+          required: true,
+          placeholder: 'Affidavit / Rent Agreement',
+        },
+        {
+          id: 'first_party',
+          label: 'First Party Name',
+          labelHi: 'प्रथम पक्ष का नाम',
+          type: 'text',
+          required: true,
+          placeholder: 'Full legal name',
+        },
+        {
+          id: 'second_party',
+          label: 'Second Party Name',
+          labelHi: 'द्वितीय पक्ष का नाम',
+          type: 'text',
+          required: true,
+          placeholder: 'Other party / Self / Authority',
+        },
+        {
+          id: 'draft_doc',
+          label: 'Aadhaar / Draft Document (Optional)',
+          labelHi: 'आधार कार्ड या ड्राफ्ट अपलोड (वैकल्पिक)',
+          type: 'file',
+          required: false,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `svc-${shopId}-pan`,
+      shopId,
+      code: 'PANCARD',
+      title: 'PAN Card Form / Correction',
+      titleHi: 'पैन कार्ड नया फॉर्म / सुधार आवेदन',
+      category: 'PAN & Tax',
+      description: 'New PAN Card (Form 49A), Name/DOB correction, or Reprint request.',
+      pricingMode: 'fixed',
+      basePrice: 150,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: 'pan_type',
+          label: 'Application Type',
+          labelHi: 'आवेदन का प्रकार',
+          type: 'select',
+          required: true,
+          options: ['New PAN Card (Form 49A)', 'PAN Correction / Update', 'Lost PAN Reprint'],
+        },
+        {
+          id: 'applicant_name',
+          label: 'Applicant Full Name',
+          labelHi: 'आवेदक का पूरा नाम',
+          type: 'text',
+          required: true,
+          placeholder: 'As per Aadhaar',
+        },
+        {
+          id: 'father_name',
+          label: "Father's Full Name",
+          labelHi: 'पिता का नाम',
+          type: 'text',
+          required: true,
+          placeholder: "Father's full name",
+        },
+        {
+          id: 'dob',
+          label: 'Date of Birth',
+          labelHi: 'जन्म तिथि',
+          type: 'date',
+          required: true,
+        },
+        {
+          id: 'aadhaar_no',
+          label: 'Aadhaar / Old PAN Number',
+          labelHi: 'आधार नंबर (या पुराना पैन नंबर)',
+          type: 'text',
+          required: true,
+          placeholder: '12-digit Aadhaar',
+        },
+        {
+          id: 'pan_docs',
+          label: 'Aadhaar + Passport Photo Upload',
+          labelHi: 'आधार कार्ड व फोटो अपलोड करें',
+          type: 'file',
+          required: true,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `svc-${shopId}-income`,
+      shopId,
+      code: 'INCOME',
+      title: 'Income Certificate (Aay)',
+      titleHi: 'आय प्रमाण पत्र (Income Certificate)',
+      category: 'Govt Certificates',
+      description: 'Online form submission and verified print for State Income Certificate.',
+      pricingMode: 'fixed',
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: 'applicant_name',
+          label: 'Applicant Full Name',
+          labelHi: 'आवेदक का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'guardian_name',
+          label: 'Father / Husband Name',
+          labelHi: 'पिता / पति का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'annual_income',
+          label: 'Total Annual Family Income (INR)',
+          labelHi: 'वार्षिक पारिवारिक आय (₹)',
+          type: 'number',
+          required: true,
+          placeholder: '48000',
+        },
+        {
+          id: 'address',
+          label: 'Full Residential Address & Tehsil',
+          labelHi: 'पूरा पता, ग्राम/वार्ड व तहसील',
+          type: 'textarea',
+          required: true,
+        },
+        {
+          id: 'income_docs',
+          label: 'Aadhaar + Photo + Self Declaration',
+          labelHi: 'आधार, फोटो व स्वप्रमाणित घोषणा पत्र अपलोड',
+          type: 'file',
+          required: true,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `svc-${shopId}-caste`,
+      shopId,
+      code: 'CASTE',
+      title: 'Caste Certificate (Jati)',
+      titleHi: 'जाति प्रमाण पत्र (Caste Certificate)',
+      category: 'Govt Certificates',
+      description: 'Apply for OBC / SC / ST / EWS Caste Certificate online with print.',
+      pricingMode: 'fixed',
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: 'applicant_name',
+          label: 'Applicant Full Name',
+          labelHi: 'आवेदक का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'father_name',
+          label: 'Father Name',
+          labelHi: 'पिता का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'caste_category',
+          label: 'Category',
+          labelHi: 'श्रेणी चुनें',
+          type: 'select',
+          required: true,
+          options: ['OBC', 'SC', 'ST', 'EWS', 'General'],
+        },
+        {
+          id: 'sub_caste',
+          label: 'Caste / Sub-Caste Name',
+          labelHi: 'जाति / उपजाति का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'address',
+          label: 'Full Address & Tehsil',
+          labelHi: 'पूरा पता व तहसील',
+          type: 'textarea',
+          required: true,
+        },
+        {
+          id: 'caste_docs',
+          label: 'Aadhaar + Photo + Proof Document',
+          labelHi: 'आधार, फोटो व प्रमाण अपलोड करें',
+          type: 'file',
+          required: true,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `svc-${shopId}-niwas`,
+      shopId,
+      code: 'NIWAS',
+      title: 'Domicile Certificate (Niwas)',
+      titleHi: 'निवास प्रमाण पत्र (Domicile / Niwas)',
+      category: 'Govt Certificates',
+      description: 'State Domicile / Residence Certificate application and print service.',
+      pricingMode: 'fixed',
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: 'applicant_name',
+          label: 'Applicant Full Name',
+          labelHi: 'आवेदक का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'guardian_name',
+          label: 'Father / Husband Name',
+          labelHi: 'पिता / पति का नाम',
+          type: 'text',
+          required: true,
+        },
+        {
+          id: 'years_stay',
+          label: 'Residing Since (Years or Birth)',
+          labelHi: 'निवास अवधि (वर्ष या जन्म से)',
+          type: 'text',
+          required: true,
+          placeholder: 'Since Birth / 15 Years',
+        },
+        {
+          id: 'address',
+          label: 'Full Permanent Address',
+          labelHi: 'पूरा स्थायी पता',
+          type: 'textarea',
+          required: true,
+        },
+        {
+          id: 'niwas_docs',
+          label: 'Aadhaar + Photo + Ration/Electricity Proof',
+          labelHi: 'आधार, फोटो व निवास प्रमाण अपलोड',
+          type: 'file',
+          required: true,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
 }
 
 const DEFAULT_SETTINGS: BusinessSettings = {
@@ -205,10 +524,28 @@ const DEFAULT_SETTINGS: BusinessSettings = {
     bottomBannerSlotId: '',
     adFormat: 'auto',
   },
+  delivery: {
+    enabled: false,
+    minPages: 100,
+    deliveryCharge: 40,
+    cashOnDeliveryEnabled: false,
+    shopLocation: undefined,
+  },
+  serviceAutoFee: {
+    enabled: false,
+    flatFee: 30,
+    percentFee: 0,
+    autoApplyToNewServices: true,
+  },
 };
 
 function mergeSettings(raw?: Partial<BusinessSettings>): BusinessSettings {
   const rawPayment = (raw?.payment || {}) as Partial<BusinessSettings['payment']>;
+  const rawDelivery = (raw?.delivery || {}) as Partial<DeliverySettings>;
+  const rawServiceAutoFee = (raw?.serviceAutoFee || {}) as Partial<ServiceAutoFeeSettings>;
+  const rawShopLoc = rawDelivery.shopLocation;
+  const latNum = typeof rawShopLoc?.lat === 'number' && Number.isFinite(rawShopLoc.lat) ? rawShopLoc.lat : undefined;
+  const lngNum = typeof rawShopLoc?.lng === 'number' && Number.isFinite(rawShopLoc.lng) ? rawShopLoc.lng : undefined;
   return {
     ...DEFAULT_SETTINGS,
     ...(raw || {}),
@@ -226,6 +563,26 @@ function mergeSettings(raw?: Partial<BusinessSettings>): BusinessSettings {
     formats: { ...DEFAULT_SETTINGS.formats, ...(raw?.formats || {}) },
     loyalty: { ...DEFAULT_SETTINGS.loyalty, ...(raw?.loyalty || {}) },
     adsense: { ...DEFAULT_SETTINGS.adsense, ...(raw?.adsense || {}) },
+    delivery: {
+      enabled: Boolean(rawDelivery.enabled),
+      minPages: Math.max(1, Math.min(5000, Math.floor(Number(rawDelivery.minPages ?? 100) || 100))),
+      deliveryCharge: Math.max(0, Math.min(5000, Number(rawDelivery.deliveryCharge ?? 40) || 0)),
+      cashOnDeliveryEnabled: Boolean(rawDelivery.cashOnDeliveryEnabled),
+      shopLocation:
+        latNum !== undefined && lngNum !== undefined
+          ? {
+              lat: latNum,
+              lng: lngNum,
+              address: String(rawShopLoc?.address || '').trim().slice(0, 200),
+            }
+          : undefined,
+    },
+    serviceAutoFee: {
+      enabled: Boolean(rawServiceAutoFee.enabled),
+      flatFee: Math.max(0, Math.min(10000, Math.round((Number(rawServiceAutoFee.flatFee ?? 30) || 0) * 100) / 100)),
+      percentFee: Math.max(0, Math.min(100, Math.round((Number(rawServiceAutoFee.percentFee ?? 0) || 0) * 100) / 100)),
+      autoApplyToNewServices: rawServiceAutoFee.autoApplyToNewServices !== false,
+    },
   };
 }
 
@@ -429,9 +786,25 @@ function loadStore(): StoreSchema {
         ? ((parsed as Partial<StoreSchema>).commissionPayouts as CommissionPayoutRecord[])
         : [];
 
+      const rawExtended = parsed as Partial<StoreSchema>;
+      const batches: PrintBatch[] = Array.isArray(rawExtended.batches) ? rawExtended.batches : [];
+      const services: DigitalServiceItem[] = Array.isArray(rawExtended.services)
+        ? rawExtended.services
+        : shops.flatMap((s) => createDefaultDigitalServicesForShop(s.id));
+      const serviceRequests: ServiceRequestItem[] = Array.isArray(rawExtended.serviceRequests)
+        ? rawExtended.serviceRequests
+        : [];
+      const announcements: AnnouncementItem[] = Array.isArray(rawExtended.announcements)
+        ? rawExtended.announcements
+        : [];
+
       const migrated: StoreSchema = {
         shops,
         jobs,
+        batches,
+        services,
+        serviceRequests,
+        announcements,
         whatsappLogs,
         loyaltyAccounts,
         customerAccounts,
@@ -446,9 +819,14 @@ function loadStore(): StoreSchema {
     }
   }
 
+  const defaultShop = createDefaultShop();
   const initial: StoreSchema = {
-    shops: [createDefaultShop()],
+    shops: [defaultShop],
     jobs: [],
+    batches: [],
+    services: createDefaultDigitalServicesForShop(defaultShop.id),
+    serviceRequests: [],
+    announcements: [],
     whatsappLogs: [],
     loyaltyAccounts: {},
     customerAccounts: {},
@@ -657,9 +1035,16 @@ function sanitizeJobForPublic(job: PrintJob): PrintJob {
     shopNetAmount: _omitNetAmt,
     ...safeJob
   } = job;
+  const safeDeliveryAddress = job.deliveryAddress
+    ? {
+        ...job.deliveryAddress,
+        phone: job.deliveryAddress.phone ? maskPhone(job.deliveryAddress.phone) : '',
+      }
+    : undefined;
   return {
     ...safeJob,
     customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : '',
+    deliveryAddress: safeDeliveryAddress,
     loyaltyCustomerBalance: account ? account.points : job.loyaltyCustomerBalance,
   };
 }
@@ -941,6 +1326,54 @@ function verifyCustomerToken(token: string): string | null {
   }
 }
 
+function sanitizeDeliveryAddress(raw: unknown, fallbackPhone = ''): DeliveryAddress | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const fullName = String(r.fullName || '').trim().slice(0, 80);
+  const rawPhone = String(r.phone || fallbackPhone || '').trim().slice(0, 20);
+  const phoneKey = normalizeTenDigitPhone(rawPhone);
+  const addressLine1 = String(r.addressLine1 || '').trim().slice(0, 200);
+  const addressLine2 = String(r.addressLine2 || '').trim().slice(0, 160);
+  const landmark = String(r.landmark || '').trim().slice(0, 120);
+  const city = String(r.city || '').trim().slice(0, 80);
+  const pincode = String(r.pincode || '').trim().slice(0, 12);
+  const label = String(r.label || '').trim().slice(0, 40) || 'Home';
+  const latRaw = typeof r.lat === 'number' ? r.lat : Number(r.lat);
+  const lngRaw = typeof r.lng === 'number' ? r.lng : Number(r.lng);
+  const hasCoords = Number.isFinite(latRaw) && Number.isFinite(lngRaw) && Math.abs(latRaw) <= 90 && Math.abs(lngRaw) <= 180;
+  if (fullName.length < 2 || !phoneKey || addressLine1.length < 4 || city.length < 2 || pincode.length < 4) {
+    return null;
+  }
+  return {
+    id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 64) : crypto.randomUUID(),
+    label,
+    fullName,
+    phone: phoneKey,
+    addressLine1,
+    ...(addressLine2 ? { addressLine2 } : {}),
+    ...(landmark ? { landmark } : {}),
+    city,
+    pincode,
+    ...(hasCoords ? { lat: Math.round(latRaw * 1e6) / 1e6, lng: Math.round(lngRaw * 1e6) / 1e6 } : {}),
+  };
+}
+
+function upsertCustomerSavedAddress(phoneKey: string, addr: DeliveryAddress): void {
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return;
+  const list = Array.isArray(acct.savedAddresses) ? [...acct.savedAddresses] : [];
+  const norm = (s: string) => s.trim().toLowerCase();
+  const idx = list.findIndex(
+    (a) => (addr.id && a.id === addr.id) || (norm(a.addressLine1) === norm(addr.addressLine1) && norm(a.pincode) === norm(addr.pincode))
+  );
+  if (idx >= 0) {
+    list[idx] = addr;
+  } else {
+    list.unshift(addr);
+  }
+  acct.savedAddresses = list.slice(0, 8);
+}
+
 function buildCustomerAuthPayload(phoneKey: string): {
   customer: CustomerProfile;
   recentJobs: PrintJob[];
@@ -958,6 +1391,7 @@ function buildCustomerAuthPayload(phoneKey: string): {
       name: acct.name,
       loyaltyPoints: loy?.points || 0,
       totalJobsCompleted: loy?.totalJobsCompleted || 0,
+      savedAddresses: Array.isArray(acct.savedAddresses) ? acct.savedAddresses : [],
       createdAt: acct.createdAt,
     },
     recentJobs,
@@ -1100,7 +1534,8 @@ async function ensurePdfSubsetForJob(
 function computePricing(
   printablePages: number,
   options: PrintOptions,
-  settings: BusinessSettings
+  settings: BusinessSettings,
+  fulfillmentMode: FulfillmentMode = 'pickup'
 ): PricingBreakdown {
   const { pricing } = settings;
   const copies = Math.max(1, Math.min(200, Math.floor(options.copies || 1)));
@@ -1124,16 +1559,59 @@ function computePricing(
   const subtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
   const discountAmount = Math.round(subtotal * duplexDiscountRate * 100) / 100;
   const afterDiscount = Math.max(0, subtotal - discountAmount);
-  const totalAmount = Math.max(pricing.minOrderAmount, Math.round(afterDiscount * 100) / 100);
+  const printTotal = Math.max(pricing.minOrderAmount, Math.round(afterDiscount * 100) / 100);
+  const deliveryCharge =
+    fulfillmentMode === 'delivery' && settings.delivery?.enabled
+      ? Math.max(0, Math.round(Number(settings.delivery.deliveryCharge || 0) * 100) / 100)
+      : 0;
+  const totalAmount = Math.round((printTotal + deliveryCharge) * 100) / 100;
 
   return {
     unitRate,
     multiplier,
     duplexDiscount: discountAmount,
+    ...(deliveryCharge > 0 ? { deliveryCharge } : {}),
     subtotal,
     totalAmount,
     currency: 'INR',
   };
+}
+
+function canDispatchOrPrintJob(job: PrintJob): boolean {
+  return job.paymentStatus === 'paid' || job.paymentMethod === 'cod';
+}
+
+function ensureDeliveryOrderInitialized(job: PrintJob, shop: ShopConfig, note: string): void {
+  if (job.fulfillmentMode !== 'delivery') return;
+  if (!job.shopLocation && shop.settings.delivery?.shopLocation) {
+    job.shopLocation = shop.settings.delivery.shopLocation;
+  }
+  if (!job.deliveryStatus) {
+    job.deliveryStatus = 'pending';
+  }
+  if (!Array.isArray(job.deliveryHistory) || job.deliveryHistory.length === 0) {
+    job.deliveryHistory = [
+      {
+        status: job.deliveryStatus,
+        timestamp: new Date().toISOString(),
+        note,
+      },
+    ];
+  }
+}
+
+function markDeliveryPrintedIfApplicable(job: PrintJob, note = 'Document printed & ready for packing'): void {
+  if (job.fulfillmentMode !== 'delivery') return;
+  if (!job.deliveryStatus || job.deliveryStatus === 'pending') {
+    job.deliveryStatus = 'printed';
+    const hist: DeliveryHistoryEvent[] = Array.isArray(job.deliveryHistory) ? [...job.deliveryHistory] : [];
+    hist.push({
+      status: 'printed',
+      timestamp: new Date().toISOString(),
+      note: note.slice(0, 180),
+    });
+    job.deliveryHistory = hist;
+  }
 }
 
 function buildUpiUri(jobId: string, code: string, amount: number, settings: BusinessSettings): string {
@@ -1150,8 +1628,24 @@ function buildUpiUri(jobId: string, code: string, amount: number, settings: Busi
   return `upi://pay?${params.toString()}`;
 }
 
-function pickAssignedPrinter(options: PrintOptions, settings: BusinessSettings): string {
-  if (options.paperSize === 'Photo_4x6') return settings.printers.photoPrinterName;
+function pickAssignedPrinter(
+  options: PrintOptions,
+  settings: BusinessSettings,
+  mimeType?: string,
+  fileExtension?: string
+): string {
+  const ext = (fileExtension || '').toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+  const isImagePhoto =
+    mime.startsWith('image/') ||
+    ext === '.jpg' ||
+    ext === '.jpeg' ||
+    ext === '.png' ||
+    ext === '.webp';
+
+  if (options.paperSize === 'Photo_4x6' || (isImagePhoto && options.colorMode === 'color')) {
+    return settings.printers.photoPrinterName || settings.printers.colorPrinterName;
+  }
   return options.colorMode === 'color'
     ? settings.printers.colorPrinterName
     : settings.printers.bwPrinterName;
@@ -1398,7 +1892,7 @@ async function dispatchToNetworkPrinter(params: {
 
 function triggerAutoPrintPipeline(jobId: string): void {
   const job = store.jobs.find((j) => j.id === jobId);
-  if (!job || job.paymentStatus !== 'paid') return;
+  if (!job || !canDispatchOrPrintJob(job)) return;
 
   const shop = resolveShop(job.shopId);
   const bridgeMode = shop.settings.printers.bridgeMode;
@@ -1448,6 +1942,7 @@ function triggerAutoPrintPipeline(jobId: string): void {
           curr.dispatchMessage = netRes.message;
           curr.lastPrinterError = undefined;
           awardLoyaltyPointsForJob(curr);
+          markDeliveryPrintedIfApplicable(curr, netRes.message);
           saveStore(store);
           broadcastEvent('job_updated', sanitizeJobForPublic(curr));
         } else if (livePcOnline) {
@@ -1939,8 +2434,115 @@ async function startServer() {
         bottomBannerSlotId: s.adsense?.bottomBannerSlotId || '',
         adFormat: s.adsense?.adFormat || 'auto',
       },
+      delivery: s.delivery || DEFAULT_SETTINGS.delivery,
+      announcements: store.announcements
+        .filter((a) => a.active && (a.scope === 'global' || a.shopId === shop.id))
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+      services: store.services
+        .filter((sv) => sv.active && sv.shopId === shop.id)
+        .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '')),
       shops: getPublicShops(),
     });
+  });
+
+  // Google Maps Geocoding Proxy (forward ?address= or reverse ?lat=&lng=)
+  app.get('/api/maps/geocode', async (req, res) => {
+    const mapsKey = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+    const latRaw = Number(req.query.lat);
+    const lngRaw = Number(req.query.lng);
+    const address = String(req.query.address || '').trim().slice(0, 220);
+
+    const hasLatLng = Number.isFinite(latRaw) && Number.isFinite(lngRaw) && Math.abs(latRaw) <= 90 && Math.abs(lngRaw) <= 180;
+    if (!hasLatLng && address.length < 2) {
+      res.status(400).json({ ok: false, error: 'Provide either lat & lng or a valid address query.' });
+      return;
+    }
+
+    if (!mapsKey) {
+      res.json({
+        ok: false,
+        fallback: true,
+        error: 'Google Maps Geocoding key is not configured on the server.',
+        results: [],
+      });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({ key: mapsKey });
+      if (hasLatLng) {
+        params.set('latlng', `${latRaw},${lngRaw}`);
+      } else {
+        params.set('address', address);
+        params.set('region', 'in');
+      }
+      const gResp = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?${params.toString()}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (gResp.status === 429) {
+        res.status(429).json({
+          ok: false,
+          quotaExceeded: true,
+          error: 'Google Maps Geocoding quota exceeded. Please enter your address manually.',
+          results: [],
+        });
+        return;
+      }
+      const gData = (await gResp.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: Array<{
+          formatted_address?: string;
+          geometry?: { location?: { lat?: number; lng?: number } };
+          address_components?: Array<{ long_name?: string; short_name?: string; types?: string[] }>;
+        }>;
+      };
+      if (gData.status === 'OVER_QUERY_LIMIT') {
+        res.status(429).json({
+          ok: false,
+          quotaExceeded: true,
+          error: gData.error_message || 'Google Maps Geocoding quota exceeded.',
+          results: [],
+        });
+        return;
+      }
+      if (gData.status !== 'OK' || !Array.isArray(gData.results) || gData.results.length === 0) {
+        res.json({
+          ok: false,
+          status: gData.status || 'ZERO_RESULTS',
+          error: gData.error_message || 'No matching address found.',
+          results: [],
+        });
+        return;
+      }
+
+      const mapped = gData.results.slice(0, 5).map((item) => {
+        const comps = Array.isArray(item.address_components) ? item.address_components : [];
+        const pickComp = (...types: string[]) =>
+          comps.find((c) => Array.isArray(c.types) && types.some((t) => c.types!.includes(t)))?.long_name || '';
+        return {
+          formattedAddress: item.formatted_address || '',
+          lat: item.geometry?.location?.lat,
+          lng: item.geometry?.location?.lng,
+          city: pickComp('locality', 'administrative_area_level_2', 'administrative_area_level_1'),
+          pincode: pickComp('postal_code'),
+          landmark: pickComp('sublocality_level_1', 'neighborhood', 'point_of_interest'),
+        };
+      });
+
+      res.json({
+        ok: true,
+        top: mapped[0],
+        results: mapped,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        fallback: true,
+        error: err instanceof Error ? err.message : 'Geocoding request failed.',
+        results: [],
+      });
+    }
   });
 
   const serveAdsTxt = (_req: Request, res: Response) => {
@@ -2057,6 +2659,35 @@ async function startServer() {
       return;
     }
     res.json(payload);
+  });
+
+  app.put('/api/customer/addresses', (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Please sign in to manage your delivery addresses.' });
+      return;
+    }
+    const acct = store.customerAccounts[phoneKey];
+    if (!acct) {
+      res.status(401).json({ error: 'Customer account not found.' });
+      return;
+    }
+    if (req.body?.action === 'delete' && typeof req.body?.addressId === 'string') {
+      const targetId = req.body.addressId.trim();
+      acct.savedAddresses = (acct.savedAddresses || []).filter((a) => a.id !== targetId);
+      saveStore(store);
+      res.json(buildCustomerAuthPayload(phoneKey));
+      return;
+    }
+    const cleanAddr = sanitizeDeliveryAddress(req.body?.address || req.body, acct.phone);
+    if (!cleanAddr) {
+      res.status(400).json({ error: 'Enter full name, 10-digit phone, street address, city, and pincode.' });
+      return;
+    }
+    upsertCustomerSavedAddress(phoneKey, cleanAddr);
+    saveStore(store);
+    res.json({ address: cleanAddr, ...buildCustomerAuthPayload(phoneKey) });
   });
 
   app.get('/api/loyalty/balance', (req, res) => {
@@ -2214,7 +2845,7 @@ async function startServer() {
         paymentStatus: 'pending',
         upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, settings),
         printStatus: 'awaiting_payment',
-        assignedPrinter: pickAssignedPrinter(options, settings),
+        assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
         createdAt: new Date().toISOString(),
         notes: String(req.body.notes || '').trim().slice(0, 200),
         loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -2277,9 +2908,14 @@ async function startServer() {
           : job.options.orientation,
     };
     job.printablePages = parsePageRangeCount(job.options.pageRange, job.detectedPages);
-    job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings);
+    const effectivePages = job.printablePages * Math.max(1, job.options.copies);
+    const minDeliveryPages = Math.max(1, shop.settings.delivery?.minPages || 100);
+    if (job.fulfillmentMode === 'delivery' && (!shop.settings.delivery?.enabled || effectivePages < minDeliveryPages)) {
+      job.fulfillmentMode = 'pickup';
+    }
+    job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings, job.fulfillmentMode || 'pickup');
     job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, shop.settings);
-    job.assignedPrinter = pickAssignedPrinter(job.options, shop.settings);
+    job.assignedPrinter = pickAssignedPrinter(job.options, shop.settings, job.mimeType, job.fileExtension);
     job.loyaltyPointsEarned = computeJobLoyaltyPoints(
       job.printablePages,
       job.options.copies,
@@ -2291,16 +2927,28 @@ async function startServer() {
     } else {
       unlinkPrintSubsetFile(job);
     }
+
+    let linkedBatch: PrintBatch | undefined;
+    if (job.batchId) {
+      linkedBatch = store.batches.find((b) => b.id === job.batchId);
+      if (linkedBatch) syncBatchTotals(linkedBatch, shop.settings);
+    }
     saveStore(store);
 
-    const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+    const qrDataUrl = await QRCode.toDataURL(linkedBatch ? linkedBatch.upiUri : job.upiUri, {
       width: 300,
       margin: 2,
       color: { dark: '#0F172A', light: '#FFFFFF' },
     });
 
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
-    res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
+    res.json({
+      job: sanitizeJobForPublic(job),
+      qrDataUrl,
+      ...(linkedBatch
+        ? { batch: linkedBatch, batchJobs: getBatchJobs(linkedBatch).map(sanitizeJobForPublic) }
+        : {}),
+    });
   });
 
   app.post('/api/jobs/:id/replace-file', upload.single('file'), async (req, res) => {
@@ -2370,15 +3018,25 @@ async function startServer() {
       job.fileSizeBytes = file.size;
       job.detectedPages = detectedPages;
       job.printablePages = parsePageRangeCount(job.options.pageRange, detectedPages);
-      job.pricingBreakdown = computePricing(job.printablePages, job.options, settings);
+      const effectivePages = job.printablePages * Math.max(1, job.options.copies);
+      const minDeliveryPages = Math.max(1, settings.delivery?.minPages || 100);
+      if (job.fulfillmentMode === 'delivery' && (!settings.delivery?.enabled || effectivePages < minDeliveryPages)) {
+        job.fulfillmentMode = 'pickup';
+      }
+      job.pricingBreakdown = computePricing(job.printablePages, job.options, settings, job.fulfillmentMode || 'pickup');
       job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, settings);
-      job.assignedPrinter = pickAssignedPrinter(job.options, settings);
+      job.assignedPrinter = pickAssignedPrinter(job.options, settings, job.mimeType, job.fileExtension);
       job.loyaltyPointsEarned = computeJobLoyaltyPoints(
         job.printablePages,
         job.options.copies,
         job.pricingBreakdown.totalAmount,
         settings.loyalty
       );
+
+      if (job.batchId) {
+        const linkedBatch = store.batches.find((b) => b.id === job.batchId);
+        if (linkedBatch) syncBatchTotals(linkedBatch, settings);
+      }
 
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -2393,6 +3051,977 @@ async function startServer() {
       console.error('Replace file error:', err);
       res.status(500).json({ error: 'Failed to update job document.' });
     }
+  });
+
+  // Allow customer to remove an unpaid job (single or from an unpaid multi-print batch)
+  app.delete('/api/jobs/:id', async (req, res) => {
+    const idx = store.jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    const target = store.jobs[idx];
+    if (target.paymentStatus === 'paid' || target.paymentMethod === 'cod') {
+      res.status(400).json({ error: 'Confirmed or paid jobs cannot be removed.' });
+      return;
+    }
+    store.jobs.splice(idx, 1);
+    unlinkPrintSubsetFile(target);
+    try {
+      const fPath = resolveUploadPath(target.storedFilename);
+      if (fs.existsSync(fPath)) fs.unlinkSync(fPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+
+    let updatedBatch: PrintBatch | undefined;
+    if (target.batchId) {
+      const batch = store.batches.find((b) => b.id === target.batchId);
+      if (batch) {
+        batch.jobIds = batch.jobIds.filter((jid) => jid !== target.id);
+        if (batch.jobIds.length === 0) {
+          store.batches = store.batches.filter((b) => b.id !== batch.id);
+        } else {
+          const shop = resolveShop(batch.shopId);
+          syncBatchTotals(batch, shop.settings);
+          updatedBatch = batch;
+        }
+      }
+    }
+    saveStore(store);
+    broadcastEvent('job_deleted', { id: target.id });
+    if (updatedBatch) {
+      const batchJobs = getBatchJobs(updatedBatch).map(sanitizeJobForPublic);
+      const qrDataUrl = await QRCode.toDataURL(updatedBatch.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      res.json({ ok: true, batch: updatedBatch, jobs: batchJobs, qrDataUrl });
+      return;
+    }
+    res.json({ ok: true, batch: null, jobs: [] });
+  });
+
+  function generateBatchCode(): string {
+    return `PB-${crypto.randomInt(1000, 9999)}`;
+  }
+
+  function getBatchJobs(batch: PrintBatch): PrintJob[] {
+    const byId = new Map(store.jobs.map((j) => [j.id, j]));
+    return batch.jobIds.map((jid) => byId.get(jid)).filter((j): j is PrintJob => Boolean(j));
+  }
+
+  function syncBatchTotals(batch: PrintBatch, settings: BusinessSettings): void {
+    const jobs = getBatchJobs(batch);
+    const totalPages = jobs.reduce((sum, j) => sum + j.printablePages * Math.max(1, j.options.copies), 0);
+    const minPages = Math.max(1, settings.delivery?.minPages || 100);
+    const deliveryAllowed = Boolean(settings.delivery?.enabled && totalPages >= minPages);
+    if (batch.fulfillmentMode === 'delivery' && !deliveryAllowed) {
+      batch.fulfillmentMode = 'pickup';
+      batch.deliveryCharge = 0;
+      for (const j of jobs) {
+        j.fulfillmentMode = 'pickup';
+      }
+    }
+    const deliveryCharge =
+      batch.fulfillmentMode === 'delivery' && deliveryAllowed
+        ? Math.max(0, Math.round(Number(settings.delivery?.deliveryCharge || 0) * 100) / 100)
+        : 0;
+    // Store combined deliveryCharge onto first job only so shop ledger & revenue match exact batch total
+    jobs.forEach((j, idx) => {
+      j.pricingBreakdown = computePricing(
+        j.printablePages,
+        j.options,
+        settings,
+        idx === 0 && batch.fulfillmentMode === 'delivery' && deliveryAllowed ? 'delivery' : 'pickup'
+      );
+      j.upiUri = buildUpiUri(j.id, j.code, j.pricingBreakdown.totalAmount, settings);
+      j.loyaltyPointsEarned = computeJobLoyaltyPoints(
+        j.printablePages,
+        j.options.copies,
+        j.pricingBreakdown.totalAmount,
+        settings.loyalty
+      );
+    });
+    const totalAmount = Math.round(
+      jobs.reduce((sum, j) => sum + Number(j.pricingBreakdown.totalAmount || 0), 0) * 100
+    ) / 100;
+    batch.jobIds = jobs.map((j) => j.id);
+    batch.totalJobs = jobs.length;
+    batch.totalPages = totalPages;
+    batch.deliveryCharge = deliveryCharge;
+    batch.totalAmount = totalAmount;
+    batch.upiUri = buildUpiUri(batch.id, batch.batchCode, totalAmount, settings);
+    if (jobs.length > 0 && jobs.every((j) => j.paymentStatus === 'paid')) {
+      batch.paymentStatus = 'paid';
+    }
+  }
+
+  async function initiateGenericGatewayCheckout(params: {
+    req: Request;
+    shop: ShopConfig;
+    gateway: PaymentGatewayProvider;
+    amount: number;
+    code: string;
+    entityId: string;
+    returnQuery: string;
+    note: string;
+    customerName: string;
+    customerPhone: string;
+  }) {
+    const { req, shop, gateway, amount, code, entityId, returnQuery, note, customerName, customerPhone } = params;
+    const payCfg = shop.settings.payment;
+    const env = payCfg.gatewayEnvironment || 'sandbox';
+    const rawBasePath = typeof req.body?.basePath === 'string' ? req.body.basePath.trim() : '';
+    const safeBasePath = /^\/[a-zA-Z0-9_/-]{1,80}$/.test(rawBasePath) ? rawBasePath.replace(/\/+$/, '') : '';
+    const baseUrl = `${getAppBaseUrl(req)}${safeBasePath}`;
+    const orderId = `${gateway.toUpperCase()}_${code.replace(/[^A-Z0-9]/g, '')}_${Date.now().toString().slice(-6)}`;
+    const safePhone = normalizePhoneKey(customerPhone) || '9999999999';
+
+    if (gateway === 'cashfree' && payCfg.cashfree.appId && payCfg.cashfree.secretKey) {
+      const cfEndpoint =
+        env === 'production' ? 'https://api.cashfree.com/pg/orders' : 'https://sandbox.cashfree.com/pg/orders';
+      const cfResp = await fetch(cfEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-version': '2023-08-01',
+          'x-client-id': payCfg.cashfree.appId,
+          'x-client-secret': payCfg.cashfree.secretKey,
+        },
+        body: JSON.stringify({
+          order_id: orderId,
+          order_amount: Number(amount.toFixed(2)),
+          order_currency: 'INR',
+          customer_details: {
+            customer_id: `cust_${entityId.slice(0, 12)}`,
+            customer_name: customerName || 'PrintFlow Customer',
+            customer_phone: safePhone,
+          },
+          order_meta: {
+            return_url: `${baseUrl}/?${returnQuery}&gateway=cashfree&order_id={order_id}`,
+          },
+          order_note: note.slice(0, 120),
+        }),
+      });
+      const cfData = (await cfResp.json()) as { order_id?: string; payment_session_id?: string; message?: string };
+      if (!cfResp.ok || !cfData.payment_session_id) {
+        return { ok: false as const, status: 400, error: cfData.message || 'Cashfree order creation failed.' };
+      }
+      return {
+        ok: true as const,
+        payload: {
+          mode: 'live_api',
+          gateway: 'cashfree',
+          environment: env,
+          orderId: cfData.order_id || orderId,
+          paymentSessionId: cfData.payment_session_id,
+          amount,
+        },
+      };
+    }
+
+    if (gateway === 'razorpay' && payCfg.razorpay.keyId && payCfg.razorpay.keySecret) {
+      const auth = Buffer.from(`${payCfg.razorpay.keyId}:${payCfg.razorpay.keySecret}`).toString('base64');
+      const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
+        method: 'POST',
+        headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amount: Math.round(amount * 100),
+          currency: 'INR',
+          receipt: code,
+          notes: { entityId, shopId: shop.id },
+        }),
+      });
+      const rzpData = (await rzpResp.json()) as { id?: string; amount?: number; error?: { description?: string } };
+      if (!rzpResp.ok || !rzpData.id) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: rzpData.error?.description || 'Razorpay order creation failed.',
+        };
+      }
+      return {
+        ok: true as const,
+        payload: {
+          mode: 'live_api',
+          gateway: 'razorpay',
+          environment: env,
+          orderId: rzpData.id,
+          keyId: payCfg.razorpay.keyId,
+          amountPaise: rzpData.amount || Math.round(amount * 100),
+          amount,
+        },
+      };
+    }
+
+    if (gateway === 'phonepe' && payCfg.phonepe.merchantId && payCfg.phonepe.saltKey) {
+      const ppBase =
+        env === 'production'
+          ? 'https://api.phonepe.com/apis/hermes'
+          : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
+      const merchantTransactionId = orderId.slice(0, 35);
+      const payloadObj = {
+        merchantId: payCfg.phonepe.merchantId,
+        merchantTransactionId,
+        merchantUserId: `MUID_${entityId.slice(0, 12)}`,
+        amount: Math.round(amount * 100),
+        redirectUrl: `${baseUrl}/?${returnQuery}&gateway=phonepe&order_id=${encodeURIComponent(merchantTransactionId)}`,
+        redirectMode: 'REDIRECT',
+        callbackUrl: `${baseUrl}/api/webhook/payment`,
+        mobileNumber: safePhone,
+        paymentInstrument: { type: 'PAY_PAGE' },
+      };
+      const base64Payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64');
+      const saltIdx = payCfg.phonepe.saltIndex || '1';
+      const sha256 = crypto
+        .createHash('sha256')
+        .update(`${base64Payload}/pg/v1/pay${payCfg.phonepe.saltKey}`)
+        .digest('hex');
+      const ppResp = await fetch(`${ppBase}/pg/v1/pay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-VERIFY': `${sha256}###${saltIdx}` },
+        body: JSON.stringify({ request: base64Payload }),
+      });
+      const ppData = (await ppResp.json()) as {
+        success?: boolean;
+        message?: string;
+        data?: { instrumentResponse?: { redirectInfo?: { url?: string } } };
+      };
+      const redirectUrlOut = ppData.data?.instrumentResponse?.redirectInfo?.url;
+      if (!ppResp.ok || !ppData.success || !redirectUrlOut) {
+        return { ok: false as const, status: 400, error: ppData.message || 'PhonePe checkout initialization failed.' };
+      }
+      return {
+        ok: true as const,
+        payload: {
+          mode: 'live_api',
+          gateway: 'phonepe',
+          environment: env,
+          orderId: merchantTransactionId,
+          checkoutUrl: redirectUrlOut,
+          amount,
+        },
+      };
+    }
+
+    if (!payCfg.sandboxInstantPayEnabled) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: `${gateway.toUpperCase()} API credentials are not configured yet.`,
+      };
+    }
+    return {
+      ok: true as const,
+      payload: {
+        mode: 'sandbox_demo',
+        gateway,
+        environment: 'sandbox',
+        orderId: `demo_${gateway}_${Date.now().toString().slice(-8)}`,
+        amount,
+      },
+    };
+  }
+
+  async function verifyGenericGatewayOrder(params: {
+    req: Request;
+    shop: ShopConfig;
+    gateway: PaymentGatewayProvider;
+    orderId: string;
+  }): Promise<{ ok: true; referenceId: string } | { ok: false; status: number; error: string }> {
+    const { req, shop, gateway, orderId } = params;
+    const payCfg = shop.settings.payment;
+    const env = payCfg.gatewayEnvironment || 'sandbox';
+    if (!orderId) return { ok: false, status: 400, error: 'Missing gateway orderId.' };
+    if (orderId.startsWith('demo_')) {
+      if (!payCfg.sandboxInstantPayEnabled) {
+        return { ok: false, status: 403, error: 'Sandbox verification is disabled.' };
+      }
+      return { ok: true, referenceId: `${gateway.toUpperCase()}-TEST-${Date.now().toString().slice(-6)}` };
+    }
+    if (gateway === 'cashfree' && payCfg.cashfree.appId && payCfg.cashfree.secretKey) {
+      const cfEndpoint =
+        env === 'production'
+          ? `https://api.cashfree.com/pg/orders/${encodeURIComponent(orderId)}`
+          : `https://sandbox.cashfree.com/pg/orders/${encodeURIComponent(orderId)}`;
+      const cfResp = await fetch(cfEndpoint, {
+        headers: {
+          'x-api-version': '2023-08-01',
+          'x-client-id': payCfg.cashfree.appId,
+          'x-client-secret': payCfg.cashfree.secretKey,
+        },
+      });
+      const cfData = (await cfResp.json()) as { order_status?: string; cf_order_id?: string | number };
+      if (cfData.order_status === 'PAID') {
+        return { ok: true, referenceId: cfData.cf_order_id ? `CF-${cfData.cf_order_id}` : orderId };
+      }
+      return { ok: false, status: 402, error: `Cashfree order status is ${cfData.order_status || 'PENDING'}.` };
+    }
+    if (gateway === 'razorpay' && payCfg.razorpay.keyId && payCfg.razorpay.keySecret) {
+      const auth = Buffer.from(`${payCfg.razorpay.keyId}:${payCfg.razorpay.keySecret}`).toString('base64');
+      const rzpResp = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}`, {
+        headers: { Authorization: `Basic ${auth}` },
+      });
+      const rzpData = (await rzpResp.json()) as { status?: string; amount_paid?: number; amount?: number };
+      if (rzpData.status === 'paid' || (rzpData.amount_paid && rzpData.amount && rzpData.amount_paid >= rzpData.amount)) {
+        return { ok: true, referenceId: String(req.body?.paymentId || orderId) };
+      }
+      return { ok: false, status: 402, error: `Razorpay order status is ${rzpData.status || 'created'}.` };
+    }
+    if (gateway === 'phonepe' && payCfg.phonepe.merchantId && payCfg.phonepe.saltKey) {
+      const ppBase =
+        env === 'production'
+          ? 'https://api.phonepe.com/apis/hermes'
+          : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
+      const statusPath = `/pg/v1/status/${encodeURIComponent(payCfg.phonepe.merchantId)}/${encodeURIComponent(orderId)}`;
+      const sha256 = crypto.createHash('sha256').update(`${statusPath}${payCfg.phonepe.saltKey}`).digest('hex');
+      const ppResp = await fetch(`${ppBase}${statusPath}`, {
+        headers: {
+          'X-VERIFY': `${sha256}###${payCfg.phonepe.saltIndex || '1'}`,
+          'X-MERCHANT-ID': payCfg.phonepe.merchantId,
+        },
+      });
+      const ppData = (await ppResp.json()) as { code?: string; data?: { transactionId?: string } };
+      if (ppData.code === 'PAYMENT_SUCCESS') {
+        return { ok: true, referenceId: ppData.data?.transactionId || orderId };
+      }
+      return { ok: false, status: 402, error: `PhonePe payment status: ${ppData.code || 'PENDING'}` };
+    }
+    if (payCfg.sandboxInstantPayEnabled) {
+      return { ok: true, referenceId: `${gateway.toUpperCase()}-DEMO-${Date.now().toString().slice(-6)}` };
+    }
+    return { ok: false, status: 400, error: 'Payment could not be verified.' };
+  }
+
+  // Multi-File Batch Print Upload & Append (multiple PDFs/Images/Docs routed per printer)
+  app.post('/api/jobs/batch', upload.array('files', 20), async (req, res) => {
+    try {
+      const files = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Select one or more files to create a multi-print batch.' });
+        return;
+      }
+
+      const shop = resolveShop(String(req.body.shopId || ''));
+      const settings = shop.settings;
+      const rawCustomerPhone = String(req.body.customerPhone || '').trim();
+      const phoneKey = normalizeTenDigitPhone(rawCustomerPhone);
+      if (!phoneKey) {
+        res.status(400).json({
+          error: 'Valid 10-digit customer mobile number is required before uploading for print.',
+        });
+        return;
+      }
+
+      const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
+      const allowed = settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      for (const file of files) {
+        if (file.size > maxBytes) {
+          res.status(400).json({
+            error: `File "${path.basename(file.originalname)}" exceeds ${settings.formats.maxFileSizeMb} MB.`,
+          });
+          return;
+        }
+        const ext = path.extname(path.basename(file.originalname || 'file.pdf')).toLowerCase() || '.bin';
+        if (!allowed.includes(ext)) {
+          res.status(400).json({
+            error: `Unsupported file format (${ext}) on "${path.basename(file.originalname)}".`,
+          });
+          return;
+        }
+      }
+
+      let batch: PrintBatch | undefined;
+      const existingBatchId = String(req.body.existingBatchId || '').trim();
+      const existingJobId = String(req.body.existingJobId || '').trim();
+      if (existingBatchId) {
+        batch = store.batches.find((b) => b.id === existingBatchId && b.paymentStatus !== 'paid');
+      }
+
+      const acctName = store.customerAccounts[phoneKey]?.name || '';
+      const customerName =
+        String(req.body.customerName || '').trim().slice(0, 60) || acctName || 'Walk-in Customer';
+      const rawSource = String(req.body.source || 'web_upload');
+      const source: JobSource =
+        rawSource === 'kiosk_qr' || rawSource === 'whatsapp' ? rawSource : 'web_upload';
+
+      if (!batch) {
+        const bId = crypto.randomUUID();
+        const bCode = generateBatchCode();
+        batch = {
+          id: bId,
+          batchCode: bCode,
+          shopId: shop.id,
+          shopName: settings.shopName,
+          source,
+          customerName,
+          customerPhone: rawCustomerPhone.slice(0, 20),
+          jobIds: [],
+          totalJobs: 0,
+          totalPages: 0,
+          totalAmount: 0,
+          paymentStatus: 'pending',
+          upiUri: '',
+          createdAt: new Date().toISOString(),
+        };
+        store.batches.unshift(batch);
+
+        if (existingJobId) {
+          const seedJob = store.jobs.find(
+            (j) => j.id === existingJobId && j.paymentStatus !== 'paid' && j.shopId === shop.id
+          );
+          if (seedJob) {
+            seedJob.batchId = batch.id;
+            seedJob.batchCode = batch.batchCode;
+            batch.jobIds.push(seedJob.id);
+          }
+        }
+      }
+
+      let perFileOptions: Array<Partial<PrintOptions>> = [];
+      if (typeof req.body.optionsJson === 'string' && req.body.optionsJson.trim()) {
+        try {
+          const parsedOpts = JSON.parse(req.body.optionsJson);
+          if (Array.isArray(parsedOpts)) perFileOptions = parsedOpts;
+        } catch {
+          // Ignore malformed optionsJson and apply defaults
+        }
+      }
+
+      const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const originalFilename = path.basename(file.originalname || `document-${i + 1}.pdf`);
+        const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+        const storedFilename = `${crypto.randomUUID()}${ext}`;
+        fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
+
+        const detectedPages = await detectPageCount(file.buffer, ext);
+        const isImg = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) || (file.mimetype || '').startsWith('image/');
+        const override = perFileOptions[i] || {};
+        const colorMode: ColorMode =
+          override.colorMode === 'color' || override.colorMode === 'bw'
+            ? override.colorMode
+            : isImg
+            ? 'color'
+            : String(req.body.defaultColorMode || 'bw') === 'color'
+            ? 'color'
+            : 'bw';
+        const paperSize: PaperSize =
+          override.paperSize && allowedPapers.includes(override.paperSize)
+            ? override.paperSize
+            : 'A4';
+        const sides: PrintSides = override.sides === 'double' ? 'double' : 'single';
+        const copies = Math.max(1, Math.min(200, Number.parseInt(String(override.copies || '1'), 10) || 1));
+        const pageRange = String(override.pageRange || 'all').slice(0, 64);
+        const orientation: PrintOrientation =
+          override.orientation === 'portrait' || override.orientation === 'landscape'
+            ? override.orientation
+            : 'auto';
+
+        const printablePages = parsePageRangeCount(pageRange, detectedPages);
+        const options: PrintOptions = { colorMode, paperSize, sides, copies, pageRange, orientation };
+        const pricingBreakdown = computePricing(printablePages, options, settings, 'pickup');
+
+        const id = crypto.randomUUID();
+        const code = generateJobCode();
+        const pin = generatePin();
+        const job: PrintJob = {
+          id,
+          shopId: shop.id,
+          shopName: settings.shopName,
+          code,
+          pin,
+          source,
+          customerName: batch.customerName,
+          customerPhone: batch.customerPhone,
+          originalFilename,
+          storedFilename,
+          mimeType: file.mimetype || 'application/octet-stream',
+          fileExtension: ext,
+          fileSizeBytes: file.size,
+          detectedPages,
+          printablePages,
+          options,
+          pricingBreakdown,
+          paymentStatus: 'pending',
+          upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, settings),
+          printStatus: 'awaiting_payment',
+          assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+          createdAt: new Date().toISOString(),
+          notes: `Batch ${batch.batchCode} (${originalFilename})`,
+          batchId: batch.id,
+          batchCode: batch.batchCode,
+          loyaltyPointsEarned: computeJobLoyaltyPoints(
+            printablePages,
+            options.copies,
+            pricingBreakdown.totalAmount,
+            settings.loyalty
+          ),
+          loyaltyAwarded: false,
+        };
+        if (isCustomPdfPageRange(job)) {
+          await ensurePdfSubsetForJob(job);
+        }
+        store.jobs.unshift(job);
+        batch.jobIds.push(job.id);
+        broadcastEvent('job_created', sanitizeJobForPublic(job));
+      }
+
+      linkCustomerPhoneToShop(batch.customerPhone, batch.shopId);
+      syncBatchTotals(batch, settings);
+      saveStore(store);
+
+      const qrDataUrl = await QRCode.toDataURL(batch.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      res.status(201).json({
+        batch,
+        jobs: getBatchJobs(batch).map(sanitizeJobForPublic),
+        qrDataUrl,
+      });
+    } catch (err) {
+      console.error('Batch upload error:', err);
+      res.status(500).json({ error: 'Failed to process multi-file print batch.' });
+    }
+  });
+
+  app.get('/api/batches/:idOrCode', async (req, res) => {
+    const q = req.params.idOrCode.trim().toUpperCase();
+    const batch = store.batches.find((b) => b.id.toUpperCase() === q || b.batchCode.toUpperCase() === q);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    syncBatchTotals(batch, shop.settings);
+    const qrDataUrl = await QRCode.toDataURL(batch.upiUri || buildUpiUri(batch.id, batch.batchCode, batch.totalAmount, shop.settings), {
+      width: 300,
+      margin: 2,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    });
+    res.json({
+      batch,
+      jobs: getBatchJobs(batch).map(sanitizeJobForPublic),
+      qrDataUrl,
+    });
+  });
+
+  app.post('/api/batches/:id/delivery', async (req, res) => {
+    const batch = store.batches.find((b) => b.id === req.params.id);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    if (batch.paymentStatus === 'paid' || batch.paymentMethod === 'cod') {
+      res.status(400).json({ error: 'Delivery options cannot be modified after confirmation.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    const jobs = getBatchJobs(batch);
+    const requestedMode: FulfillmentMode = req.body?.fulfillmentMode === 'delivery' ? 'delivery' : 'pickup';
+
+    if (requestedMode === 'pickup') {
+      batch.fulfillmentMode = 'pickup';
+      batch.deliveryAddress = undefined;
+      for (const j of jobs) {
+        j.fulfillmentMode = 'pickup';
+        j.deliveryAddress = undefined;
+      }
+      syncBatchTotals(batch, shop.settings);
+      saveStore(store);
+      const qrDataUrl = await QRCode.toDataURL(batch.upiUri, { width: 300, margin: 2 });
+      res.json({ batch, jobs: jobs.map(sanitizeJobForPublic), qrDataUrl });
+      return;
+    }
+
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Please sign in to your Customer Account to use Home Delivery.' });
+      return;
+    }
+    const deliveryCfg = shop.settings.delivery;
+    if (!deliveryCfg?.enabled) {
+      res.status(403).json({ error: 'Home delivery is currently inactive for this shop.' });
+      return;
+    }
+    const totalPages = jobs.reduce((sum, j) => sum + j.printablePages * Math.max(1, j.options.copies), 0);
+    const minPages = Math.max(1, deliveryCfg.minPages || 100);
+    if (totalPages < minPages) {
+      res.status(400).json({
+        error: `Home delivery requires at least ${minPages} printable pages (batch total: ${totalPages} pages).`,
+      });
+      return;
+    }
+    const cleanAddress = sanitizeDeliveryAddress(req.body?.address, batch.customerPhone || phoneKey);
+    if (!cleanAddress) {
+      res.status(400).json({
+        error: 'Enter valid full name, 10-digit phone, street address, city, and pincode for delivery.',
+      });
+      return;
+    }
+
+    batch.fulfillmentMode = 'delivery';
+    batch.deliveryAddress = cleanAddress;
+    batch.deliveryStatus = 'pending';
+    for (const j of jobs) {
+      j.fulfillmentMode = 'delivery';
+      j.deliveryAddress = cleanAddress;
+      j.deliveryStatus = 'pending';
+      if (deliveryCfg.shopLocation) j.shopLocation = deliveryCfg.shopLocation;
+    }
+    syncBatchTotals(batch, shop.settings);
+    upsertCustomerSavedAddress(phoneKey, cleanAddress);
+    saveStore(store);
+    const qrDataUrl = await QRCode.toDataURL(batch.upiUri, { width: 300, margin: 2 });
+    res.json({ batch, jobs: jobs.map(sanitizeJobForPublic), qrDataUrl });
+  });
+
+  app.post('/api/batches/:id/pay', (req, res) => {
+    const batch = store.batches.find((b) => b.id === req.params.id);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    const jobs = getBatchJobs(batch);
+    if (batch.paymentStatus === 'paid') {
+      res.json({ batch, jobs: jobs.map(sanitizeJobForPublic), alreadyPaid: true });
+      return;
+    }
+
+    const mode = String(req.body?.mode || 'upi_sandbox');
+    if (mode === 'cod') {
+      const token = extractBearerToken(req);
+      const customerPhone = token ? verifyCustomerToken(token) : null;
+      if (!customerPhone) {
+        res.status(401).json({ error: 'Please sign in to place a Cash on Delivery (COD) order.' });
+        return;
+      }
+      if (!shop.settings.delivery?.enabled || !shop.settings.delivery?.cashOnDeliveryEnabled) {
+        res.status(403).json({ error: 'Cash on Delivery (COD) is currently disabled for this shop.' });
+        return;
+      }
+      if (batch.fulfillmentMode !== 'delivery' || !batch.deliveryAddress) {
+        res.status(400).json({ error: 'Save your delivery address before placing a Cash on Delivery order.' });
+        return;
+      }
+      batch.paymentMethod = 'cod';
+      batch.paymentStatus = 'pending';
+      batch.utrNumber = `COD-${batch.batchCode.replace(/[^A-Z0-9]/g, '')}`;
+      for (const j of jobs) {
+        j.paymentMethod = 'cod';
+        j.paymentStatus = 'pending';
+        j.utrNumber = batch.utrNumber;
+        j.printStatus = 'queued';
+        ensureDeliveryOrderInitialized(j, shop, `COD Batch ${batch.batchCode} placed`);
+        broadcastEvent('job_updated', sanitizeJobForPublic(j));
+      }
+      saveStore(store);
+      if (shop.settings.payment.autoPrintOnPayment) {
+        for (const j of jobs) triggerAutoPrintPipeline(j.id);
+      }
+      res.json({ batch, jobs: jobs.map(sanitizeJobForPublic) });
+      return;
+    }
+
+    if (mode === 'upi_sandbox' && !shop.settings.payment.sandboxInstantPayEnabled) {
+      res.status(403).json({ error: 'Sandbox instant confirmation is disabled for this shop.' });
+      return;
+    }
+    const utrNumber = String(req.body?.utrNumber || '').trim().slice(0, 40) || `UPI${Date.now().toString().slice(-8)}`;
+    const now = new Date().toISOString();
+    batch.paymentStatus = 'paid';
+    batch.paymentMethod = mode === 'upi_sandbox' ? 'upi_sandbox' : 'upi_qr';
+    batch.utrNumber = utrNumber;
+    batch.paidAt = now;
+    for (const j of jobs) {
+      j.paymentStatus = 'paid';
+      j.paymentMethod = batch.paymentMethod;
+      j.utrNumber = utrNumber;
+      j.paidAt = now;
+      j.printStatus = 'queued';
+      ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} paid & queued`);
+      applyJobCommission(j, shop);
+      broadcastEvent('job_updated', sanitizeJobForPublic(j));
+    }
+    saveStore(store);
+    if (shop.settings.payment.autoPrintOnPayment) {
+      for (const j of jobs) triggerAutoPrintPipeline(j.id);
+    }
+    res.json({ batch, jobs: jobs.map(sanitizeJobForPublic) });
+  });
+
+  app.post('/api/batches/:id/pay-loyalty', (req, res) => {
+    const batch = store.batches.find((b) => b.id === req.params.id);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    const jobs = getBatchJobs(batch);
+    if (batch.paymentStatus === 'paid') {
+      res.json({ batch, jobs: jobs.map(sanitizeJobForPublic), alreadyPaid: true });
+      return;
+    }
+    if (!shop.settings.loyalty.enabled) {
+      res.status(403).json({ error: 'Loyalty points redemption is disabled for this shop.' });
+      return;
+    }
+    syncBatchTotals(batch, shop.settings);
+
+    const token = extractBearerToken(req);
+    const tokenPhone = token ? verifyCustomerToken(token) : null;
+    const batchPhoneKey = normalizeTenDigitPhone(batch.customerPhone) || normalizePhoneKey(batch.customerPhone);
+    const bodyPhoneKey =
+      normalizeTenDigitPhone(String(req.body?.phone || '')) || normalizePhoneKey(String(req.body?.phone || ''));
+    let targetPhoneKey = '';
+    if (tokenPhone) {
+      if (batchPhoneKey && tokenPhone !== batchPhoneKey) {
+        res.status(403).json({ error: 'Signed-in mobile number does not match this print batch.' });
+        return;
+      }
+      targetPhoneKey = tokenPhone;
+    } else if (batchPhoneKey && bodyPhoneKey && bodyPhoneKey === batchPhoneKey) {
+      targetPhoneKey = batchPhoneKey;
+    } else {
+      res.status(403).json({ error: 'Verify your mobile number or sign in to redeem points.' });
+      return;
+    }
+
+    const acct = store.loyaltyAccounts[targetPhoneKey];
+    const availablePoints = acct ? Math.max(0, Math.floor(acct.points || 0)) : 0;
+    const requiredPoints = batch.totalAmount > 0 ? Math.max(1, Math.ceil(batch.totalAmount * 10)) : 0;
+    if (requiredPoints <= 0 || !acct || availablePoints < requiredPoints) {
+      res.status(400).json({
+        error: `Insufficient loyalty points. Need ${requiredPoints} points (₹${batch.totalAmount.toFixed(
+          2
+        )}), available ${availablePoints} points.`,
+        availablePoints,
+        requiredPoints,
+      });
+      return;
+    }
+
+    acct.points = availablePoints - requiredPoints;
+    const now = new Date().toISOString();
+    acct.updatedAt = now;
+    batch.paymentStatus = 'paid';
+    batch.paymentMethod = 'loyalty_points';
+    batch.utrNumber = `PTS-${requiredPoints}`;
+    batch.paidAt = now;
+
+    for (const j of jobs) {
+      j.paymentStatus = 'paid';
+      j.paymentMethod = 'loyalty_points';
+      j.utrNumber = batch.utrNumber;
+      j.loyaltyPointsEarned = 0;
+      j.loyaltyAwarded = true;
+      j.loyaltyCustomerBalance = acct.points;
+      j.paidAt = now;
+      j.printStatus = 'queued';
+      ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} paid via loyalty points`);
+      applyJobCommission(j, shop);
+      broadcastEvent('job_updated', sanitizeJobForPublic(j));
+    }
+    saveStore(store);
+    if (shop.settings.payment.autoPrintOnPayment) {
+      for (const j of jobs) triggerAutoPrintPipeline(j.id);
+    }
+    res.json({
+      batch,
+      jobs: jobs.map(sanitizeJobForPublic),
+      redeemedPoints: requiredPoints,
+      remainingPoints: acct.points,
+    });
+  });
+
+  app.post('/api/batches/:id/gateway/checkout', async (req, res) => {
+    const batch = store.batches.find((b) => b.id === req.params.id);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    const jobs = getBatchJobs(batch);
+    if (batch.paymentStatus === 'paid') {
+      res.json({ alreadyPaid: true, batch, jobs: jobs.map(sanitizeJobForPublic) });
+      return;
+    }
+    syncBatchTotals(batch, shop.settings);
+    const payCfg = shop.settings.payment;
+    const requestedGw = String(req.body?.gateway || payCfg.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const gateway: PaymentGatewayProvider = ['cashfree', 'razorpay', 'phonepe', 'paytm'].includes(requestedGw)
+      ? requestedGw
+      : 'cashfree';
+
+    try {
+      const result = await initiateGenericGatewayCheckout({
+        req,
+        shop,
+        gateway,
+        amount: batch.totalAmount,
+        code: batch.batchCode,
+        entityId: batch.id,
+        returnQuery: `shop=${encodeURIComponent(shop.slug)}&batch=${encodeURIComponent(batch.batchCode)}`,
+        note: `PrintFlow Batch ${batch.batchCode} (${batch.totalJobs} files)`,
+        customerName: batch.customerName,
+        customerPhone: batch.customerPhone,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      batch.gatewayOrderId = result.payload.orderId;
+      saveStore(store);
+      res.json(result.payload);
+    } catch (err) {
+      console.error('Batch gateway checkout error:', err);
+      res.status(502).json({ error: 'Unable to start payment gateway checkout.' });
+    }
+  });
+
+  app.post('/api/batches/:id/gateway/verify', async (req, res) => {
+    const batch = store.batches.find((b) => b.id === req.params.id);
+    if (!batch) {
+      res.status(404).json({ error: 'Print batch not found.' });
+      return;
+    }
+    const shop = resolveShop(batch.shopId);
+    const jobs = getBatchJobs(batch);
+    if (batch.paymentStatus === 'paid') {
+      res.json({ verified: true, alreadyPaid: true, batch, jobs: jobs.map(sanitizeJobForPublic) });
+      return;
+    }
+    const gateway = String(req.body?.gateway || shop.settings.payment.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const orderId = String(req.body?.orderId || batch.gatewayOrderId || '').trim();
+    try {
+      const verified = await verifyGenericGatewayOrder({ req, shop, gateway, orderId });
+      if (!verified.ok) {
+        res.status(verified.status).json({ verified: false, error: verified.error });
+        return;
+      }
+      const now = new Date().toISOString();
+      batch.paymentStatus = 'paid';
+      batch.paymentMethod = ['cashfree', 'razorpay', 'phonepe', 'paytm'].includes(gateway) ? gateway : 'upi_qr';
+      batch.utrNumber = verified.referenceId.slice(0, 48);
+      batch.paidAt = now;
+      for (const j of jobs) {
+        j.paymentStatus = 'paid';
+        j.paymentMethod = batch.paymentMethod;
+        j.utrNumber = batch.utrNumber;
+        j.paidAt = now;
+        j.printStatus = 'queued';
+        ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} verified & queued`);
+        applyJobCommission(j, shop);
+        broadcastEvent('job_updated', sanitizeJobForPublic(j));
+      }
+      saveStore(store);
+      if (shop.settings.payment.autoPrintOnPayment) {
+        for (const j of jobs) triggerAutoPrintPipeline(j.id);
+      }
+      res.json({ verified: true, batch, jobs: jobs.map(sanitizeJobForPublic) });
+    } catch (err) {
+      console.error('Batch gateway verify error:', err);
+      res.status(502).json({ error: 'Failed to verify batch gateway payment.' });
+    }
+  });
+
+  // Set Job Fulfillment Mode ('pickup' or 100+ Page 'delivery' with Customer Login + Address + GPS)
+  app.post('/api/jobs/:id/delivery', async (req, res) => {
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (job.paymentStatus === 'paid' || job.paymentMethod === 'cod') {
+      res.status(400).json({ error: 'Delivery options cannot be modified after order confirmation.' });
+      return;
+    }
+
+    const shop = resolveShop(job.shopId);
+    const requestedMode: FulfillmentMode = req.body?.fulfillmentMode === 'delivery' ? 'delivery' : 'pickup';
+
+    if (requestedMode === 'pickup') {
+      job.fulfillmentMode = 'pickup';
+      job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings, 'pickup');
+      job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, shop.settings);
+      job.loyaltyPointsEarned = computeJobLoyaltyPoints(
+        job.printablePages,
+        job.options.copies,
+        job.pricingBreakdown.totalAmount,
+        shop.settings.loyalty
+      );
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+      const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+        width: 300,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
+      return;
+    }
+
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Please sign in to your Customer Account to use Home Delivery.' });
+      return;
+    }
+
+    const deliveryCfg = shop.settings.delivery;
+    if (!deliveryCfg?.enabled) {
+      res.status(403).json({ error: 'Home delivery is currently inactive for this shop.' });
+      return;
+    }
+
+    const totalPages = job.printablePages * Math.max(1, job.options.copies);
+    const minPages = Math.max(1, deliveryCfg.minPages || 100);
+    if (totalPages < minPages) {
+      res.status(400).json({
+        error: `Home delivery requires at least ${minPages} printable pages (current job: ${totalPages} pages).`,
+      });
+      return;
+    }
+
+    const cleanAddress = sanitizeDeliveryAddress(req.body?.address, job.customerPhone || phoneKey);
+    if (!cleanAddress) {
+      res.status(400).json({
+        error: 'Enter valid full name, 10-digit phone, street address, city, and pincode for delivery.',
+      });
+      return;
+    }
+
+    job.fulfillmentMode = 'delivery';
+    job.deliveryAddress = cleanAddress;
+    job.deliveryStatus = 'pending';
+    if (deliveryCfg.shopLocation) {
+      job.shopLocation = deliveryCfg.shopLocation;
+    }
+    job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings, 'delivery');
+    job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, shop.settings);
+    job.loyaltyPointsEarned = computeJobLoyaltyPoints(
+      job.printablePages,
+      job.options.copies,
+      job.pricingBreakdown.totalAmount,
+      shop.settings.loyalty
+    );
+    upsertCustomerSavedAddress(phoneKey, cleanAddress);
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+
+    const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
+      width: 300,
+      margin: 2,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    });
+    res.json({ job: sanitizeJobForPublic(job), qrDataUrl });
   });
 
   app.post('/api/jobs/:id/print-subset', upload.single('file'), async (req, res) => {
@@ -2525,6 +4154,12 @@ async function startServer() {
       agentDeviceName: shop.agentDeviceName || null,
       printedAt: job.printedAt || null,
       dispatchedToPcAt: job.dispatchedToPcAt || null,
+      fulfillmentMode: job.fulfillmentMode || 'pickup',
+      deliveryStatus: job.deliveryStatus,
+      deliveryHistory: job.deliveryHistory || [],
+      liveRiderLocation: job.liveRiderLocation,
+      deliveryAddress: publicJob.deliveryAddress,
+      shopLocation: job.shopLocation || shop.settings.delivery?.shopLocation,
       updatedAt: new Date().toISOString(),
       job: publicJob,
     });
@@ -2538,7 +4173,7 @@ async function startServer() {
     }
     try {
       const wantOriginal = req.query.original === '1';
-      const wantPrintable = req.query.forPrint === '1' || job.paymentStatus === 'paid';
+      const wantPrintable = req.query.forPrint === '1' || canDispatchOrPrintJob(job);
       let filePath = resolveUploadPath(job.storedFilename);
       let sliced = false;
       if (!wantOriginal && wantPrintable && isCustomPdfPageRange(job)) {
@@ -2580,6 +4215,39 @@ async function startServer() {
     const mode = String(req.body?.mode || 'upi_qr');
     const utrNumber = String(req.body?.utrNumber || '').trim().slice(0, 40);
 
+    if (mode === 'cod') {
+      if (job.paymentMethod === 'cod') {
+        res.json({ job: sanitizeJobForPublic(job), alreadyPlaced: true });
+        return;
+      }
+      const token = extractBearerToken(req);
+      const customerPhone = token ? verifyCustomerToken(token) : null;
+      if (!customerPhone) {
+        res.status(401).json({ error: 'Please sign in to place a Cash on Delivery (COD) order.' });
+        return;
+      }
+      if (!shop.settings.delivery?.enabled || !shop.settings.delivery?.cashOnDeliveryEnabled) {
+        res.status(403).json({ error: 'Cash on Delivery (COD) is currently disabled for this shop.' });
+        return;
+      }
+      if (job.fulfillmentMode !== 'delivery' || !job.deliveryAddress) {
+        res.status(400).json({ error: 'Save your delivery address before placing a Cash on Delivery order.' });
+        return;
+      }
+      job.paymentMethod = 'cod';
+      job.paymentStatus = 'pending';
+      job.utrNumber = `COD-${job.code.replace(/[^A-Z0-9]/g, '')}`;
+      job.printStatus = 'queued';
+      ensureDeliveryOrderInitialized(job, shop, 'Cash on Delivery (COD) order placed');
+      saveStore(store);
+      broadcastEvent('job_updated', sanitizeJobForPublic(job));
+      if (shop.settings.payment.autoPrintOnPayment) {
+        triggerAutoPrintPipeline(job.id);
+      }
+      res.json({ job: sanitizeJobForPublic(job) });
+      return;
+    }
+
     if (mode === 'upi_qr' && shop.settings.payment.upiQrEnabled === false) {
       res.status(403).json({ error: 'Direct UPI QR payment is disabled by the shop admin.' });
       return;
@@ -2600,6 +4268,7 @@ async function startServer() {
     job.utrNumber = utrNumber || `UPI${Date.now().toString().slice(-8)}`;
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    ensureDeliveryOrderInitialized(job, shop, 'Order paid & queued for printing');
     applyJobCommission(job, shop);
     saveStore(store);
 
@@ -2686,6 +4355,7 @@ async function startServer() {
     job.loyaltyCustomerBalance = acct.points;
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    ensureDeliveryOrderInitialized(job, shop, 'Paid via Loyalty Points & queued');
     applyJobCommission(job, shop);
     saveStore(store);
 
@@ -3124,6 +4794,7 @@ async function startServer() {
     job.utrNumber = referenceId.slice(0, 48);
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    ensureDeliveryOrderInitialized(job, shop, 'Payment verified & queued for delivery');
     applyJobCommission(job, shop);
     saveStore(store);
 
@@ -3146,8 +4817,8 @@ async function startServer() {
       res.status(403).json({ error: 'Access denied for another shop.' });
       return;
     }
-    if (job.paymentStatus !== 'paid') {
-      res.status(400).json({ error: 'Payment must be verified before confirming print.' });
+    if (!canDispatchOrPrintJob(job)) {
+      res.status(400).json({ error: 'Payment must be verified (or COD placed) before confirming print.' });
       return;
     }
     const shop = resolveShop(job.shopId);
@@ -3170,6 +4841,7 @@ async function startServer() {
         shop.settings.printers.paperTrayRemaining - sheetsUsed
       );
       awardLoyaltyPointsForJob(job);
+      markDeliveryPrintedIfApplicable(job, job.dispatchMessage);
     }
     saveStore(store);
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -3234,6 +4906,7 @@ async function startServer() {
     job.utrNumber = String(utrNumber || `WH-${Date.now()}`).slice(0, 40);
     job.paidAt = new Date().toISOString();
     job.printStatus = 'queued';
+    ensureDeliveryOrderInitialized(job, shop, 'Webhook payment confirmed & queued');
     applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -3349,7 +5022,7 @@ async function startServer() {
           paymentStatus: 'pending',
           upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, matchedShop.settings),
           printStatus: 'awaiting_payment',
-          assignedPrinter: pickAssignedPrinter(options, matchedShop.settings),
+          assignedPrinter: pickAssignedPrinter(options, matchedShop.settings, msg.document?.mime_type || msg.image?.mime_type || 'application/pdf', ext),
           createdAt: new Date().toISOString(),
           notes: `WhatsApp: ${caption || 'Default print'}`,
           loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -3469,7 +5142,7 @@ async function startServer() {
         paymentStatus: 'pending',
         upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, shop.settings),
         printStatus: 'awaiting_payment',
-        assignedPrinter: pickAssignedPrinter(options, shop.settings),
+        assignedPrinter: pickAssignedPrinter(options, shop.settings, file.mimetype, ext),
         createdAt: new Date().toISOString(),
         notes: `WhatsApp caption: "${caption}"`,
         loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -3591,7 +5264,7 @@ async function startServer() {
     if (pcName) shop.agentDeviceName = pcName;
 
     const pendingJobs = store.jobs.filter(
-      (j) => j.shopId === shop.id && j.paymentStatus === 'paid' && j.printStatus === 'queued'
+      (j) => j.shopId === shop.id && canDispatchOrPrintJob(j) && j.printStatus === 'queued'
     );
     for (const pj of pendingJobs) {
       pj.networkEndpoint = resolveJobNetworkEndpoint(pj, shop);
@@ -3708,6 +5381,7 @@ async function startServer() {
         shop.settings.printers.paperTrayRemaining - sheetsUsed
       );
       awardLoyaltyPointsForJob(job);
+      markDeliveryPrintedIfApplicable(job, job.dispatchMessage);
     }
     saveStore(store);
     broadcastEvent('job_updated', sanitizeJobForPublic(job));
@@ -4459,6 +6133,7 @@ async function startServer() {
     };
 
     store.shops.push(newShop);
+    store.services.push(...createDefaultDigitalServicesForShop(newShop.id));
     saveStore(store);
     broadcastEvent('settings_updated', { shopId: newShop.id, shopName: newShop.settings.shopName });
     res.status(201).json({ shop: maskShopForAdmin(newShop) });
@@ -4567,19 +6242,26 @@ async function startServer() {
     const shop = resolveShop(job.shopId);
     const action = String(req.body?.action || '');
     if (action === 'mark_paid') {
+      const wasCod = job.paymentMethod === 'cod';
+      const alreadyPrintedOrPrinting = job.printStatus === 'completed' || job.printStatus === 'printing';
       job.paymentStatus = 'paid';
-      job.paymentMethod = 'cash_counter';
-      job.utrNumber = `CASH-${Date.now().toString().slice(-6)}`;
+      job.paymentMethod = wasCod ? 'cod' : 'cash_counter';
+      job.utrNumber = wasCod
+        ? `COD-CASH-${Date.now().toString().slice(-6)}`
+        : `CASH-${Date.now().toString().slice(-6)}`;
       job.paidAt = new Date().toISOString();
-      job.printStatus = 'queued';
+      if (!alreadyPrintedOrPrinting) {
+        job.printStatus = 'queued';
+      }
       applyJobCommission(job, shop);
+      awardLoyaltyPointsForJob(job);
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
-      if (shop.settings.payment.autoPrintOnPayment) {
+      if (!alreadyPrintedOrPrinting && shop.settings.payment.autoPrintOnPayment) {
         triggerAutoPrintPipeline(job.id);
       }
     } else if (action === 'print_now' || action === 'reprint') {
-      if (job.paymentStatus !== 'paid') {
+      if (!canDispatchOrPrintJob(job)) {
         job.paymentStatus = 'paid';
         job.paymentMethod = 'cash_counter';
         job.paidAt = new Date().toISOString();
@@ -4610,6 +6292,7 @@ async function startServer() {
         );
       }
       awardLoyaltyPointsForJob(job);
+      markDeliveryPrintedIfApplicable(job, job.dispatchMessage);
       saveStore(store);
       broadcastEvent('job_updated', sanitizeJobForPublic(job));
     } else if (action === 'set_status') {
@@ -4625,7 +6308,7 @@ async function startServer() {
       if (nextStatus === 'queued') {
         const pcOnline = isShopPcAgentOnline(shop);
         job.dispatchStage = pcOnline ? 'waiting_for_pc' : 'awaiting_payment';
-        if (job.paymentStatus === 'paid' && !pcOnline) {
+        if (canDispatchOrPrintJob(job) && !pcOnline) {
           job.dispatchStage = 'not_sent_pc_offline';
         }
         job.dispatchMessage = msgRaw || 'Moved to print queue by Admin / Shop Owner';
@@ -4650,6 +6333,7 @@ async function startServer() {
           );
         }
         awardLoyaltyPointsForJob(job);
+        markDeliveryPrintedIfApplicable(job, job.dispatchMessage);
       } else if (nextStatus === 'error') {
         job.dispatchStage = 'dispatch_failed';
         job.dispatchMessage = msgRaw || 'Marked printer error by Admin / Shop Owner';
@@ -4670,6 +6354,104 @@ async function startServer() {
     }
 
     res.json({ job });
+  });
+
+  // Admin / Shop Owner Delivery Status Update (Printed -> Packed -> Shipped -> Delivered)
+  app.post('/api/admin/jobs/:id/delivery-status', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && job.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Job belongs to another shop.' });
+      return;
+    }
+    const allowed: DeliveryStatus[] = ['pending', 'printed', 'packed', 'shipped', 'delivered', 'cancelled'];
+    const nextStatus = String(req.body?.status || '').trim() as DeliveryStatus;
+    if (!allowed.includes(nextStatus)) {
+      res.status(400).json({ error: 'Invalid delivery stage.' });
+      return;
+    }
+    const shop = resolveShop(job.shopId);
+    const now = new Date().toISOString();
+    const defaultNoteMap: Record<DeliveryStatus, string> = {
+      pending: 'Delivery order received',
+      printed: 'Print Ho Gaya — Document printed',
+      packed: 'Pack Ho Gaya — Packed cleanly for dispatch',
+      shipped: 'Ship Ho Gaya — Out for delivery',
+      delivered: 'Delivered Ho Gaya — Handed over to customer',
+      cancelled: 'Delivery cancelled by shop',
+    };
+    const note = String(req.body?.note || '').trim().slice(0, 200) || defaultNoteMap[nextStatus];
+
+    job.fulfillmentMode = 'delivery';
+    job.deliveryStatus = nextStatus;
+    if (!job.shopLocation && shop.settings.delivery?.shopLocation) {
+      job.shopLocation = shop.settings.delivery.shopLocation;
+    }
+    const history: DeliveryHistoryEvent[] = Array.isArray(job.deliveryHistory) ? [...job.deliveryHistory] : [];
+    history.push({ status: nextStatus, timestamp: now, note });
+    job.deliveryHistory = history.slice(-20);
+
+    if ((nextStatus === 'printed' || nextStatus === 'packed' || nextStatus === 'shipped' || nextStatus === 'delivered') && job.printStatus !== 'completed') {
+      job.printStatus = 'completed';
+      job.printedAt = job.printedAt || now;
+      job.dispatchStage = 'printed_by_pc';
+      job.dispatchMessage = note;
+      const sheetsUsed =
+        job.options.sides === 'double'
+          ? Math.ceil((job.printablePages * job.options.copies) / 2)
+          : job.printablePages * job.options.copies;
+      shop.settings.printers.paperTrayRemaining = Math.max(0, shop.settings.printers.paperTrayRemaining - sheetsUsed);
+      awardLoyaltyPointsForJob(job);
+    }
+
+    if (nextStatus === 'delivered' && req.body?.markCodPaid === true && job.paymentMethod === 'cod' && job.paymentStatus !== 'paid') {
+      job.paymentStatus = 'paid';
+      job.utrNumber = `COD-CASH-${Date.now().toString().slice(-6)}`;
+      job.paidAt = now;
+      applyJobCommission(job, shop);
+      awardLoyaltyPointsForJob(job);
+    }
+
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ job });
+  });
+
+  // Admin / Shop Owner Live Rider GPS Broadcast
+  app.post('/api/admin/jobs/:id/delivery-location', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const job = store.jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && job.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Job belongs to another shop.' });
+      return;
+    }
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      res.status(400).json({ error: 'Valid GPS coordinates (lat, lng) are required.' });
+      return;
+    }
+    const accuracyRaw = Number(req.body?.accuracy);
+    const note = String(req.body?.note || '').trim().slice(0, 120);
+    const loc = {
+      lat: Math.round(lat * 1e6) / 1e6,
+      lng: Math.round(lng * 1e6) / 1e6,
+      ...(Number.isFinite(accuracyRaw) && accuracyRaw >= 0 ? { accuracy: Math.round(accuracyRaw) } : {}),
+      ...(note ? { note } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    job.liveRiderLocation = loc;
+    saveStore(store);
+    broadcastEvent('job_updated', sanitizeJobForPublic(job));
+    res.json({ job, liveRiderLocation: loc });
   });
 
   // Admin / Shop Owner Free Print Portal (Zero-Payment Direct Counter Print)
@@ -4771,7 +6553,7 @@ async function startServer() {
         utrNumber: 'SHOP-FREE',
         upiUri: '',
         printStatus: 'queued',
-        assignedPrinter: pickAssignedPrinter(options, settings),
+        assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
         createdAt: now,
         paidAt: now,
         notes,
@@ -4799,6 +6581,174 @@ async function startServer() {
     } catch (err) {
       console.error('Admin free print error:', err);
       res.status(500).json({ error: 'Unable to process free shop print job.' });
+    }
+  });
+
+  // Admin / Shop Owner Multi-File Free Print Batch Portal
+  app.post('/api/admin/jobs/free-print-batch', requireAdmin, upload.array('files', 20), async (req, res) => {
+    try {
+      const session = getAdminSession(req);
+      const files = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Select one or more files to print.' });
+        return;
+      }
+
+      const effectiveScope = resolveAuthorizedShopScope(session, String(req.body?.shopId || ''), res);
+      if (!effectiveScope) return;
+      const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
+      const settings = shop.settings;
+      const maxBytes = settings.formats.maxFileSizeMb * 1024 * 1024;
+      const allowed = settings.formats.allowedExtensions.map((e) => e.toLowerCase());
+      for (const file of files) {
+        if (file.size > maxBytes) {
+          res.status(400).json({
+            error: `File "${path.basename(file.originalname)}" exceeds ${settings.formats.maxFileSizeMb} MB.`,
+          });
+          return;
+        }
+        const ext = path.extname(path.basename(file.originalname || 'file.pdf')).toLowerCase() || '.bin';
+        if (!allowed.includes(ext)) {
+          res.status(400).json({ error: `Unsupported file format (${ext}).` });
+          return;
+        }
+      }
+
+      let itemOptions: Array<Partial<PrintOptions>> = [];
+      if (typeof req.body?.optionsJson === 'string' && req.body.optionsJson.trim()) {
+        try {
+          const parsed = JSON.parse(req.body.optionsJson);
+          if (Array.isArray(parsed)) itemOptions = parsed;
+        } catch {
+          // Ignore malformed optionsJson
+        }
+      }
+
+      const allowedPapers: PaperSize[] = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
+      const now = new Date().toISOString();
+      const batchId = crypto.randomUUID();
+      const batchCode = `PB-${crypto.randomInt(1000, 9999)}`;
+      const customerName = String(req.body?.customerName || '').trim().slice(0, 60) || 'Shop Owner Batch';
+      const rawCustomerPhone = String(req.body?.customerPhone || '').trim().slice(0, 20);
+      const notes = String(req.body?.notes || '').trim().slice(0, 200) || `Free Shop Batch ${batchCode}`;
+      const autoDispatch = String(req.body?.autoDispatch || 'true') !== 'false';
+      const createdJobs: PrintJob[] = [];
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const originalFilename = path.basename(file.originalname || `document-${i + 1}.pdf`);
+        const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+        const storedFilename = `${crypto.randomUUID()}${ext}`;
+        fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
+
+        const detectedPages = await detectPageCount(file.buffer, ext);
+        const isImg = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) || (file.mimetype || '').startsWith('image/');
+        const ov = itemOptions[i] || {};
+        const colorMode: ColorMode =
+          ov.colorMode === 'color' || ov.colorMode === 'bw'
+            ? ov.colorMode
+            : isImg
+            ? 'color'
+            : String(req.body?.colorMode || 'bw') === 'color'
+            ? 'color'
+            : 'bw';
+        const paperSize: PaperSize =
+          ov.paperSize && allowedPapers.includes(ov.paperSize)
+            ? ov.paperSize
+            : ((allowedPapers.includes(req.body?.paperSize) ? req.body.paperSize : 'A4') as PaperSize);
+        const sides: PrintSides = (ov.sides || req.body?.sides) === 'double' ? 'double' : 'single';
+        const copies = Math.max(1, Math.min(200, Number.parseInt(String(ov.copies || req.body?.copies || '1'), 10) || 1));
+        const pageRange = String(ov.pageRange || req.body?.pageRange || 'all').slice(0, 64);
+        const rawOrient = String(ov.orientation || req.body?.orientation || 'auto');
+        const orientation: PrintOrientation =
+          rawOrient === 'portrait' || rawOrient === 'landscape' ? rawOrient : 'auto';
+
+        const printablePages = parsePageRangeCount(pageRange, detectedPages);
+        const options: PrintOptions = { colorMode, paperSize, sides, copies, pageRange, orientation };
+        const id = crypto.randomUUID();
+        const code = generateJobCode();
+        const pin = generatePin();
+        const job: PrintJob = {
+          id,
+          shopId: shop.id,
+          shopName: settings.shopName,
+          code,
+          pin,
+          source: 'web_upload',
+          customerName,
+          customerPhone: rawCustomerPhone,
+          originalFilename,
+          storedFilename,
+          mimeType: file.mimetype || 'application/octet-stream',
+          fileExtension: ext,
+          fileSizeBytes: file.size,
+          detectedPages,
+          printablePages,
+          options,
+          pricingBreakdown: {
+            unitRate: 0,
+            multiplier: 1,
+            duplexDiscount: 0,
+            subtotal: 0,
+            totalAmount: 0,
+            currency: 'INR',
+          },
+          paymentStatus: 'paid',
+          paymentMethod: 'admin_free',
+          utrNumber: 'SHOP-FREE',
+          upiUri: '',
+          printStatus: 'queued',
+          assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+          createdAt: now,
+          paidAt: now,
+          notes,
+          batchId,
+          batchCode,
+          loyaltyPointsEarned: 0,
+          loyaltyAwarded: true,
+          commissionPercent: 0,
+          commissionAmount: 0,
+          shopNetAmount: 0,
+        };
+        if (isCustomPdfPageRange(job)) {
+          await ensurePdfSubsetForJob(job);
+        }
+        store.jobs.unshift(job);
+        createdJobs.push(job);
+        broadcastEvent('job_created', sanitizeJobForPublic(job));
+      }
+
+      const batch: PrintBatch = {
+        id: batchId,
+        batchCode,
+        shopId: shop.id,
+        shopName: settings.shopName,
+        source: 'web_upload',
+        customerName,
+        customerPhone: rawCustomerPhone,
+        jobIds: createdJobs.map((j) => j.id),
+        totalJobs: createdJobs.length,
+        totalPages: createdJobs.reduce((sum, j) => sum + j.printablePages * j.options.copies, 0),
+        totalAmount: 0,
+        paymentStatus: 'paid',
+        paymentMethod: 'admin_free',
+        utrNumber: 'SHOP-FREE',
+        upiUri: '',
+        createdAt: now,
+        paidAt: now,
+      };
+      store.batches.unshift(batch);
+      if (rawCustomerPhone) linkCustomerPhoneToShop(rawCustomerPhone, shop.id);
+      saveStore(store);
+
+      if (autoDispatch) {
+        for (const j of createdJobs) triggerAutoPrintPipeline(j.id);
+      }
+
+      res.status(201).json({ batch, jobs: createdJobs });
+    } catch (err) {
+      console.error('Admin free print batch error:', err);
+      res.status(500).json({ error: 'Unable to dispatch free print batch.' });
     }
   });
 
@@ -5023,6 +6973,40 @@ async function startServer() {
               };
             })()
           : current.adsense,
+      delivery: (() => {
+        const rawDel = (body.delivery || current.delivery || DEFAULT_SETTINGS.delivery!) as Partial<DeliverySettings>;
+        const curDel = current.delivery || DEFAULT_SETTINGS.delivery!;
+        const rawLoc = rawDel.shopLocation;
+        const curLoc = curDel.shopLocation;
+        const rawLat = typeof rawLoc?.lat === 'number' ? rawLoc.lat : Number(rawLoc?.lat);
+        const rawLng = typeof rawLoc?.lng === 'number' ? rawLoc.lng : Number(rawLoc?.lng);
+        const hasValidLoc =
+          rawLoc !== undefined &&
+          Number.isFinite(rawLat) &&
+          Number.isFinite(rawLng) &&
+          Math.abs(rawLat) <= 90 &&
+          Math.abs(rawLng) <= 180;
+        const clearedLoc = rawLoc !== undefined && rawLoc.lat === undefined && rawLoc.lng === undefined;
+        const nextLat = hasValidLoc ? Math.round(rawLat * 1e6) / 1e6 : clearedLoc ? undefined : curLoc?.lat;
+        const nextLng = hasValidLoc ? Math.round(rawLng * 1e6) / 1e6 : clearedLoc ? undefined : curLoc?.lng;
+        return {
+          enabled: Boolean(rawDel.enabled ?? curDel.enabled),
+          minPages: Math.max(1, Math.min(5000, Math.floor(Number(rawDel.minPages ?? curDel.minPages ?? 100) || 100))),
+          deliveryCharge: Math.max(0, Math.min(5000, Math.round((Number(rawDel.deliveryCharge ?? curDel.deliveryCharge ?? 40) || 0) * 100) / 100)),
+          cashOnDeliveryEnabled: Boolean(rawDel.cashOnDeliveryEnabled ?? curDel.cashOnDeliveryEnabled),
+          shopLocation:
+            nextLat !== undefined && nextLng !== undefined
+              ? {
+                  lat: nextLat,
+                  lng: nextLng,
+                  address:
+                    typeof rawLoc?.address === 'string'
+                      ? rawLoc.address.trim().slice(0, 200)
+                      : curLoc?.address || '',
+                }
+              : undefined,
+        };
+      })(),
     };
 
     if (updated.adsense.publisherId && !/^ca-pub-\d{10,20}$/i.test(updated.adsense.publisherId)) {
@@ -5596,6 +7580,7 @@ async function startServer() {
           item.name === '.git' ||
           item.name === 'dev-dist' ||
           item.name === 'aistudio' ||
+          item.name === '.gmp_cache' ||
           skipNames.includes(item.name)
         ) {
           continue;
@@ -5932,6 +7917,1022 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="MainActivity-${shop.slug}.kt"`);
     res.send(content);
+  });
+
+  // ===========================================================================
+  // Digital Services, Application Form Builder, Service Requests & Announcements
+  // ===========================================================================
+
+  function sanitizeServiceFields(rawFields: unknown): ServiceFormField[] {
+    if (!Array.isArray(rawFields)) return [];
+    const allowedTypes: ServiceFieldType[] = ['text', 'number', 'tel', 'date', 'textarea', 'select', 'file'];
+    const out: ServiceFormField[] = [];
+    for (let i = 0; i < Math.min(25, rawFields.length); i++) {
+      const f = rawFields[i] as Partial<ServiceFormField> | null;
+      if (!f || typeof f !== 'object') continue;
+      const label = String(f.label || '').trim().slice(0, 80);
+      if (!label) continue;
+      const type: ServiceFieldType = allowedTypes.includes(f.type as ServiceFieldType)
+        ? (f.type as ServiceFieldType)
+        : 'text';
+      const rawId = String(f.id || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '_')
+        .slice(0, 40);
+      const id = rawId || `field_${i + 1}`;
+      const options =
+        type === 'select' && Array.isArray(f.options)
+          ? f.options.map((o) => String(o).trim().slice(0, 60)).filter(Boolean).slice(0, 25)
+          : undefined;
+      out.push({
+        id,
+        label,
+        ...(typeof f.labelHi === 'string' && f.labelHi.trim() ? { labelHi: f.labelHi.trim().slice(0, 80) } : {}),
+        type,
+        required: Boolean(f.required),
+        ...(typeof f.placeholder === 'string' && f.placeholder.trim()
+          ? { placeholder: f.placeholder.trim().slice(0, 80) }
+          : {}),
+        ...(options && options.length > 0 ? { options } : {}),
+      });
+    }
+    return out;
+  }
+
+  function refreshServiceRequestUpi(item: ServiceRequestItem, settings: BusinessSettings): void {
+    if (item.quotedAmount !== null && Number.isFinite(item.quotedAmount) && item.quotedAmount > 0 && item.paymentStatus !== 'paid') {
+      item.upiUri = buildUpiUri(item.id, item.requestCode, item.quotedAmount, settings);
+    } else if (item.paymentStatus === 'paid' || item.quotedAmount === null || item.quotedAmount <= 0) {
+      item.upiUri = undefined;
+    }
+  }
+
+  app.get('/api/services', (req, res) => {
+    const shop = resolveShop(String(req.query.shop || ''));
+    const services = store.services
+      .filter((sv) => sv.active && sv.shopId === shop.id)
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+    res.json({ shopId: shop.id, shopName: shop.settings.shopName, services });
+  });
+
+  app.get('/api/customer/service-requests', (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Sign in with your Customer Account to view your service requests.' });
+      return;
+    }
+    const items = store.serviceRequests
+      .filter((r) => normalizeTenDigitPhone(r.customerPhone) === phoneKey)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    for (const r of items) {
+      refreshServiceRequestUpi(r, resolveShop(r.shopId).settings);
+    }
+    res.json({ requests: items });
+  });
+
+  app.post('/api/customer/service-requests', upload.any(), (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      const phoneKey = token ? verifyCustomerToken(token) : null;
+      if (!phoneKey) {
+        res.status(401).json({ error: 'Please sign in to your Customer Account before submitting a service request.' });
+        return;
+      }
+
+      const acct = store.customerAccounts[phoneKey];
+      const serviceId = String(req.body?.serviceId || '').trim();
+      const service = store.services.find((sv) => sv.id === serviceId && sv.active);
+      if (!service) {
+        res.status(404).json({ error: 'Selected service is unavailable or disabled.' });
+        return;
+      }
+
+      const shop = resolveShop(String(req.body?.shopId || service.shopId));
+      const allowedExt = Array.from(
+        new Set([...shop.settings.formats.allowedExtensions.map((e) => e.toLowerCase()), '.pdf', '.png', '.jpg', '.jpeg', '.webp'])
+      );
+      const maxBytes = shop.settings.formats.maxFileSizeMb * 1024 * 1024;
+      const uploadedFiles = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      for (const f of uploadedFiles) {
+        if (f.size > maxBytes) {
+          res.status(400).json({ error: `Attachment "${path.basename(f.originalname)}" exceeds ${shop.settings.formats.maxFileSizeMb} MB.` });
+          return;
+        }
+        const ext = path.extname(path.basename(f.originalname || 'file')).toLowerCase() || '.bin';
+        if (!allowedExt.includes(ext)) {
+          res.status(400).json({ error: `Unsupported attachment format (${ext}).` });
+          return;
+        }
+      }
+
+      let rawValues: Record<string, string> = {};
+      if (typeof req.body?.formValues === 'string' && req.body.formValues.trim()) {
+        try {
+          const parsed = JSON.parse(req.body.formValues);
+          if (parsed && typeof parsed === 'object') {
+            for (const [k, v] of Object.entries(parsed)) {
+              rawValues[String(k).slice(0, 60)] = String(v ?? '').trim().slice(0, 1000);
+            }
+          }
+        } catch {
+          res.status(400).json({ error: 'Invalid service form submission payload.' });
+          return;
+        }
+      }
+
+      const attachments: ServiceRequestAttachment[] = [];
+      const attachedByField = new Set<string>();
+      for (const file of uploadedFiles) {
+        const cleanField = String(file.fieldname || '').replace(/^file_/, '').slice(0, 60);
+        const matchingField = service.fields.find((f) => f.id === cleanField || f.id === file.fieldname);
+        const originalFilename = path.basename(file.originalname || 'attachment.pdf');
+        const ext = path.extname(originalFilename).toLowerCase() || '.bin';
+        const storedFilename = `${crypto.randomUUID()}${ext}`;
+        fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
+        const fieldId = matchingField ? matchingField.id : cleanField || 'attachment';
+        attachedByField.add(fieldId);
+        attachments.push({
+          id: crypto.randomUUID(),
+          fieldId,
+          fieldLabel: matchingField?.label || 'Uploaded Document',
+          originalFilename,
+          storedFilename,
+          mimeType: file.mimetype || 'application/octet-stream',
+          sizeBytes: file.size,
+        });
+      }
+
+      for (const field of service.fields) {
+        if (field.required) {
+          if (field.type === 'file') {
+            if (!attachedByField.has(field.id)) {
+              res.status(400).json({ error: `Required document missing: ${field.label}` });
+              return;
+            }
+          } else if (!String(rawValues[field.id] || '').trim()) {
+            res.status(400).json({ error: `Please fill required field: ${field.label}` });
+            return;
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const requestCode = `SR-${crypto.randomInt(10000, 99999)}`;
+
+      let baseAmount = 0;
+      let serviceFeeAmount = 0;
+      let quotedAmount: number | null = null;
+      const flat = Math.max(0, Number(service.serviceFeeFlat || 0) || 0);
+      const pct = Math.max(0, Math.min(100, Number(service.serviceFeePercent || 0) || 0));
+      const fixedBase = Math.max(0, Number(service.basePrice || 0) || 0);
+
+      if (service.pricingMode === 'fixed' || service.pricingMode === 'auto_plus_fee') {
+        if (service.pricingMode === 'auto_plus_fee') {
+          const sourceFieldId =
+            service.autoFeeSourceFieldId ||
+            service.fields.find((f) => f.id === 'stamp_value')?.id ||
+            service.fields.find((f) => f.type === 'number')?.id ||
+            '';
+          const rawFieldVal = sourceFieldId ? parseFloat(String(rawValues[sourceFieldId] || '0')) : 0;
+          const dynamicPart = Number.isFinite(rawFieldVal) && rawFieldVal > 0 ? rawFieldVal : 0;
+          baseAmount = Math.round((fixedBase + dynamicPart) * 100) / 100;
+        } else {
+          baseAmount = Math.round(fixedBase * 100) / 100;
+        }
+        serviceFeeAmount = Math.round((flat + (baseAmount * pct) / 100) * 100) / 100;
+        const computedTotal = Math.round((baseAmount + serviceFeeAmount) * 100) / 100;
+        if (computedTotal > 0) {
+          quotedAmount = computedTotal;
+        }
+      }
+
+      const status: ServiceRequestStatus = quotedAmount !== null && quotedAmount > 0 ? 'quoted' : 'submitted';
+
+      const reqItem: ServiceRequestItem = {
+        id,
+        requestCode,
+        serviceId: service.id,
+        serviceTitle: service.title,
+        category: service.category,
+        shopId: shop.id,
+        shopName: shop.settings.shopName,
+        customerPhone: phoneKey,
+        customerName: String(req.body?.customerName || acct?.name || 'Customer').trim().slice(0, 60),
+        formValues: rawValues,
+        attachments,
+        ...(quotedAmount !== null ? { baseAmount, serviceFeeAmount } : {}),
+        quotedAmount,
+        paymentStatus: 'pending',
+        status,
+        createdAt: now,
+        updatedAt: now,
+      };
+      refreshServiceRequestUpi(reqItem, shop.settings);
+
+      store.serviceRequests.unshift(reqItem);
+      linkCustomerPhoneToShop(phoneKey, shop.id);
+      saveStore(store);
+      broadcastEvent('service_request_updated', reqItem);
+
+      res.status(201).json({ request: reqItem });
+    } catch (err) {
+      console.error('Customer service request error:', err);
+      res.status(500).json({ error: 'Unable to submit service request.' });
+    }
+  });
+
+  app.post('/api/customer/service-requests/:id/pay', (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Sign in to pay for your service request.' });
+      return;
+    }
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item || normalizeTenDigitPhone(item.customerPhone) !== phoneKey) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    if (item.paymentStatus === 'paid') {
+      res.json({ request: item, alreadyPaid: true });
+      return;
+    }
+    if (!item.quotedAmount || item.quotedAmount <= 0) {
+      res.status(400).json({ error: 'Service fee has not been finalized by Shop Owner / Admin yet.' });
+      return;
+    }
+
+    const shop = resolveShop(item.shopId);
+    const mode = String(req.body?.mode || 'upi_sandbox');
+    const now = new Date().toISOString();
+
+    if (mode === 'loyalty_points') {
+      if (!shop.settings.loyalty.enabled) {
+        res.status(403).json({ error: 'Loyalty points redemption is disabled for this shop.' });
+        return;
+      }
+      const acct = store.loyaltyAccounts[phoneKey];
+      const available = acct ? Math.max(0, Math.floor(acct.points || 0)) : 0;
+      const required = Math.max(1, Math.ceil(item.quotedAmount * 10));
+      if (!acct || available < required) {
+        res.status(400).json({ error: `Need ${required} points (available ${available}).` });
+        return;
+      }
+      acct.points = available - required;
+      acct.updatedAt = now;
+      item.paymentMethod = 'loyalty_points';
+      item.utrNumber = `PTS-${required}`;
+    } else {
+      if (!shop.settings.payment.sandboxInstantPayEnabled) {
+        res.status(403).json({ error: 'Sandbox payment confirmation is disabled.' });
+        return;
+      }
+      item.paymentMethod = 'upi_sandbox';
+      item.utrNumber = `UPI${Date.now().toString().slice(-8)}`;
+    }
+
+    item.paymentStatus = 'paid';
+    item.paidAt = now;
+    item.status = item.status === 'ready' || item.status === 'completed' ? item.status : 'paid';
+    item.updatedAt = now;
+    refreshServiceRequestUpi(item, shop.settings);
+    saveStore(store);
+    broadcastEvent('service_request_updated', item);
+    res.json({ request: item });
+  });
+
+  app.post('/api/customer/service-requests/:id/gateway/checkout', async (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item || normalizeTenDigitPhone(item.customerPhone) !== phoneKey) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    if (item.paymentStatus === 'paid') {
+      res.json({ alreadyPaid: true, request: item });
+      return;
+    }
+    if (!item.quotedAmount || item.quotedAmount <= 0) {
+      res.status(400).json({ error: 'Service fee has not been finalized yet.' });
+      return;
+    }
+    const shop = resolveShop(item.shopId);
+    const requestedGw = String(req.body?.gateway || shop.settings.payment.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const gateway: PaymentGatewayProvider = ['cashfree', 'razorpay', 'phonepe', 'paytm'].includes(requestedGw)
+      ? requestedGw
+      : 'cashfree';
+    try {
+      const result = await initiateGenericGatewayCheckout({
+        req,
+        shop,
+        gateway,
+        amount: item.quotedAmount,
+        code: item.requestCode,
+        entityId: item.id,
+        returnQuery: `shop=${encodeURIComponent(shop.slug)}&service_req=${encodeURIComponent(item.requestCode)}`,
+        note: `Service ${item.requestCode}: ${item.serviceTitle}`,
+        customerName: item.customerName,
+        customerPhone: item.customerPhone,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result.payload);
+    } catch {
+      res.status(502).json({ error: 'Failed to launch service fee checkout.' });
+    }
+  });
+
+  app.post('/api/customer/service-requests/:id/gateway/verify', async (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item || normalizeTenDigitPhone(item.customerPhone) !== phoneKey) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    if (item.paymentStatus === 'paid') {
+      res.json({ verified: true, alreadyPaid: true, request: item });
+      return;
+    }
+    const shop = resolveShop(item.shopId);
+    const gateway = String(req.body?.gateway || shop.settings.payment.activeGateway || 'cashfree') as PaymentGatewayProvider;
+    const orderId = String(req.body?.orderId || '').trim();
+    try {
+      const verified = await verifyGenericGatewayOrder({ req, shop, gateway, orderId });
+      if (!verified.ok) {
+        res.status(verified.status).json({ verified: false, error: verified.error });
+        return;
+      }
+      const now = new Date().toISOString();
+      item.paymentStatus = 'paid';
+      item.paymentMethod = ['cashfree', 'razorpay', 'phonepe', 'paytm'].includes(gateway) ? gateway : 'upi_qr';
+      item.utrNumber = verified.referenceId.slice(0, 48);
+      item.paidAt = now;
+      item.status = item.status === 'ready' || item.status === 'completed' ? item.status : 'paid';
+      item.updatedAt = now;
+      refreshServiceRequestUpi(item, shop.settings);
+      saveStore(store);
+      broadcastEvent('service_request_updated', item);
+      res.json({ verified: true, request: item });
+    } catch {
+      res.status(502).json({ error: 'Failed to verify service fee payment.' });
+    }
+  });
+
+  app.get('/api/service-requests/:id/attachment/:attId', (req, res) => {
+    const rawToken = extractBearerToken(req) || String(req.query.token || '').trim();
+    const customerPhone = rawToken ? verifyCustomerToken(rawToken) : null;
+    const adminSession = rawToken ? verifySessionToken(rawToken) : null;
+
+    if (!customerPhone && !adminSession) {
+      res.status(401).json({ error: 'Unauthorized download request.' });
+      return;
+    }
+
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    if (adminSession) {
+      if (adminSession.role === 'shop_owner' && item.shopId !== adminSession.shopId) {
+        res.status(403).json({ error: 'Access denied for another shop.' });
+        return;
+      }
+    } else if (customerPhone && normalizeTenDigitPhone(item.customerPhone) !== customerPhone) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const att =
+      item.attachments.find((a) => a.id === req.params.attId) ||
+      (item.resultAttachment && item.resultAttachment.id === req.params.attId ? item.resultAttachment : null);
+    if (!att) {
+      res.status(404).json({ error: 'Attachment not found.' });
+      return;
+    }
+    try {
+      const fullPath = resolveUploadPath(att.storedFilename);
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({ error: 'File no longer exists on server.' });
+        return;
+      }
+      const safeName = att.originalFilename.replace(/["\r\n]/g, '');
+      res.setHeader('Content-Type', att.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      res.sendFile(fullPath);
+    } catch {
+      res.status(400).json({ error: 'Invalid file path.' });
+    }
+  });
+
+  // Admin Services & Form Builder APIs
+  app.get('/api/admin/services', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    const targetShopId = effectiveScope === 'all' ? store.shops[0]?.id || '' : effectiveScope;
+    const targetShop = resolveShop(targetShopId);
+    const list =
+      effectiveScope === 'all'
+        ? store.services
+        : store.services.filter((sv) => sv.shopId === targetShopId);
+    res.json({
+      role: session.role,
+      scope: effectiveScope,
+      serviceAutoFee: targetShop.settings.serviceAutoFee || DEFAULT_SETTINGS.serviceAutoFee,
+      services: list,
+    });
+  });
+
+  app.put('/api/admin/services/auto-fee-config', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const body = req.body as Partial<ServiceAutoFeeSettings> & {
+      shopId?: string;
+      applyToAllShops?: boolean;
+      applyToExistingServices?: boolean;
+      convertDynamicServices?: boolean;
+    };
+
+    const enabled = Boolean(body.enabled);
+    const flatFee = Math.max(0, Math.min(10000, Math.round((Number(body.flatFee || 0) || 0) * 100) / 100));
+    const percentFee = Math.max(0, Math.min(100, Math.round((Number(body.percentFee || 0) || 0) * 100) / 100));
+    const autoApplyToNewServices = body.autoApplyToNewServices !== false;
+
+    let targetShopIds: string[] = [];
+    if (session.role === 'shop_owner' && session.shopId) {
+      targetShopIds = [session.shopId];
+    } else if (body.applyToAllShops) {
+      targetShopIds = store.shops.filter((s) => s.active).map((s) => s.id);
+    } else {
+      const effectiveScope = resolveAuthorizedShopScope(session, String(body.shopId || ''), res);
+      if (!effectiveScope) return;
+      targetShopIds = [effectiveScope === 'all' ? store.shops[0].id : effectiveScope];
+    }
+
+    const nextConfig: ServiceAutoFeeSettings = {
+      enabled,
+      flatFee,
+      percentFee,
+      autoApplyToNewServices,
+    };
+
+    let updatedServicesCount = 0;
+    const now = new Date().toISOString();
+    for (const sid of targetShopIds) {
+      const shop = store.shops.find((s) => s.id === sid);
+      if (shop) {
+        shop.settings.serviceAutoFee = { ...nextConfig };
+      }
+      if (body.applyToExistingServices) {
+        for (const svc of store.services) {
+          if (svc.shopId !== sid) continue;
+          svc.serviceFeeFlat = enabled ? flatFee : 0;
+          svc.serviceFeePercent = enabled ? percentFee : 0;
+          if (enabled && body.convertDynamicServices && svc.pricingMode === 'quote_later') {
+            const numField =
+              svc.fields.find((f) => f.id === 'stamp_value') ||
+              svc.fields.find((f) => f.type === 'number');
+            if (numField) {
+              svc.pricingMode = 'auto_plus_fee';
+              svc.autoFeeSourceFieldId = numField.id;
+            }
+          }
+          svc.updatedAt = now;
+          updatedServicesCount += 1;
+        }
+      }
+    }
+
+    saveStore(store);
+    broadcastEvent('settings_updated', { servicesUpdated: true });
+    res.json({
+      serviceAutoFee: nextConfig,
+      updatedShopsCount: targetShopIds.length,
+      updatedServicesCount,
+    });
+  });
+
+  app.post('/api/admin/services', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const body = req.body as Partial<DigitalServiceItem> & { applyToAllShops?: boolean };
+    const title = String(body.title || '').trim().slice(0, 80);
+    if (!title) {
+      res.status(400).json({ error: 'Service title is required.' });
+      return;
+    }
+    const fields = sanitizeServiceFields(body.fields);
+    if (fields.length === 0) {
+      res.status(400).json({ error: 'Add at least one application form field.' });
+      return;
+    }
+    const category = String(body.category || 'Custom Service').trim().slice(0, 40) || 'Custom Service';
+    const description = String(body.description || '').trim().slice(0, 240);
+    const pricingMode: DigitalServiceItem['pricingMode'] =
+      body.pricingMode === 'fixed' || body.pricingMode === 'auto_plus_fee'
+        ? body.pricingMode
+        : 'quote_later';
+    const basePrice = Math.max(0, Math.min(50000, Math.round((Number(body.basePrice || 0) || 0) * 100) / 100));
+    const hasExplicitFee = body.serviceFeeFlat !== undefined || body.serviceFeePercent !== undefined;
+    const explicitFlat = Math.max(0, Math.min(10000, Math.round((Number(body.serviceFeeFlat || 0) || 0) * 100) / 100));
+    const explicitPercent = Math.max(0, Math.min(100, Math.round((Number(body.serviceFeePercent || 0) || 0) * 100) / 100));
+    const autoFeeSourceFieldId =
+      pricingMode === 'auto_plus_fee' && typeof body.autoFeeSourceFieldId === 'string'
+        ? body.autoFeeSourceFieldId.trim().slice(0, 60) || undefined
+        : undefined;
+    const code =
+      String(body.code || title)
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 10) || `SVC${crypto.randomInt(100, 999)}`;
+    const now = new Date().toISOString();
+
+    let targetShopIds: string[] = [];
+    if (session.role === 'shop_owner' && session.shopId) {
+      targetShopIds = [session.shopId];
+    } else if (body.applyToAllShops) {
+      targetShopIds = store.shops.filter((s) => s.active).map((s) => s.id);
+    } else {
+      const effectiveScope = resolveAuthorizedShopScope(session, String(body.shopId || ''), res);
+      if (!effectiveScope) return;
+      targetShopIds = [effectiveScope === 'all' ? store.shops[0].id : effectiveScope];
+    }
+
+    const created: DigitalServiceItem[] = [];
+    for (const sid of targetShopIds) {
+      const targetShop = store.shops.find((s) => s.id === sid);
+      const shopAutoFee = targetShop?.settings.serviceAutoFee;
+      const shouldInheritShopFee =
+        !hasExplicitFee && shopAutoFee?.enabled && shopAutoFee?.autoApplyToNewServices;
+      const item: DigitalServiceItem = {
+        id: `svc-${sid}-${crypto.randomUUID().slice(0, 8)}`,
+        shopId: sid,
+        code,
+        title,
+        ...(typeof body.titleHi === 'string' && body.titleHi.trim()
+          ? { titleHi: body.titleHi.trim().slice(0, 80) }
+          : {}),
+        category,
+        description,
+        pricingMode,
+        basePrice,
+        serviceFeeFlat: shouldInheritShopFee ? shopAutoFee.flatFee : explicitFlat,
+        serviceFeePercent: shouldInheritShopFee ? shopAutoFee.percentFee : explicitPercent,
+        ...(autoFeeSourceFieldId ? { autoFeeSourceFieldId } : {}),
+        active: body.active !== false,
+        fields,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.services.push(item);
+      created.push(item);
+    }
+    saveStore(store);
+    broadcastEvent('settings_updated', { servicesUpdated: true });
+    res.status(201).json({ service: created[0], createdCount: created.length });
+  });
+
+  app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const svc = store.services.find((sv) => sv.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && svc.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Service belongs to another shop.' });
+      return;
+    }
+    const body = req.body as Partial<DigitalServiceItem>;
+    if (typeof body.title === 'string' && body.title.trim()) svc.title = body.title.trim().slice(0, 80);
+    if (typeof body.titleHi === 'string') svc.titleHi = body.titleHi.trim().slice(0, 80) || undefined;
+    if (typeof body.category === 'string' && body.category.trim()) svc.category = body.category.trim().slice(0, 40);
+    if (typeof body.description === 'string') svc.description = body.description.trim().slice(0, 240);
+    if (body.pricingMode === 'fixed' || body.pricingMode === 'auto_plus_fee' || body.pricingMode === 'quote_later') {
+      svc.pricingMode = body.pricingMode;
+    }
+    if (body.basePrice !== undefined) {
+      svc.basePrice = Math.max(0, Math.min(50000, Math.round((Number(body.basePrice) || 0) * 100) / 100));
+    }
+    if (body.serviceFeeFlat !== undefined) {
+      svc.serviceFeeFlat = Math.max(0, Math.min(10000, Math.round((Number(body.serviceFeeFlat) || 0) * 100) / 100));
+    }
+    if (body.serviceFeePercent !== undefined) {
+      svc.serviceFeePercent = Math.max(0, Math.min(100, Math.round((Number(body.serviceFeePercent) || 0) * 100) / 100));
+    }
+    if (body.autoFeeSourceFieldId !== undefined) {
+      svc.autoFeeSourceFieldId =
+        typeof body.autoFeeSourceFieldId === 'string' && body.autoFeeSourceFieldId.trim()
+          ? body.autoFeeSourceFieldId.trim().slice(0, 60)
+          : undefined;
+    }
+    if (body.active !== undefined) svc.active = Boolean(body.active);
+    if (Array.isArray(body.fields)) {
+      const sanitized = sanitizeServiceFields(body.fields);
+      if (sanitized.length === 0) {
+        res.status(400).json({ error: 'Service form format must keep at least 1 field.' });
+        return;
+      }
+      svc.fields = sanitized;
+    }
+    svc.updatedAt = new Date().toISOString();
+    saveStore(store);
+    broadcastEvent('settings_updated', { shopId: svc.shopId, servicesUpdated: true });
+    res.json({ service: svc });
+  });
+
+  app.delete('/api/admin/services/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const idx = store.services.findIndex((sv) => sv.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    const svc = store.services[idx];
+    if (session.role === 'shop_owner' && svc.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Service belongs to another shop.' });
+      return;
+    }
+    store.services.splice(idx, 1);
+    saveStore(store);
+    broadcastEvent('settings_updated', { shopId: svc.shopId, servicesUpdated: true });
+    res.json({ ok: true });
+  });
+
+  // Admin Service Requests Queue, Pricing Decision, Result Upload & Free Print
+  app.get('/api/admin/service-requests', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    const list =
+      effectiveScope === 'all'
+        ? store.serviceRequests
+        : store.serviceRequests.filter((r) => r.shopId === effectiveScope);
+    res.json({ role: session.role, scope: effectiveScope, requests: list });
+  });
+
+  app.patch('/api/admin/service-requests/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && item.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied. Request belongs to another shop.' });
+      return;
+    }
+
+    const shop = resolveShop(item.shopId);
+    const allowedStatuses: ServiceRequestStatus[] = [
+      'submitted',
+      'quoted',
+      'payment_pending',
+      'paid',
+      'processing',
+      'ready',
+      'completed',
+      'rejected',
+    ];
+    if (req.body?.quotedAmount !== undefined && req.body.quotedAmount !== null && req.body.quotedAmount !== '') {
+      const q = Number(req.body.quotedAmount);
+      if (!Number.isFinite(q) || q < 0 || q > 100000) {
+        res.status(400).json({ error: 'Quoted amount must be between ₹0 and ₹100,000.' });
+        return;
+      }
+      item.quotedAmount = Math.round(q * 100) / 100;
+      if (typeof req.body?.baseAmount === 'number' && Number.isFinite(req.body.baseAmount) && req.body.baseAmount >= 0) {
+        item.baseAmount = Math.round(req.body.baseAmount * 100) / 100;
+      }
+      if (typeof req.body?.serviceFeeAmount === 'number' && Number.isFinite(req.body.serviceFeeAmount) && req.body.serviceFeeAmount >= 0) {
+        item.serviceFeeAmount = Math.round(req.body.serviceFeeAmount * 100) / 100;
+      }
+      if (item.status === 'submitted' && item.quotedAmount > 0) {
+        item.status = 'quoted';
+      }
+    }
+    if (typeof req.body?.status === 'string' && allowedStatuses.includes(req.body.status as ServiceRequestStatus)) {
+      item.status = req.body.status as ServiceRequestStatus;
+    }
+    if (typeof req.body?.adminNote === 'string') {
+      item.adminNote = req.body.adminNote.trim().slice(0, 300);
+    }
+    if (req.body?.markPaid === true && item.paymentStatus !== 'paid') {
+      item.paymentStatus = 'paid';
+      item.paymentMethod = 'cash_counter';
+      item.utrNumber = `CASH-${Date.now().toString().slice(-6)}`;
+      item.paidAt = new Date().toISOString();
+      if (item.status === 'submitted' || item.status === 'quoted' || item.status === 'payment_pending') {
+        item.status = 'paid';
+      }
+    }
+    item.updatedAt = new Date().toISOString();
+    refreshServiceRequestUpi(item, shop.settings);
+    saveStore(store);
+    broadcastEvent('service_request_updated', item);
+    res.json({ request: item });
+  });
+
+  app.post('/api/admin/service-requests/:id/result', requireAdmin, upload.single('file'), async (req, res) => {
+    try {
+      const session = getAdminSession(req);
+      const item = store.serviceRequests.find((r) => r.id === req.params.id);
+      if (!item) {
+        res.status(404).json({ error: 'Service request not found.' });
+        return;
+      }
+      if (session.role === 'shop_owner' && item.shopId !== session.shopId) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+      const shop = resolveShop(item.shopId);
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Select the prepared certificate/e-Stamp/document file.' });
+        return;
+      }
+      const originalFilename = path.basename(file.originalname || `${item.requestCode}.pdf`);
+      const ext = path.extname(originalFilename).toLowerCase() || '.pdf';
+      const storedFilename = `${crypto.randomUUID()}${ext}`;
+      fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
+
+      item.resultAttachment = {
+        id: crypto.randomUUID(),
+        fieldId: 'result',
+        fieldLabel: 'Final Output',
+        originalFilename,
+        storedFilename,
+        mimeType: file.mimetype || 'application/pdf',
+        sizeBytes: file.size,
+      };
+      if (item.status !== 'completed') item.status = 'ready';
+      const now = new Date().toISOString();
+      item.updatedAt = now;
+
+      let createdPrintJob: PrintJob | undefined;
+      if (String(req.body?.sendToPrint || 'false') === 'true') {
+        const printFilename = `${crypto.randomUUID()}${ext}`;
+        fs.writeFileSync(resolveUploadPath(printFilename), file.buffer);
+        const pages = await detectPageCount(file.buffer, ext);
+        const colorMode: ColorMode = req.body?.colorMode === 'bw' ? 'bw' : 'color';
+        const options: PrintOptions = {
+          colorMode,
+          paperSize: 'A4',
+          sides: 'single',
+          copies: 1,
+          pageRange: 'all',
+          orientation: 'auto',
+        };
+        const jId = crypto.randomUUID();
+        const jCode = generateJobCode();
+        createdPrintJob = {
+          id: jId,
+          shopId: shop.id,
+          shopName: shop.settings.shopName,
+          code: jCode,
+          pin: generatePin(),
+          source: 'web_upload',
+          customerName: item.customerName,
+          customerPhone: item.customerPhone,
+          originalFilename,
+          storedFilename: printFilename,
+          mimeType: file.mimetype || 'application/pdf',
+          fileExtension: ext,
+          fileSizeBytes: file.size,
+          detectedPages: pages,
+          printablePages: pages,
+          options,
+          pricingBreakdown: {
+            unitRate: 0,
+            multiplier: 1,
+            duplexDiscount: 0,
+            subtotal: 0,
+            totalAmount: 0,
+            currency: 'INR',
+          },
+          paymentStatus: 'paid',
+          paymentMethod: 'admin_free',
+          utrNumber: item.requestCode,
+          upiUri: '',
+          printStatus: 'queued',
+          assignedPrinter: pickAssignedPrinter(options, shop.settings, file.mimetype, ext),
+          createdAt: now,
+          paidAt: now,
+          notes: `Service Print ${item.requestCode}: ${item.serviceTitle}`,
+          loyaltyPointsEarned: 0,
+          loyaltyAwarded: true,
+        };
+        store.jobs.unshift(createdPrintJob);
+        item.linkedPrintJobId = createdPrintJob.id;
+        broadcastEvent('job_created', sanitizeJobForPublic(createdPrintJob));
+        triggerAutoPrintPipeline(createdPrintJob.id);
+      }
+
+      saveStore(store);
+      broadcastEvent('service_request_updated', item);
+      res.json({ request: item, printJob: createdPrintJob });
+    } catch (err) {
+      console.error('Upload service result error:', err);
+      res.status(500).json({ error: 'Unable to save result file.' });
+    }
+  });
+
+  app.delete('/api/admin/service-requests/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const idx = store.serviceRequests.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Service request not found.' });
+      return;
+    }
+    const item = store.serviceRequests[idx];
+    if (session.role === 'shop_owner' && item.shopId !== session.shopId) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    store.serviceRequests.splice(idx, 1);
+    for (const att of [...item.attachments, ...(item.resultAttachment ? [item.resultAttachment] : [])]) {
+      try {
+        const p = resolveUploadPath(att.storedFilename);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  // Public Portal Horizontal Marquee Announcements (Main Admin Global or Shop Owner Scoped)
+  app.get('/api/admin/announcements', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    const list =
+      session.role === 'super_admin'
+        ? effectiveScope === 'all'
+          ? store.announcements
+          : store.announcements.filter((a) => a.scope === 'global' || a.shopId === effectiveScope)
+        : store.announcements.filter((a) => a.shopId === session.shopId || a.scope === 'global');
+    res.json({
+      role: session.role,
+      announcements: [...list].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+    });
+  });
+
+  function normalizeAnnouncementLinkUrl(raw: unknown): { valid: boolean; value?: string } {
+    if (raw === undefined || raw === null) return { valid: true, value: undefined };
+    const trimmed = String(raw).trim().slice(0, 500);
+    if (!trimmed) return { valid: true, value: undefined };
+    if (/^(javascript|data|vbscript|file):/i.test(trimmed) || trimmed.startsWith('//')) {
+      return { valid: false };
+    }
+    if (trimmed.startsWith('/')) {
+      return { valid: true, value: trimmed };
+    }
+    const candidate = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed)
+        ? `https://${trimmed}`
+        : '';
+    if (!candidate) return { valid: false };
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { valid: false };
+      }
+      return { valid: true, value: parsed.toString() };
+    } catch {
+      return { valid: false };
+    }
+  }
+
+  app.post('/api/admin/announcements', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const text = String(req.body?.text || '').trim().slice(0, 220);
+    if (!text) {
+      res.status(400).json({ error: 'Announcement text is required.' });
+      return;
+    }
+    const linkCheck = normalizeAnnouncementLinkUrl(req.body?.linkUrl);
+    if (!linkCheck.valid) {
+      res.status(400).json({ error: 'Link URL must start with https://, http://, or /' });
+      return;
+    }
+    const linkLabel =
+      linkCheck.value && typeof req.body?.linkLabel === 'string' && req.body.linkLabel.trim()
+        ? req.body.linkLabel.trim().slice(0, 40)
+        : undefined;
+
+    const toneRaw = String(req.body?.tone || 'info');
+    const tone: AnnouncementTone = toneRaw === 'urgent' || toneRaw === 'offer' ? toneRaw : 'info';
+
+    let scope: 'global' | 'shop' = 'shop';
+    let shopId = session.shopId || store.shops[0].id;
+    if (session.role === 'super_admin') {
+      if (req.body?.scope === 'global' || req.body?.shopId === 'global' || req.body?.shopId === 'all') {
+        scope = 'global';
+        shopId = 'global';
+      } else {
+        const resolved = resolveShop(String(req.body?.shopId || ''));
+        scope = 'shop';
+        shopId = resolved.id;
+      }
+    }
+
+    const item: AnnouncementItem = {
+      id: `ann-${crypto.randomUUID().slice(0, 8)}`,
+      shopId,
+      scope,
+      text,
+      ...(linkCheck.value ? { linkUrl: linkCheck.value } : {}),
+      ...(linkLabel ? { linkLabel } : {}),
+      tone,
+      active: req.body?.active !== false,
+      createdAt: new Date().toISOString(),
+    };
+    store.announcements.unshift(item);
+    saveStore(store);
+    broadcastEvent('settings_updated', { announcementsUpdated: true });
+    res.status(201).json({ announcement: item });
+  });
+
+  app.patch('/api/admin/announcements/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const item = store.announcements.find((a) => a.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    if (session.role === 'shop_owner' && (item.scope === 'global' || item.shopId !== session.shopId)) {
+      res.status(403).json({ error: 'Access denied. Only Main Admin can modify global or other shop notices.' });
+      return;
+    }
+    if (typeof req.body?.text === 'string' && req.body.text.trim()) {
+      item.text = req.body.text.trim().slice(0, 220);
+    }
+    if (req.body?.linkUrl !== undefined) {
+      const linkCheck = normalizeAnnouncementLinkUrl(req.body.linkUrl);
+      if (!linkCheck.valid) {
+        res.status(400).json({ error: 'Link URL must start with https://, http://, or /' });
+        return;
+      }
+      if (linkCheck.value) {
+        item.linkUrl = linkCheck.value;
+      } else {
+        delete item.linkUrl;
+        delete item.linkLabel;
+      }
+    }
+    if (req.body?.linkLabel !== undefined) {
+      const cleanedLabel = String(req.body.linkLabel || '').trim().slice(0, 40);
+      if (cleanedLabel && item.linkUrl) {
+        item.linkLabel = cleanedLabel;
+      } else {
+        delete item.linkLabel;
+      }
+    }
+    if (req.body?.tone === 'info' || req.body?.tone === 'urgent' || req.body?.tone === 'offer') {
+      item.tone = req.body.tone;
+    }
+    if (req.body?.active !== undefined) {
+      item.active = Boolean(req.body.active);
+    }
+    item.updatedAt = new Date().toISOString();
+    saveStore(store);
+    broadcastEvent('settings_updated', { announcementsUpdated: true });
+    res.json({ announcement: item });
+  });
+
+  app.delete('/api/admin/announcements/:id', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const idx = store.announcements.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const item = store.announcements[idx];
+    if (session.role === 'shop_owner' && (item.scope === 'global' || item.shopId !== session.shopId)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    store.announcements.splice(idx, 1);
+    saveStore(store);
+    broadcastEvent('settings_updated', { announcementsUpdated: true });
+    res.json({ ok: true });
   });
 
   const httpServer = http.createServer(app);
