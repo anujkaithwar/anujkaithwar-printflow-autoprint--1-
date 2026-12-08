@@ -54,34 +54,44 @@ interface ComputedRouteLike {
 
 const INDIA_DEFAULT_CENTER = { lat: 26.8467, lng: 80.9462 };
 
-export function computeHaversineKm(
-  a?: { lat: number; lng: number } | null,
-  b?: { lat: number; lng: number } | null
-): number | null {
-  if (!a || !b) return null;
-  if (
-    !Number.isFinite(a.lat) ||
-    !Number.isFinite(a.lng) ||
-    !Number.isFinite(b.lat) ||
-    !Number.isFinite(b.lng)
-  ) {
+export function toValidLatLng(
+  pt?: { lat?: unknown; lng?: unknown } | null
+): { lat: number; lng: number } | null {
+  if (!pt || pt.lat === null || pt.lat === undefined || pt.lng === null || pt.lng === undefined) {
     return null;
   }
+  if (typeof pt.lat === 'string' && pt.lat.trim() === '') return null;
+  if (typeof pt.lng === 'string' && pt.lng.trim() === '') return null;
+  const lat = typeof pt.lat === 'number' ? pt.lat : Number(pt.lat);
+  const lng = typeof pt.lng === 'number' ? pt.lng : Number(pt.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat, lng };
+}
+
+export function computeHaversineKm(
+  a?: { lat?: unknown; lng?: unknown } | null,
+  b?: { lat?: unknown; lng?: unknown } | null
+): number | null {
+  const va = toValidLatLng(a);
+  const vb = toValidLatLng(b);
+  if (!va || !vb) return null;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const r = 6371;
-  const dLat = toRad(b.lat - a.lat);
-  const dLng = toRad(b.lng - a.lng);
+  const dLat = toRad(vb.lat - va.lat);
+  const dLng = toRad(vb.lng - va.lng);
   const sinDLat = Math.sin(dLat / 2);
   const sinDLng = Math.sin(dLng / 2);
   const h =
     sinDLat * sinDLat +
-    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinDLng * sinDLng;
+    Math.cos(toRad(va.lat)) * Math.cos(toRad(vb.lat)) * sinDLng * sinDLng;
   return r * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
-function serializeLatLngKey(pt?: { lat: number; lng: number } | null): string {
-  if (!pt || !Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) return '';
-  return `${pt.lat.toFixed(5)},${pt.lng.toFixed(5)}`;
+function serializeLatLngKey(pt?: { lat?: unknown; lng?: unknown } | null): string {
+  const v = toValidLatLng(pt);
+  if (!v) return '';
+  return `${v.lat.toFixed(5)},${v.lng.toFixed(5)}`;
 }
 
 function isQuotaErrorLike(err: unknown): boolean {
@@ -344,15 +354,25 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
-  const activePickerPoint = pickerLocation || customerLocation || shopLocation || null;
-  const routeOrigin = riderLocation || shopLocation || null;
-  const routeDest = customerLocation || null;
+  const shopCoords = toValidLatLng(shopLocation);
+  const customerCoords = toValidLatLng(customerLocation);
+  const riderCoords = toValidLatLng(riderLocation);
+  const pickerCoords = toValidLatLng(pickerLocation);
+
+  const validShopLoc = shopCoords ? { ...shopLocation, ...shopCoords } : null;
+  const validCustomerLoc = customerCoords ? { ...customerLocation, ...customerCoords } : null;
+  const validRiderLoc = riderCoords ? { ...riderLocation, ...riderCoords } : null;
+
+  const activePickerPoint = pickerCoords || customerCoords || shopCoords || null;
+  const validFallbackPin = pickerCoords || customerCoords || null;
+  const routeOrigin = riderCoords || shopCoords || null;
+  const routeDest = customerCoords || null;
   const haversineKm = computeHaversineKm(routeOrigin, routeDest);
 
   const initialCenter =
     (mode === 'picker'
       ? activePickerPoint
-      : riderLocation || customerLocation || shopLocation) || INDIA_DEFAULT_CENTER;
+      : riderCoords || customerCoords || shopCoords) || INDIA_DEFAULT_CENTER;
 
   async function reverseGeocodeAndEmit(lat: number, lng: number) {
     setMapNotice('');
@@ -568,24 +588,24 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
 
               {mode === 'tracker' && (
                 <>
-                  {shopLocation && (
+                  {validShopLoc && (
                     <MarkerWithTooltip
-                      position={{ lat: shopLocation.lat, lng: shopLocation.lng }}
+                      position={{ lat: validShopLoc.lat, lng: validShopLoc.lng }}
                       title={lang === 'hi' ? 'प्रिंट शॉप' : 'Print Shop'}
-                      infoText={shopLocation.address || 'Dispatch Origin'}
+                      infoText={validShopLoc.address || 'Dispatch Origin'}
                       background="#2563eb"
                       borderColor="#1d4ed8"
                       glyphText="S"
                       scale={1.0}
                     />
                   )}
-                  {customerLocation && (
+                  {validCustomerLoc && (
                     <MarkerWithTooltip
-                      position={{ lat: customerLocation.lat, lng: customerLocation.lng }}
+                      position={{ lat: validCustomerLoc.lat, lng: validCustomerLoc.lng }}
                       title={lang === 'hi' ? 'डिलीवरी पता' : 'Customer Delivery Pin'}
                       infoText={
-                        customerLocation.address ||
-                        `${customerLocation.lat.toFixed(4)}, ${customerLocation.lng.toFixed(4)}`
+                        validCustomerLoc.address ||
+                        `${validCustomerLoc.lat.toFixed(4)}, ${validCustomerLoc.lng.toFixed(4)}`
                       }
                       background="#059669"
                       borderColor="#047857"
@@ -593,15 +613,15 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
                       scale={1.1}
                     />
                   )}
-                  {riderLocation && (
+                  {validRiderLoc && (
                     <>
-                      <ViewportRecenter target={riderLocation} />
+                      <ViewportRecenter target={validRiderLoc} />
                       <MarkerWithTooltip
-                        position={{ lat: riderLocation.lat, lng: riderLocation.lng }}
+                        position={{ lat: validRiderLoc.lat, lng: validRiderLoc.lng }}
                         title={lang === 'hi' ? 'लाइव डिलीवरी राइडर' : 'Live Delivery Rider'}
                         infoText={
-                          riderLocation.updatedAt
-                            ? `Updated ${new Date(riderLocation.updatedAt).toLocaleTimeString()}`
+                          validRiderLoc.updatedAt
+                            ? `Updated ${new Date(validRiderLoc.updatedAt).toLocaleTimeString()}`
                             : 'Live GPS'
                         }
                         background="#d97706"
@@ -660,25 +680,26 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
               </span>
             )}
           </div>
-          {shopLocation && (
+          {(validShopLoc || shopLocation?.address) && (
             <p className="text-[11px] text-slate-600">
               <strong>{lang === 'hi' ? 'शॉप:' : 'Shop:'}</strong>{' '}
-              {shopLocation.address || `${shopLocation.lat.toFixed(4)}, ${shopLocation.lng.toFixed(4)}`}
+              {validShopLoc
+                ? validShopLoc.address || `${validShopLoc.lat.toFixed(4)}, ${validShopLoc.lng.toFixed(4)}`
+                : shopLocation?.address}
             </p>
           )}
-          {(pickerLocation || customerLocation) && (
+          {validFallbackPin && (
             <p className="text-[11px] text-slate-600 font-mono">
               <strong>{lang === 'hi' ? 'पिन:' : 'Pin:'}</strong>{' '}
-              {(pickerLocation || customerLocation)!.lat.toFixed(5)},{' '}
-              {(pickerLocation || customerLocation)!.lng.toFixed(5)}
+              {validFallbackPin.lat.toFixed(5)}, {validFallbackPin.lng.toFixed(5)}
             </p>
           )}
-          {riderLocation && (
+          {validRiderLoc && (
             <p className="text-[11px] text-amber-800 font-mono">
               <strong>{lang === 'hi' ? 'राइडर GPS:' : 'Rider GPS:'}</strong>{' '}
-              {riderLocation.lat.toFixed(5)}, {riderLocation.lng.toFixed(5)}
-              {riderLocation.updatedAt
-                ? ` · ${new Date(riderLocation.updatedAt).toLocaleTimeString()}`
+              {validRiderLoc.lat.toFixed(5)}, {validRiderLoc.lng.toFixed(5)}
+              {validRiderLoc.updatedAt
+                ? ` · ${new Date(validRiderLoc.updatedAt).toLocaleTimeString()}`
                 : ''}
             </p>
           )}
@@ -689,9 +710,9 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
         <div className="flex flex-wrap items-center gap-3">
           {mode === 'tracker' ? (
             <>
-              {shopLocation && <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-blue-600" />Shop</span>}
-              {customerLocation && <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-600" />Customer</span>}
-              {riderLocation && <span className="inline-flex items-center gap-1 font-semibold text-amber-700"><span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse" />Rider Live</span>}
+              {validShopLoc && <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-blue-600" />Shop</span>}
+              {validCustomerLoc && <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-600" />Customer</span>}
+              {validRiderLoc && <span className="inline-flex items-center gap-1 font-semibold text-amber-700"><span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse" />Rider Live</span>}
             </>
           ) : (
             <span>

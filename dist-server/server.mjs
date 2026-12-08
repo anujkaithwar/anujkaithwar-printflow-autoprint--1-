@@ -353,6 +353,10 @@ var DEFAULT_SETTINGS = {
     duplexDiscountPercent: 10,
     a3Multiplier: 2,
     photo4x6Rate: 25,
+    photoPerUnitRate: 5,
+    paper80GsmExtra: 1,
+    paper100GsmExtra: 3,
+    paperGlossyExtra: 15,
     minOrderAmount: 5
   },
   payment: {
@@ -361,6 +365,8 @@ var DEFAULT_SETTINGS = {
     upiQrEnabled: true,
     commissionPercent: 0,
     autoPrintOnPayment: true,
+    requirePhotoAdminApproval: true,
+    requireCustomerPhone: false,
     sandboxInstantPayEnabled: true,
     activeGateway: "upi_qr",
     gatewayEnvironment: "sandbox",
@@ -461,6 +467,8 @@ function mergeSettings(raw) {
     payment: {
       ...DEFAULT_SETTINGS.payment,
       ...rawPayment,
+      requirePhotoAdminApproval: rawPayment.requirePhotoAdminApproval !== false,
+      requireCustomerPhone: Boolean(rawPayment.requireCustomerPhone),
       cashfree: { ...DEFAULT_SETTINGS.payment.cashfree, ...rawPayment.cashfree || {} },
       razorpay: { ...DEFAULT_SETTINGS.payment.razorpay, ...rawPayment.razorpay || {} },
       phonepe: { ...DEFAULT_SETTINGS.payment.phonepe, ...rawPayment.phonepe || {} },
@@ -546,6 +554,8 @@ function buildPublicPaymentConfig(settings) {
     upiPayeeName: p.upiPayeeName,
     upiQrEnabled: p.upiQrEnabled !== false,
     autoPrintOnPayment: p.autoPrintOnPayment,
+    requirePhotoAdminApproval: p.requirePhotoAdminApproval !== false,
+    requireCustomerPhone: Boolean(p.requireCustomerPhone),
     sandboxInstantPayEnabled: p.sandboxInstantPayEnabled,
     activeGateway: p.activeGateway || "upi_qr",
     gatewayEnvironment: p.gatewayEnvironment || "sandbox",
@@ -1136,11 +1146,57 @@ function upsertCustomerSavedAddress(phoneKey, addr) {
   }
   acct.savedAddresses = list.slice(0, 8);
 }
+function sanitizeResumeData(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw;
+  const fullName = String(r.fullName || "").trim().slice(0, 100);
+  if (fullName.length < 1) return null;
+  const tpl = r.template === "modern" || r.template === "compact" ? r.template : "classic";
+  const rawPhoto = typeof r.photoDataUrl === "string" && r.photoDataUrl.startsWith("data:image/") && r.photoDataUrl.length <= 75e4 ? r.photoDataUrl : void 0;
+  const education = Array.isArray(r.education) ? r.education.slice(0, 10).map((ed) => {
+    const e = ed && typeof ed === "object" ? ed : {};
+    return {
+      id: typeof e.id === "string" && e.id.trim() ? e.id.trim().slice(0, 48) : crypto.randomUUID(),
+      degree: String(e.degree || "").trim().slice(0, 120),
+      institution: String(e.institution || "").trim().slice(0, 140),
+      year: String(e.year || "").trim().slice(0, 40),
+      ...e.score ? { score: String(e.score).trim().slice(0, 40) } : {}
+    };
+  }) : [];
+  const experience = Array.isArray(r.experience) ? r.experience.slice(0, 12).map((ex) => {
+    const x = ex && typeof ex === "object" ? ex : {};
+    return {
+      id: typeof x.id === "string" && x.id.trim() ? x.id.trim().slice(0, 48) : crypto.randomUUID(),
+      role: String(x.role || "").trim().slice(0, 120),
+      organization: String(x.organization || "").trim().slice(0, 140),
+      duration: String(x.duration || "").trim().slice(0, 60),
+      details: String(x.details || "").trim().slice(0, 800)
+    };
+  }) : [];
+  return {
+    template: tpl,
+    fullName,
+    headline: String(r.headline || "").trim().slice(0, 120),
+    email: String(r.email || "").trim().slice(0, 120),
+    phone: String(r.phone || "").trim().slice(0, 30),
+    address: String(r.address || "").trim().slice(0, 220),
+    ...r.linkedinOrWebsite ? { linkedinOrWebsite: String(r.linkedinOrWebsite).trim().slice(0, 160) } : {},
+    ...rawPhoto ? { photoDataUrl: rawPhoto } : {},
+    summary: String(r.summary || "").trim().slice(0, 1200),
+    education,
+    experience,
+    skills: String(r.skills || "").trim().slice(0, 600),
+    languages: String(r.languages || "").trim().slice(0, 300),
+    certifications: String(r.certifications || "").trim().slice(0, 600),
+    ...r.declaration ? { declaration: String(r.declaration).trim().slice(0, 500) } : {}
+  };
+}
 function buildCustomerAuthPayload(phoneKey) {
   const acct = store.customerAccounts[phoneKey];
   if (!acct) return null;
   const loy = store.loyaltyAccounts[phoneKey];
   const recentJobs = store.jobs.filter((j) => normalizePhoneKey(j.customerPhone) === phoneKey).slice(0, 15).map(sanitizeJobForPublic);
+  const serviceRequests = store.serviceRequests.filter((r) => normalizeTenDigitPhone(r.customerPhone) === phoneKey).slice(0, 40);
   return {
     customer: {
       phone: acct.phone,
@@ -1148,6 +1204,8 @@ function buildCustomerAuthPayload(phoneKey) {
       loyaltyPoints: loy?.points || 0,
       totalJobsCompleted: loy?.totalJobsCompleted || 0,
       savedAddresses: Array.isArray(acct.savedAddresses) ? acct.savedAddresses : [],
+      resumes: Array.isArray(acct.resumes) ? acct.resumes : [],
+      serviceRequests,
       createdAt: acct.createdAt
     },
     recentJobs
@@ -1270,9 +1328,66 @@ async function ensurePdfSubsetForJob(job) {
     return { filePath: originalPath, sliced: false };
   }
 }
+function normalizePaperType(raw) {
+  if (raw === "gsm_80" || raw === "gsm_100" || raw === "glossy") return raw;
+  return "normal";
+}
+function getPaperExtraRate(paperType, pricing) {
+  if (paperType === "gsm_80") return Math.max(0, Number(pricing.paper80GsmExtra ?? 1) || 0);
+  if (paperType === "gsm_100") return Math.max(0, Number(pricing.paper100GsmExtra ?? 3) || 0);
+  if (paperType === "glossy") return Math.max(0, Number(pricing.paperGlossyExtra ?? 15) || 0);
+  return 0;
+}
+function resolvePrinterProfile(options, mimeType, fileExtension) {
+  const ext = (fileExtension || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
+  const paperType = normalizePaperType(options.paperType);
+  const isHighPhoto = paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
+  if (isHighPhoto) return "high_photo_glossy";
+  if (options.colorMode === "color") return "standard_color";
+  return "standard_bw";
+}
+function isPhotoPrintApprovalNeeded(options, settings, mimeType, fileExtension) {
+  if (settings.payment?.requirePhotoAdminApproval === false) return false;
+  const ext = (fileExtension || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
+  const paperType = normalizePaperType(options.paperType);
+  return paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
+}
 function computePricing(printablePages, options, settings, fulfillmentMode = "pickup") {
   const { pricing } = settings;
   const copies = Math.max(1, Math.min(200, Math.floor(options.copies || 1)));
+  const paperType = normalizePaperType(options.paperType);
+  const paperExtraRate = getPaperExtraRate(paperType, pricing);
+  const physicalSheets = options.sides === "double" ? Math.ceil(printablePages * copies / 2) : printablePages * copies;
+  const paperSurcharge = Math.round(physicalSheets * paperExtraRate * 100) / 100;
+  const deliveryCharge = fulfillmentMode === "delivery" && settings.delivery?.enabled ? Math.max(0, Math.round(Number(settings.delivery.deliveryCharge || 0) * 100) / 100) : 0;
+  const rawPhotoCount = Math.max(0, Math.min(500, Math.floor(Number(options.photoCount || 0) || 0)));
+  if (options.isPhotoSheet && rawPhotoCount > 0) {
+    const photoUnitRate = Math.max(0.5, Number(pricing.photoPerUnitRate ?? 5) || 5);
+    const totalPhotos = rawPhotoCount * copies;
+    const photoCharge = Math.round(totalPhotos * photoUnitRate * 100) / 100;
+    const subtotal2 = Math.round((photoCharge + paperSurcharge) * 100) / 100;
+    const printTotal2 = Math.max(pricing.minOrderAmount, subtotal2);
+    const totalAmount2 = Math.round((printTotal2 + deliveryCharge) * 100) / 100;
+    return {
+      unitRate: photoUnitRate,
+      multiplier: 1,
+      duplexDiscount: 0,
+      paperType,
+      paperExtraRate,
+      paperSurcharge,
+      photoCount: totalPhotos,
+      photoUnitRate,
+      photoCharge,
+      ...deliveryCharge > 0 ? { deliveryCharge } : {},
+      subtotal: subtotal2,
+      totalAmount: totalAmount2,
+      currency: "INR"
+    };
+  }
   let unitRate = options.colorMode === "color" ? pricing.colorPerPage : pricing.bwPerPage;
   let multiplier = 1;
   if (options.paperSize === "Photo_4x6") {
@@ -1284,16 +1399,22 @@ function computePricing(printablePages, options, settings, fulfillmentMode = "pi
   }
   const rawPerSheet = unitRate * multiplier;
   const duplexDiscountRate = options.sides === "double" && printablePages * copies >= 2 ? pricing.duplexDiscountPercent / 100 : 0;
-  const subtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
-  const discountAmount = Math.round(subtotal * duplexDiscountRate * 100) / 100;
-  const afterDiscount = Math.max(0, subtotal - discountAmount);
-  const printTotal = Math.max(pricing.minOrderAmount, Math.round(afterDiscount * 100) / 100);
-  const deliveryCharge = fulfillmentMode === "delivery" && settings.delivery?.enabled ? Math.max(0, Math.round(Number(settings.delivery.deliveryCharge || 0) * 100) / 100) : 0;
+  const baseSubtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
+  const discountAmount = Math.round(baseSubtotal * duplexDiscountRate * 100) / 100;
+  const afterDiscount = Math.max(0, baseSubtotal - discountAmount);
+  const subtotal = Math.round((baseSubtotal + paperSurcharge) * 100) / 100;
+  const printTotal = Math.max(
+    pricing.minOrderAmount,
+    Math.round((afterDiscount + paperSurcharge) * 100) / 100
+  );
   const totalAmount = Math.round((printTotal + deliveryCharge) * 100) / 100;
   return {
     unitRate,
     multiplier,
     duplexDiscount: discountAmount,
+    paperType,
+    paperExtraRate,
+    paperSurcharge,
     ...deliveryCharge > 0 ? { deliveryCharge } : {},
     subtotal,
     totalAmount,
@@ -1301,6 +1422,9 @@ function computePricing(printablePages, options, settings, fulfillmentMode = "pi
   };
 }
 function canDispatchOrPrintJob(job) {
+  if (job.photoApprovalStatus === "pending_approval" || job.photoApprovalStatus === "rejected") {
+    return false;
+  }
   return job.paymentStatus === "paid" || job.paymentMethod === "cod";
 }
 function ensureDeliveryOrderInitialized(job, shop, note) {
@@ -1351,7 +1475,8 @@ function pickAssignedPrinter(options, settings, mimeType, fileExtension) {
   const ext = (fileExtension || "").toLowerCase();
   const mime = (mimeType || "").toLowerCase();
   const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
-  if (options.paperSize === "Photo_4x6" || isImagePhoto && options.colorMode === "color") {
+  const paperType = normalizePaperType(options.paperType);
+  if (paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color") {
     return settings.printers.photoPrinterName || settings.printers.colorPrinterName;
   }
   return options.colorMode === "color" ? settings.printers.colorPrinterName : settings.printers.bwPrinterName;
@@ -1425,6 +1550,22 @@ function buildIppPrintJobPayload(params) {
   const header = Buffer.from([2, 0, 0, 2, 0, 0, 0, 1]);
   const copiesBuf = Buffer.alloc(4);
   copiesBuf.writeInt32BE(Math.max(1, Math.min(200, params.copies)), 0);
+  const profileAttrs = [];
+  if (params.includeProfileAttrs !== false && params.printerProfile) {
+    const qualityVal = Buffer.alloc(4);
+    qualityVal.writeInt32BE(params.printerProfile === "high_photo_glossy" ? 5 : 4, 0);
+    profileAttrs.push(buildIppAttribute(35, "print-quality", qualityVal));
+    if (params.printerProfile === "high_photo_glossy") {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "photographic-glossy"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
+    } else if (params.printerProfile === "standard_color") {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
+    } else {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "monochrome"));
+    }
+  }
   return Buffer.concat([
     header,
     Buffer.from([1]),
@@ -1439,6 +1580,7 @@ function buildIppPrintJobPayload(params) {
     // job-attributes-tag
     buildIppAttribute(33, "copies", copiesBuf),
     buildIppAttribute(68, "sides", params.duplex ? "two-sided-long-edge" : "one-sided"),
+    ...profileAttrs,
     Buffer.from([3]),
     // end-of-attributes-tag
     params.fileBuffer
@@ -1521,13 +1663,15 @@ async function dispatchToNetworkPrinter(params) {
     };
   }
   const docFmt = resolveDocumentMimeForIpp(params.mimeType, params.fileExtension);
-  const sendIpp = async (fmt) => {
+  const sendIpp = async (fmt, includeProfileAttrs = true) => {
     const ippBody = buildIppPrintJobPayload({
       printerUri: ippUri,
       jobName: params.jobName,
       documentFormat: fmt,
       copies: params.copies,
       duplex: params.duplex,
+      printerProfile: params.printerProfile,
+      includeProfileAttrs,
       fileBuffer: params.fileBuffer
     });
     const resp = await fetch(targetHttpUrl, {
@@ -1541,9 +1685,17 @@ async function dispatchToNetworkPrinter(params) {
     return { httpOk: resp.ok, httpStatus: resp.status, ippStatus };
   };
   try {
-    let res = await sendIpp(docFmt);
+    let includeProfile = true;
+    let res = await sendIpp(docFmt, includeProfile);
+    if (res.ippStatus === 1035) {
+      includeProfile = false;
+      res = await sendIpp(docFmt, false);
+    }
     if (res.ippStatus === 1034 && docFmt !== "application/octet-stream") {
-      res = await sendIpp("application/octet-stream");
+      res = await sendIpp("application/octet-stream", includeProfile);
+      if (res.ippStatus === 1035 && includeProfile) {
+        res = await sendIpp("application/octet-stream", false);
+      }
     }
     if (res.httpOk && res.ippStatus < 256) {
       return {
@@ -1567,11 +1719,29 @@ async function dispatchToNetworkPrinter(params) {
 }
 function triggerAutoPrintPipeline(jobId) {
   const job = store.jobs.find((j) => j.id === jobId);
-  if (!job || !canDispatchOrPrintJob(job)) return;
+  if (!job) return;
+  if (job.photoApprovalStatus === "pending_approval") {
+    job.printStatus = "queued";
+    job.dispatchStage = "awaiting_admin_approval";
+    job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (job.photoApprovalStatus === "rejected") {
+    job.printStatus = "cancelled";
+    job.dispatchStage = "dispatch_failed";
+    job.dispatchMessage = job.photoApprovalNote || "Photo print rejected by Shop Admin";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (!canDispatchOrPrintJob(job)) return;
   const shop = resolveShop(job.shopId);
   const bridgeMode = shop.settings.printers.bridgeMode;
   const pcOnline = isShopPcAgentOnline(shop);
   const networkEndpoint = resolveJobNetworkEndpoint(job, shop);
+  job.printerProfile = job.printerProfile || resolvePrinterProfile(job.options, job.mimeType, job.fileExtension);
   job.networkEndpoint = networkEndpoint;
   job.lastPrinterError = void 0;
   if (bridgeMode === "ipp_network" && networkEndpoint) {
@@ -1591,7 +1761,8 @@ function triggerAutoPrintPipeline(jobId) {
           fileExtension: job.fileExtension,
           jobName: `${job.code} ${job.originalFilename}`,
           copies: job.options.copies,
-          duplex: job.options.sides === "double"
+          duplex: job.options.sides === "double",
+          printerProfile: job.printerProfile
         });
         const curr = store.jobs.find((j) => j.id === jobId);
         if (!curr) return;
@@ -1685,9 +1856,11 @@ function parseWhatsAppCaptionOptions(caption, defaultColor) {
   const copyMatch = lower.match(/(\d+)\s*(copy|copies|copi|प्रति|कॉपी)/);
   const copies = copyMatch ? Math.max(1, Math.min(100, Number.parseInt(copyMatch[1], 10))) : 1;
   const orientation = lower.includes("landscape") ? "landscape" : "auto";
+  const paperType = lower.includes("glossy") ? "glossy" : "normal";
   return {
     colorMode,
     paperSize,
+    paperType,
     sides,
     copies,
     pageRange: "all",
@@ -2239,6 +2412,82 @@ data: ${JSON.stringify({ ok: true })}
     saveStore(store);
     res.json({ address: cleanAddr, ...buildCustomerAuthPayload(phoneKey) });
   });
+  app.get("/api/customer/resumes", (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: "Please sign in to access saved resumes." });
+      return;
+    }
+    const acct = store.customerAccounts[phoneKey];
+    if (!acct) {
+      res.status(401).json({ error: "Customer account not found." });
+      return;
+    }
+    res.json({ resumes: Array.isArray(acct.resumes) ? acct.resumes : [] });
+  });
+  app.post("/api/customer/resumes", (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: "Please sign in to save your resume." });
+      return;
+    }
+    const acct = store.customerAccounts[phoneKey];
+    if (!acct) {
+      res.status(401).json({ error: "Customer account not found." });
+      return;
+    }
+    const cleanData = sanitizeResumeData(req.body?.data || req.body);
+    if (!cleanData) {
+      res.status(400).json({ error: "Full Name is required to save resume." });
+      return;
+    }
+    const rawId = typeof req.body?.id === "string" ? req.body.id.trim().slice(0, 64) : "";
+    const title = String(req.body?.title || cleanData.headline || `${cleanData.fullName} Resume`).trim().slice(0, 100);
+    const list = Array.isArray(acct.resumes) ? [...acct.resumes] : [];
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const existingIdx = rawId ? list.findIndex((x) => x.id === rawId) : -1;
+    let saved;
+    if (existingIdx >= 0) {
+      saved = {
+        ...list[existingIdx],
+        title: title || list[existingIdx].title,
+        data: cleanData,
+        updatedAt: now
+      };
+      list[existingIdx] = saved;
+    } else {
+      saved = {
+        id: crypto.randomUUID(),
+        title: title || `${cleanData.fullName} Resume`,
+        data: cleanData,
+        createdAt: now,
+        updatedAt: now
+      };
+      list.unshift(saved);
+    }
+    acct.resumes = list.slice(0, 20);
+    saveStore(store);
+    res.json({ resume: saved, resumes: acct.resumes, ...buildCustomerAuthPayload(phoneKey) });
+  });
+  app.delete("/api/customer/resumes/:id", (req, res) => {
+    const token = extractBearerToken(req);
+    const phoneKey = token ? verifyCustomerToken(token) : null;
+    if (!phoneKey) {
+      res.status(401).json({ error: "Please sign in to delete a saved resume." });
+      return;
+    }
+    const acct = store.customerAccounts[phoneKey];
+    if (!acct) {
+      res.status(401).json({ error: "Customer account not found." });
+      return;
+    }
+    const targetId = String(req.params.id || "").trim();
+    acct.resumes = (acct.resumes || []).filter((r) => r.id !== targetId);
+    saveStore(store);
+    res.json({ ok: true, resumes: acct.resumes, ...buildCustomerAuthPayload(phoneKey) });
+  });
   app.get("/api/loyalty/balance", (req, res) => {
     const rawPhone = String(req.query.phone || "").trim();
     const key = normalizePhoneKey(rawPhone);
@@ -2317,7 +2566,8 @@ data: ${JSON.stringify({ ok: true })}
       }
       const rawCustomerPhone = String(req.body.customerPhone || "").trim();
       const phoneKey = normalizeTenDigitPhone(rawCustomerPhone);
-      if (!phoneKey) {
+      const phoneRequired = Boolean(settings.payment?.requireCustomerPhone);
+      if (phoneRequired && !phoneKey) {
         res.status(400).json({
           error: "Valid 10-digit customer mobile number is required before uploading for print."
         });
@@ -2332,27 +2582,35 @@ data: ${JSON.stringify({ ok: true })}
       const allowedPapers = ["A4", "A3", "Letter", "Legal", "Photo_4x6"];
       const rawPaper = String(req.body.paperSize || "A4");
       const paperSize = allowedPapers.includes(rawPaper) ? rawPaper : "A4";
+      const paperType = normalizePaperType(req.body.paperType);
       const sides = String(req.body.sides || "single") === "double" ? "double" : "single";
       const copies = Math.max(1, Math.min(200, Number.parseInt(String(req.body.copies || "1"), 10) || 1));
       const pageRange = String(req.body.pageRange || "all").slice(0, 64);
       const rawOrient = String(req.body.orientation || "auto");
       const orientation = rawOrient === "portrait" || rawOrient === "landscape" ? rawOrient : "auto";
+      const isPhotoSheet = String(req.body.isPhotoSheet || "").toLowerCase() === "true" || req.body.isPhotoSheet === "1";
+      const parsedPhotoCount = Math.max(0, Math.min(500, Number.parseInt(String(req.body.photoCount || "0"), 10) || 0));
+      const photoSheetSummary = String(req.body.photoSheetSummary || "").trim().slice(0, 180) || void 0;
       const printablePages = parsePageRangeCount(pageRange, detectedPages);
       const options = {
         colorMode,
         paperSize,
+        paperType,
         sides,
         copies,
         pageRange,
-        orientation
+        orientation,
+        ...isPhotoSheet && parsedPhotoCount > 0 ? { isPhotoSheet: true, photoCount: parsedPhotoCount, ...photoSheetSummary ? { photoSheetSummary } : {} } : {}
       };
       const pricingBreakdown = computePricing(printablePages, options, settings);
+      const needsPhotoApproval = isPhotoPrintApprovalNeeded(options, settings, file.mimetype, ext);
+      const printerProfile = resolvePrinterProfile(options, file.mimetype, ext);
       const id = crypto.randomUUID();
       const code = generateJobCode();
       const pin = generatePin();
       const rawSource = String(req.body.source || "web_upload");
       const source = rawSource === "kiosk_qr" || rawSource === "whatsapp" ? rawSource : "web_upload";
-      const acctName = store.customerAccounts[phoneKey]?.name || "";
+      const acctName = phoneKey ? store.customerAccounts[phoneKey]?.name || "" : "";
       const customerName = String(req.body.customerName || "").trim().slice(0, 60) || acctName || "Walk-in Customer";
       const job = {
         id,
@@ -2376,6 +2634,8 @@ data: ${JSON.stringify({ ok: true })}
         upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, settings),
         printStatus: "awaiting_payment",
         assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+        printerProfile,
+        photoApprovalStatus: needsPhotoApproval ? "pending_approval" : "not_required",
         createdAt: (/* @__PURE__ */ new Date()).toISOString(),
         notes: String(req.body.notes || "").trim().slice(0, 200),
         loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -2423,10 +2683,16 @@ data: ${JSON.stringify({ ok: true })}
     job.options = {
       colorMode: body.colorMode === "color" ? "color" : "bw",
       paperSize: body.paperSize && allowedPapers.includes(body.paperSize) ? body.paperSize : job.options.paperSize,
+      paperType: body.paperType !== void 0 ? normalizePaperType(body.paperType) : normalizePaperType(job.options.paperType),
       sides: body.sides === "double" ? "double" : "single",
       copies: Math.max(1, Math.min(200, Number.parseInt(String(body.copies || job.options.copies), 10) || 1)),
       pageRange: typeof body.pageRange === "string" ? body.pageRange.slice(0, 64) : job.options.pageRange,
-      orientation: body.orientation === "portrait" || body.orientation === "landscape" || body.orientation === "auto" ? body.orientation : job.options.orientation
+      orientation: body.orientation === "portrait" || body.orientation === "landscape" || body.orientation === "auto" ? body.orientation : job.options.orientation,
+      ...job.options.isPhotoSheet ? {
+        isPhotoSheet: true,
+        photoCount: job.options.photoCount,
+        ...job.options.photoSheetSummary ? { photoSheetSummary: job.options.photoSheetSummary } : {}
+      } : {}
     };
     job.printablePages = parsePageRangeCount(job.options.pageRange, job.detectedPages);
     const effectivePages = job.printablePages * Math.max(1, job.options.copies);
@@ -2437,6 +2703,10 @@ data: ${JSON.stringify({ ok: true })}
     job.pricingBreakdown = computePricing(job.printablePages, job.options, shop.settings, job.fulfillmentMode || "pickup");
     job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, shop.settings);
     job.assignedPrinter = pickAssignedPrinter(job.options, shop.settings, job.mimeType, job.fileExtension);
+    job.printerProfile = resolvePrinterProfile(job.options, job.mimeType, job.fileExtension);
+    if (job.photoApprovalStatus !== "approved") {
+      job.photoApprovalStatus = isPhotoPrintApprovalNeeded(job.options, shop.settings, job.mimeType, job.fileExtension) ? "pending_approval" : "not_required";
+    }
     job.loyaltyPointsEarned = computeJobLoyaltyPoints(
       job.printablePages,
       job.options.copies,
@@ -2519,6 +2789,22 @@ data: ${JSON.stringify({ ok: true })}
       if (rawPaper && allowedPapers.includes(rawPaper)) {
         job.options.paperSize = rawPaper;
       }
+      if (req.body?.paperType !== void 0) {
+        job.options.paperType = normalizePaperType(req.body.paperType);
+      }
+      const isPhotoSheetFlag = String(req.body?.isPhotoSheet || "").toLowerCase() === "true" || req.body?.isPhotoSheet === "1";
+      const parsedPhotoCount = Math.max(0, Math.min(500, Number.parseInt(String(req.body?.photoCount || "0"), 10) || 0));
+      if (isPhotoSheetFlag && parsedPhotoCount > 0) {
+        job.options.isPhotoSheet = true;
+        job.options.photoCount = parsedPhotoCount;
+        const summary = String(req.body?.photoSheetSummary || "").trim().slice(0, 180);
+        if (summary) job.options.photoSheetSummary = summary;
+        else delete job.options.photoSheetSummary;
+      } else if (req.body?.isPhotoSheet !== void 0) {
+        delete job.options.isPhotoSheet;
+        delete job.options.photoCount;
+        delete job.options.photoSheetSummary;
+      }
       job.options.pageRange = "all";
       job.originalFilename = originalFilename;
       job.storedFilename = newStoredFilename;
@@ -2535,6 +2821,8 @@ data: ${JSON.stringify({ ok: true })}
       job.pricingBreakdown = computePricing(job.printablePages, job.options, settings, job.fulfillmentMode || "pickup");
       job.upiUri = buildUpiUri(job.id, job.code, job.pricingBreakdown.totalAmount, settings);
       job.assignedPrinter = pickAssignedPrinter(job.options, settings, job.mimeType, job.fileExtension);
+      job.printerProfile = resolvePrinterProfile(job.options, job.mimeType, job.fileExtension);
+      job.photoApprovalStatus = isPhotoPrintApprovalNeeded(job.options, settings, job.mimeType, job.fileExtension) ? "pending_approval" : "not_required";
       job.loyaltyPointsEarned = computeJobLoyaltyPoints(
         job.printablePages,
         job.options.copies,
@@ -2850,9 +3138,21 @@ data: ${JSON.stringify({ ok: true })}
     }
     return { ok: false, status: 400, error: "Payment could not be verified." };
   }
-  app.post("/api/jobs/batch", upload.array("files", 20), async (req, res) => {
+  const batchUploadMiddleware = upload.fields([
+    { name: "files", maxCount: 40 },
+    { name: "files[]", maxCount: 40 }
+  ]);
+  const extractUploadedBatchFiles = (req) => {
+    if (Array.isArray(req.files)) return req.files;
+    if (req.files && typeof req.files === "object") {
+      const map = req.files;
+      return [...map["files"] || [], ...map["files[]"] || []];
+    }
+    return [];
+  };
+  app.post("/api/jobs/batch", batchUploadMiddleware, async (req, res) => {
     try {
-      const files = Array.isArray(req.files) ? req.files : [];
+      const files = extractUploadedBatchFiles(req);
       if (files.length === 0) {
         res.status(400).json({ error: "Select one or more files to create a multi-print batch." });
         return;
@@ -2861,7 +3161,8 @@ data: ${JSON.stringify({ ok: true })}
       const settings = shop.settings;
       const rawCustomerPhone = String(req.body.customerPhone || "").trim();
       const phoneKey = normalizeTenDigitPhone(rawCustomerPhone);
-      if (!phoneKey) {
+      const phoneRequired = Boolean(settings.payment?.requireCustomerPhone);
+      if (phoneRequired && !phoneKey) {
         res.status(400).json({
           error: "Valid 10-digit customer mobile number is required before uploading for print."
         });
@@ -2890,7 +3191,7 @@ data: ${JSON.stringify({ ok: true })}
       if (existingBatchId) {
         batch = store.batches.find((b) => b.id === existingBatchId && b.paymentStatus !== "paid");
       }
-      const acctName = store.customerAccounts[phoneKey]?.name || "";
+      const acctName = phoneKey ? store.customerAccounts[phoneKey]?.name || "" : "";
       const customerName = String(req.body.customerName || "").trim().slice(0, 60) || acctName || "Walk-in Customer";
       const rawSource = String(req.body.source || "web_upload");
       const source = rawSource === "kiosk_qr" || rawSource === "whatsapp" ? rawSource : "web_upload";
@@ -2945,13 +3246,28 @@ data: ${JSON.stringify({ ok: true })}
         const override = perFileOptions[i] || {};
         const colorMode = override.colorMode === "color" || override.colorMode === "bw" ? override.colorMode : isImg ? "color" : String(req.body.defaultColorMode || "bw") === "color" ? "color" : "bw";
         const paperSize = override.paperSize && allowedPapers.includes(override.paperSize) ? override.paperSize : "A4";
+        const paperType = normalizePaperType(override.paperType);
         const sides = override.sides === "double" ? "double" : "single";
         const copies = Math.max(1, Math.min(200, Number.parseInt(String(override.copies || "1"), 10) || 1));
         const pageRange = String(override.pageRange || "all").slice(0, 64);
         const orientation = override.orientation === "portrait" || override.orientation === "landscape" ? override.orientation : "auto";
+        const isPhotoSheet = Boolean(override.isPhotoSheet);
+        const photoCount = Math.max(0, Math.min(500, Number.parseInt(String(override.photoCount || "0"), 10) || 0));
+        const photoSheetSummary = typeof override.photoSheetSummary === "string" ? override.photoSheetSummary.trim().slice(0, 180) : void 0;
         const printablePages = parsePageRangeCount(pageRange, detectedPages);
-        const options = { colorMode, paperSize, sides, copies, pageRange, orientation };
+        const options = {
+          colorMode,
+          paperSize,
+          paperType,
+          sides,
+          copies,
+          pageRange,
+          orientation,
+          ...isPhotoSheet && photoCount > 0 ? { isPhotoSheet: true, photoCount, ...photoSheetSummary ? { photoSheetSummary } : {} } : {}
+        };
         const pricingBreakdown = computePricing(printablePages, options, settings, "pickup");
+        const needsPhotoApproval = isPhotoPrintApprovalNeeded(options, settings, file.mimetype, ext);
+        const printerProfile = resolvePrinterProfile(options, file.mimetype, ext);
         const id = crypto.randomUUID();
         const code = generateJobCode();
         const pin = generatePin();
@@ -2977,6 +3293,8 @@ data: ${JSON.stringify({ ok: true })}
           upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, settings),
           printStatus: "awaiting_payment",
           assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+          printerProfile,
+          photoApprovalStatus: needsPhotoApproval ? "pending_approval" : "not_required",
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
           notes: `Batch ${batch.batchCode} (${originalFilename})`,
           batchId: batch.id,
@@ -3137,12 +3455,18 @@ data: ${JSON.stringify({ ok: true })}
         j.paymentStatus = "pending";
         j.utrNumber = batch.utrNumber;
         j.printStatus = "queued";
+        if (j.photoApprovalStatus === "pending_approval") {
+          j.dispatchStage = "awaiting_admin_approval";
+          j.dispatchMessage = "COD Placed \xB7 Waiting for Shop Admin Photo Approval before printing";
+        }
         ensureDeliveryOrderInitialized(j, shop, `COD Batch ${batch.batchCode} placed`);
         broadcastEvent("job_updated", sanitizeJobForPublic(j));
       }
       saveStore(store);
-      if (shop.settings.payment.autoPrintOnPayment) {
-        for (const j of jobs) triggerAutoPrintPipeline(j.id);
+      for (const j of jobs) {
+        if (shop.settings.payment.autoPrintOnPayment || j.photoApprovalStatus === "pending_approval") {
+          triggerAutoPrintPipeline(j.id);
+        }
       }
       res.json({ batch, jobs: jobs.map(sanitizeJobForPublic) });
       return;
@@ -3163,13 +3487,19 @@ data: ${JSON.stringify({ ok: true })}
       j.utrNumber = utrNumber;
       j.paidAt = now;
       j.printStatus = "queued";
+      if (j.photoApprovalStatus === "pending_approval") {
+        j.dispatchStage = "awaiting_admin_approval";
+        j.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+      }
       ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} paid & queued`);
       applyJobCommission(j, shop);
       broadcastEvent("job_updated", sanitizeJobForPublic(j));
     }
     saveStore(store);
-    if (shop.settings.payment.autoPrintOnPayment) {
-      for (const j of jobs) triggerAutoPrintPipeline(j.id);
+    for (const j of jobs) {
+      if (shop.settings.payment.autoPrintOnPayment || j.photoApprovalStatus === "pending_approval") {
+        triggerAutoPrintPipeline(j.id);
+      }
     }
     res.json({ batch, jobs: jobs.map(sanitizeJobForPublic) });
   });
@@ -3236,13 +3566,19 @@ data: ${JSON.stringify({ ok: true })}
       j.loyaltyCustomerBalance = acct.points;
       j.paidAt = now;
       j.printStatus = "queued";
+      if (j.photoApprovalStatus === "pending_approval") {
+        j.dispatchStage = "awaiting_admin_approval";
+        j.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+      }
       ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} paid via loyalty points`);
       applyJobCommission(j, shop);
       broadcastEvent("job_updated", sanitizeJobForPublic(j));
     }
     saveStore(store);
-    if (shop.settings.payment.autoPrintOnPayment) {
-      for (const j of jobs) triggerAutoPrintPipeline(j.id);
+    for (const j of jobs) {
+      if (shop.settings.payment.autoPrintOnPayment || j.photoApprovalStatus === "pending_approval") {
+        triggerAutoPrintPipeline(j.id);
+      }
     }
     res.json({
       batch,
@@ -3323,13 +3659,19 @@ data: ${JSON.stringify({ ok: true })}
         j.utrNumber = batch.utrNumber;
         j.paidAt = now;
         j.printStatus = "queued";
+        if (j.photoApprovalStatus === "pending_approval") {
+          j.dispatchStage = "awaiting_admin_approval";
+          j.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+        }
         ensureDeliveryOrderInitialized(j, shop, `Batch ${batch.batchCode} verified & queued`);
         applyJobCommission(j, shop);
         broadcastEvent("job_updated", sanitizeJobForPublic(j));
       }
       saveStore(store);
-      if (shop.settings.payment.autoPrintOnPayment) {
-        for (const j of jobs) triggerAutoPrintPipeline(j.id);
+      for (const j of jobs) {
+        if (shop.settings.payment.autoPrintOnPayment || j.photoApprovalStatus === "pending_approval") {
+          triggerAutoPrintPipeline(j.id);
+        }
       }
       res.json({ verified: true, batch, jobs: jobs.map(sanitizeJobForPublic) });
     } catch (err) {
@@ -3511,9 +3853,12 @@ data: ${JSON.stringify({ ok: true })}
     } else if (job.printStatus === "cancelled") {
       statusLabel = "Cancelled";
       progressPercent = 100;
-    } else if (job.paymentStatus !== "paid") {
+    } else if (job.paymentStatus !== "paid" && job.paymentMethod !== "cod") {
       statusLabel = "Pending";
       progressPercent = 15;
+    } else if (job.photoApprovalStatus === "pending_approval") {
+      statusLabel = "Pending";
+      progressPercent = 45;
     } else if (job.dispatchStage === "sent_to_pc" || job.dispatchStage === "printing_on_network") {
       statusLabel = "Printing";
       progressPercent = 65;
@@ -3538,6 +3883,9 @@ data: ${JSON.stringify({ ok: true })}
       dispatchMessage: job.dispatchMessage,
       lastPrinterError: job.lastPrinterError,
       assignedPrinter: job.assignedPrinter,
+      printerProfile: job.printerProfile || resolvePrinterProfile(job.options, job.mimeType, job.fileExtension),
+      photoApprovalStatus: job.photoApprovalStatus || "not_required",
+      photoApprovalNote: job.photoApprovalNote,
       networkEndpoint: job.networkEndpoint,
       pcAgentOnline,
       agentDeviceName: shop.agentDeviceName || null,
@@ -3623,10 +3971,14 @@ data: ${JSON.stringify({ ok: true })}
       job.paymentStatus = "pending";
       job.utrNumber = `COD-${job.code.replace(/[^A-Z0-9]/g, "")}`;
       job.printStatus = "queued";
+      if (job.photoApprovalStatus === "pending_approval") {
+        job.dispatchStage = "awaiting_admin_approval";
+        job.dispatchMessage = "COD Placed \xB7 Waiting for Shop Admin Photo Approval before printing";
+      }
       ensureDeliveryOrderInitialized(job, shop, "Cash on Delivery (COD) order placed");
       saveStore(store);
       broadcastEvent("job_updated", sanitizeJobForPublic(job));
-      if (shop.settings.payment.autoPrintOnPayment) {
+      if (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval") {
         triggerAutoPrintPipeline(job.id);
       }
       res.json({ job: sanitizeJobForPublic(job) });
@@ -3649,11 +4001,15 @@ data: ${JSON.stringify({ ok: true })}
     job.utrNumber = utrNumber || `UPI${Date.now().toString().slice(-8)}`;
     job.paidAt = (/* @__PURE__ */ new Date()).toISOString();
     job.printStatus = "queued";
+    if (job.photoApprovalStatus === "pending_approval") {
+      job.dispatchStage = "awaiting_admin_approval";
+      job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    }
     ensureDeliveryOrderInitialized(job, shop, "Order paid & queued for printing");
     applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    if (shop.settings.payment.autoPrintOnPayment) {
+    if (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval") {
       triggerAutoPrintPipeline(job.id);
     }
     res.json({ job: sanitizeJobForPublic(job) });
@@ -3721,11 +4077,15 @@ data: ${JSON.stringify({ ok: true })}
     job.loyaltyCustomerBalance = acct.points;
     job.paidAt = (/* @__PURE__ */ new Date()).toISOString();
     job.printStatus = "queued";
+    if (job.photoApprovalStatus === "pending_approval") {
+      job.dispatchStage = "awaiting_admin_approval";
+      job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    }
     ensureDeliveryOrderInitialized(job, shop, "Paid via Loyalty Points & queued");
     applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    if (shop.settings.payment.autoPrintOnPayment) {
+    if (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval") {
       triggerAutoPrintPipeline(job.id);
     }
     res.json({
@@ -4084,11 +4444,15 @@ data: ${JSON.stringify({ ok: true })}
     job.utrNumber = referenceId.slice(0, 48);
     job.paidAt = (/* @__PURE__ */ new Date()).toISOString();
     job.printStatus = "queued";
+    if (job.photoApprovalStatus === "pending_approval") {
+      job.dispatchStage = "awaiting_admin_approval";
+      job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    }
     ensureDeliveryOrderInitialized(job, shop, "Payment verified & queued for delivery");
     applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    if (shop.settings.payment.autoPrintOnPayment) {
+    if (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval") {
       triggerAutoPrintPipeline(job.id);
     }
     res.json({ verified: true, job: sanitizeJobForPublic(job) });
@@ -4186,11 +4550,15 @@ data: ${JSON.stringify({ ok: true })}
     job.utrNumber = String(utrNumber || `WH-${Date.now()}`).slice(0, 40);
     job.paidAt = (/* @__PURE__ */ new Date()).toISOString();
     job.printStatus = "queued";
+    if (job.photoApprovalStatus === "pending_approval") {
+      job.dispatchStage = "awaiting_admin_approval";
+      job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    }
     ensureDeliveryOrderInitialized(job, shop, "Webhook payment confirmed & queued");
     applyJobCommission(job, shop);
     saveStore(store);
     broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    if (shop.settings.payment.autoPrintOnPayment) {
+    if (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval") {
       triggerAutoPrintPipeline(job.id);
     }
     res.json({ ok: true, jobId: job.id, status: job.printStatus });
@@ -4249,6 +4617,7 @@ Shop: ${matchedShop.settings.shopName}
 Sender: ${senderName}
 File: ${filename}`;
         fs.writeFileSync(resolveUploadPath(storedFilename), placeholderText, "utf8");
+        const jobMime = msg.document?.mime_type || msg.image?.mime_type || "application/pdf";
         const job = {
           id,
           shopId: matchedShop.id,
@@ -4260,7 +4629,7 @@ File: ${filename}`;
           customerPhone: senderPhone,
           originalFilename: filename,
           storedFilename,
-          mimeType: msg.document?.mime_type || msg.image?.mime_type || "application/pdf",
+          mimeType: jobMime,
           fileExtension: ext,
           fileSizeBytes: Buffer.byteLength(placeholderText),
           detectedPages: 1,
@@ -4270,7 +4639,9 @@ File: ${filename}`;
           paymentStatus: "pending",
           upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, matchedShop.settings),
           printStatus: "awaiting_payment",
-          assignedPrinter: pickAssignedPrinter(options, matchedShop.settings, msg.document?.mime_type || msg.image?.mime_type || "application/pdf", ext),
+          assignedPrinter: pickAssignedPrinter(options, matchedShop.settings, jobMime, ext),
+          printerProfile: resolvePrinterProfile(options, jobMime, ext),
+          photoApprovalStatus: isPhotoPrintApprovalNeeded(options, matchedShop.settings, jobMime, ext) ? "pending_approval" : "not_required",
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
           notes: `WhatsApp: ${caption || "Default print"}`,
           loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -4378,6 +4749,8 @@ File: ${filename}`;
         upiUri: buildUpiUri(id, code, pricingBreakdown.totalAmount, shop.settings),
         printStatus: "awaiting_payment",
         assignedPrinter: pickAssignedPrinter(options, shop.settings, file.mimetype, ext),
+        printerProfile: resolvePrinterProfile(options, file.mimetype, ext),
+        photoApprovalStatus: isPhotoPrintApprovalNeeded(options, shop.settings, file.mimetype, ext) ? "pending_approval" : "not_required",
         createdAt: (/* @__PURE__ */ new Date()).toISOString(),
         notes: `WhatsApp caption: "${caption}"`,
         loyaltyPointsEarned: computeJobLoyaltyPoints(
@@ -4485,6 +4858,7 @@ File: ${filename}`;
     );
     for (const pj of pendingJobs) {
       pj.networkEndpoint = resolveJobNetworkEndpoint(pj, shop);
+      pj.printerProfile = pj.printerProfile || resolvePrinterProfile(pj.options, pj.mimeType, pj.fileExtension);
       if (pj.dispatchStage === "not_sent_pc_offline") {
         pj.dispatchStage = "waiting_for_pc";
         pj.dispatchMessage = `Shop PC (${shop.agentDeviceName || "PC"}) connected \u2014 picking up job...`;
@@ -5306,15 +5680,53 @@ File: ${filename}`;
       job.paidAt = (/* @__PURE__ */ new Date()).toISOString();
       if (!alreadyPrintedOrPrinting) {
         job.printStatus = "queued";
+        if (job.photoApprovalStatus === "pending_approval") {
+          job.dispatchStage = "awaiting_admin_approval";
+          job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+        }
       }
       applyJobCommission(job, shop);
       awardLoyaltyPointsForJob(job);
       saveStore(store);
       broadcastEvent("job_updated", sanitizeJobForPublic(job));
-      if (!alreadyPrintedOrPrinting && shop.settings.payment.autoPrintOnPayment) {
+      if (!alreadyPrintedOrPrinting && (shop.settings.payment.autoPrintOnPayment || job.photoApprovalStatus === "pending_approval")) {
         triggerAutoPrintPipeline(job.id);
       }
+    } else if (action === "approve_photo") {
+      job.photoApprovalStatus = "approved";
+      job.photoApprovedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const noteRaw = String(req.body?.note || "").trim().slice(0, 180);
+      if (noteRaw) job.photoApprovalNote = noteRaw;
+      if (job.printStatus === "cancelled") {
+        job.printStatus = canDispatchOrPrintJob(job) ? "queued" : "awaiting_payment";
+      }
+      if (canDispatchOrPrintJob(job)) {
+        job.printStatus = "queued";
+        job.dispatchStage = "waiting_for_pc";
+        job.dispatchMessage = "Photo Approved by Shop Admin \u2014 sending to printer...";
+        saveStore(store);
+        broadcastEvent("job_updated", sanitizeJobForPublic(job));
+        triggerAutoPrintPipeline(job.id);
+      } else {
+        job.dispatchStage = "awaiting_payment";
+        job.dispatchMessage = "Photo Approved by Shop Admin \xB7 Waiting for customer payment";
+        saveStore(store);
+        broadcastEvent("job_updated", sanitizeJobForPublic(job));
+      }
+    } else if (action === "reject_photo") {
+      const noteRaw = String(req.body?.note || "").trim().slice(0, 180) || "Photo print rejected by Shop Admin";
+      job.photoApprovalStatus = "rejected";
+      job.photoApprovalNote = noteRaw;
+      job.printStatus = "cancelled";
+      job.dispatchStage = "dispatch_failed";
+      job.dispatchMessage = noteRaw;
+      saveStore(store);
+      broadcastEvent("job_updated", sanitizeJobForPublic(job));
     } else if (action === "print_now" || action === "reprint") {
+      if (job.photoApprovalStatus === "pending_approval" || job.photoApprovalStatus === "rejected") {
+        job.photoApprovalStatus = "approved";
+        job.photoApprovedAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
       if (!canDispatchOrPrintJob(job)) {
         job.paymentStatus = "paid";
         job.paymentMethod = "cash_counter";
@@ -5522,20 +5934,27 @@ File: ${filename}`;
       const allowedPapers = ["A4", "A3", "Letter", "Legal", "Photo_4x6"];
       const rawPaper = String(req.body?.paperSize || "A4");
       const paperSize = allowedPapers.includes(rawPaper) ? rawPaper : "A4";
+      const paperType = normalizePaperType(req.body?.paperType);
       const sides = String(req.body?.sides || "single") === "double" ? "double" : "single";
       const copies = Math.max(1, Math.min(200, Number.parseInt(String(req.body?.copies || "1"), 10) || 1));
       const pageRange = String(req.body?.pageRange || "all").slice(0, 64);
       const rawOrient = String(req.body?.orientation || "auto");
       const orientation = rawOrient === "portrait" || rawOrient === "landscape" ? rawOrient : "auto";
+      const isPhotoSheet = String(req.body?.isPhotoSheet || "").toLowerCase() === "true" || req.body?.isPhotoSheet === "1";
+      const parsedPhotoCount = Math.max(0, Math.min(500, Number.parseInt(String(req.body?.photoCount || "0"), 10) || 0));
+      const photoSheetSummary = String(req.body?.photoSheetSummary || "").trim().slice(0, 180) || void 0;
       const printablePages = parsePageRangeCount(pageRange, detectedPages);
       const options = {
         colorMode,
         paperSize,
+        paperType,
         sides,
         copies,
         pageRange,
-        orientation
+        orientation,
+        ...isPhotoSheet && parsedPhotoCount > 0 ? { isPhotoSheet: true, photoCount: parsedPhotoCount, ...photoSheetSummary ? { photoSheetSummary } : {} } : {}
       };
+      const printerProfile = resolvePrinterProfile(options, file.mimetype, ext);
       const id = crypto.randomUUID();
       const code = generateJobCode();
       const pin = generatePin();
@@ -5564,6 +5983,10 @@ File: ${filename}`;
           unitRate: 0,
           multiplier: 1,
           duplexDiscount: 0,
+          paperType,
+          paperExtraRate: 0,
+          paperSurcharge: 0,
+          ...isPhotoSheet && parsedPhotoCount > 0 ? { photoCount: parsedPhotoCount * copies, photoUnitRate: 0, photoCharge: 0 } : {},
           subtotal: 0,
           totalAmount: 0,
           currency: "INR"
@@ -5574,6 +5997,9 @@ File: ${filename}`;
         upiUri: "",
         printStatus: "queued",
         assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+        printerProfile,
+        photoApprovalStatus: "approved",
+        photoApprovedAt: now,
         createdAt: now,
         paidAt: now,
         notes,
@@ -5599,10 +6025,10 @@ File: ${filename}`;
       res.status(500).json({ error: "Unable to process free shop print job." });
     }
   });
-  app.post("/api/admin/jobs/free-print-batch", requireAdmin, upload.array("files", 20), async (req, res) => {
+  app.post("/api/admin/jobs/free-print-batch", requireAdmin, batchUploadMiddleware, async (req, res) => {
     try {
       const session = getAdminSession(req);
-      const files = Array.isArray(req.files) ? req.files : [];
+      const files = extractUploadedBatchFiles(req);
       if (files.length === 0) {
         res.status(400).json({ error: "Select one or more files to print." });
         return;
@@ -5654,13 +6080,27 @@ File: ${filename}`;
         const ov = itemOptions[i] || {};
         const colorMode = ov.colorMode === "color" || ov.colorMode === "bw" ? ov.colorMode : isImg ? "color" : String(req.body?.colorMode || "bw") === "color" ? "color" : "bw";
         const paperSize = ov.paperSize && allowedPapers.includes(ov.paperSize) ? ov.paperSize : allowedPapers.includes(req.body?.paperSize) ? req.body.paperSize : "A4";
+        const paperType = normalizePaperType(ov.paperType ?? req.body?.paperType);
         const sides = (ov.sides || req.body?.sides) === "double" ? "double" : "single";
         const copies = Math.max(1, Math.min(200, Number.parseInt(String(ov.copies || req.body?.copies || "1"), 10) || 1));
         const pageRange = String(ov.pageRange || req.body?.pageRange || "all").slice(0, 64);
         const rawOrient = String(ov.orientation || req.body?.orientation || "auto");
         const orientation = rawOrient === "portrait" || rawOrient === "landscape" ? rawOrient : "auto";
+        const isPhotoSheet = Boolean(ov.isPhotoSheet);
+        const photoCount = Math.max(0, Math.min(500, Number.parseInt(String(ov.photoCount || "0"), 10) || 0));
+        const photoSheetSummary = typeof ov.photoSheetSummary === "string" ? ov.photoSheetSummary.trim().slice(0, 180) : void 0;
         const printablePages = parsePageRangeCount(pageRange, detectedPages);
-        const options = { colorMode, paperSize, sides, copies, pageRange, orientation };
+        const options = {
+          colorMode,
+          paperSize,
+          paperType,
+          sides,
+          copies,
+          pageRange,
+          orientation,
+          ...isPhotoSheet && photoCount > 0 ? { isPhotoSheet: true, photoCount, ...photoSheetSummary ? { photoSheetSummary } : {} } : {}
+        };
+        const printerProfile = resolvePrinterProfile(options, file.mimetype, ext);
         const id = crypto.randomUUID();
         const code = generateJobCode();
         const pin = generatePin();
@@ -5685,6 +6125,9 @@ File: ${filename}`;
             unitRate: 0,
             multiplier: 1,
             duplexDiscount: 0,
+            paperType,
+            paperExtraRate: 0,
+            paperSurcharge: 0,
             subtotal: 0,
             totalAmount: 0,
             currency: "INR"
@@ -5695,6 +6138,9 @@ File: ${filename}`;
           upiUri: "",
           printStatus: "queued",
           assignedPrinter: pickAssignedPrinter(options, settings, file.mimetype, ext),
+          printerProfile,
+          photoApprovalStatus: "approved",
+          photoApprovedAt: now,
           createdAt: now,
           paidAt: now,
           notes,
@@ -5799,6 +6245,22 @@ File: ${filename}`;
         ),
         a3Multiplier: Math.max(1, Number(body.pricing?.a3Multiplier ?? current.pricing.a3Multiplier) || 2),
         photo4x6Rate: Math.max(1, Number(body.pricing?.photo4x6Rate ?? current.pricing.photo4x6Rate) || 25),
+        photoPerUnitRate: Math.max(
+          0.5,
+          Number(body.pricing?.photoPerUnitRate ?? current.pricing.photoPerUnitRate ?? 5) || 5
+        ),
+        paper80GsmExtra: Math.max(
+          0,
+          Number(body.pricing?.paper80GsmExtra ?? current.pricing.paper80GsmExtra ?? 1) || 0
+        ),
+        paper100GsmExtra: Math.max(
+          0,
+          Number(body.pricing?.paper100GsmExtra ?? current.pricing.paper100GsmExtra ?? 3) || 0
+        ),
+        paperGlossyExtra: Math.max(
+          0,
+          Number(body.pricing?.paperGlossyExtra ?? current.pricing.paperGlossyExtra ?? 15) || 0
+        ),
         minOrderAmount: Math.max(0, Number(body.pricing?.minOrderAmount ?? current.pricing.minOrderAmount) || 0)
       },
       payment: {
@@ -5807,6 +6269,8 @@ File: ${filename}`;
         upiQrEnabled: body.payment?.upiQrEnabled !== void 0 ? Boolean(body.payment.upiQrEnabled) : current.payment.upiQrEnabled !== false,
         commissionPercent: nextCommissionPercent,
         autoPrintOnPayment: Boolean(body.payment?.autoPrintOnPayment ?? current.payment.autoPrintOnPayment),
+        requirePhotoAdminApproval: body.payment?.requirePhotoAdminApproval !== void 0 ? Boolean(body.payment.requirePhotoAdminApproval) : current.payment.requirePhotoAdminApproval !== false,
+        requireCustomerPhone: body.payment?.requireCustomerPhone !== void 0 ? Boolean(body.payment.requireCustomerPhone) : Boolean(current.payment.requireCustomerPhone),
         sandboxInstantPayEnabled: Boolean(
           body.payment?.sandboxInstantPayEnabled ?? current.payment.sandboxInstantPayEnabled
         ),
@@ -7018,7 +7482,7 @@ ${guiScript}`, "utf8");
       res.status(403).json({ error: "Access denied." });
       return;
     }
-    const att = item.attachments.find((a) => a.id === req.params.attId) || (item.resultAttachment && item.resultAttachment.id === req.params.attId ? item.resultAttachment : null);
+    const att = item.attachments.find((a) => a.id === req.params.attId) || (item.resultAttachment && item.resultAttachment.id === req.params.attId ? item.resultAttachment : null) || (Array.isArray(item.resultAttachments) ? item.resultAttachments.find((a) => a.id === req.params.attId) : null);
     if (!att) {
       res.status(404).json({ error: "Attachment not found." });
       return;
@@ -7030,8 +7494,12 @@ ${guiScript}`, "utf8");
         return;
       }
       const safeName = att.originalFilename.replace(/["\r\n]/g, "");
+      const forceDownload = String(req.query.download || "") === "1";
       res.setHeader("Content-Type", att.mimeType || "application/octet-stream");
-      res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+      res.setHeader(
+        "Content-Disposition",
+        `${forceDownload ? "attachment" : "inline"}; filename="${safeName}"`
+      );
       res.sendFile(fullPath);
     } catch {
       res.status(400).json({ error: "Invalid file path." });
@@ -7320,17 +7788,27 @@ ${guiScript}`, "utf8");
       const ext = path.extname(originalFilename).toLowerCase() || ".pdf";
       const storedFilename = `${crypto.randomUUID()}${ext}`;
       fs.writeFileSync(resolveUploadPath(storedFilename), file.buffer);
-      item.resultAttachment = {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const docLabel = String(req.body?.documentLabel || "").trim().slice(0, 60) || "Certificate / Output PDF";
+      const newAtt = {
         id: crypto.randomUUID(),
         fieldId: "result",
-        fieldLabel: "Final Output",
+        fieldLabel: docLabel,
         originalFilename,
         storedFilename,
         mimeType: file.mimetype || "application/pdf",
-        sizeBytes: file.size
+        sizeBytes: file.size,
+        uploadedAt: now
       };
-      if (item.status !== "completed") item.status = "ready";
-      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const existingResults = Array.isArray(item.resultAttachments) ? [...item.resultAttachments] : item.resultAttachment ? [item.resultAttachment] : [];
+      existingResults.unshift(newAtt);
+      item.resultAttachments = existingResults.slice(0, 15);
+      item.resultAttachment = newAtt;
+      if (String(req.body?.markCompleted || "false") === "true") {
+        item.status = "completed";
+      } else if (item.status !== "completed") {
+        item.status = "ready";
+      }
       item.updatedAt = now;
       let createdPrintJob;
       if (String(req.body?.sendToPrint || "false") === "true") {
@@ -7341,6 +7819,7 @@ ${guiScript}`, "utf8");
         const options = {
           colorMode,
           paperSize: "A4",
+          paperType: "normal",
           sides: "single",
           copies: 1,
           pageRange: "all",
@@ -7369,6 +7848,9 @@ ${guiScript}`, "utf8");
             unitRate: 0,
             multiplier: 1,
             duplexDiscount: 0,
+            paperType: "normal",
+            paperExtraRate: 0,
+            paperSurcharge: 0,
             subtotal: 0,
             totalAmount: 0,
             currency: "INR"
@@ -7379,6 +7861,9 @@ ${guiScript}`, "utf8");
           upiUri: "",
           printStatus: "queued",
           assignedPrinter: pickAssignedPrinter(options, shop.settings, file.mimetype, ext),
+          printerProfile: resolvePrinterProfile(options, file.mimetype, ext),
+          photoApprovalStatus: "approved",
+          photoApprovedAt: now,
           createdAt: now,
           paidAt: now,
           notes: `Service Print ${item.requestCode}: ${item.serviceTitle}`,
@@ -7398,6 +7883,34 @@ ${guiScript}`, "utf8");
       res.status(500).json({ error: "Unable to save result file." });
     }
   });
+  app.delete("/api/admin/service-requests/:id/result/:attId", requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const item = store.serviceRequests.find((r) => r.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: "Service request not found." });
+      return;
+    }
+    if (session.role === "shop_owner" && item.shopId !== session.shopId) {
+      res.status(403).json({ error: "Access denied." });
+      return;
+    }
+    const existing = Array.isArray(item.resultAttachments) ? [...item.resultAttachments] : item.resultAttachment ? [item.resultAttachment] : [];
+    const removed = existing.find((a) => a.id === req.params.attId);
+    const remaining = existing.filter((a) => a.id !== req.params.attId);
+    item.resultAttachments = remaining;
+    item.resultAttachment = remaining[0];
+    item.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (removed) {
+      try {
+        const p = resolveUploadPath(removed.storedFilename);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+      }
+    }
+    saveStore(store);
+    broadcastEvent("service_request_updated", item);
+    res.json({ request: item });
+  });
   app.delete("/api/admin/service-requests/:id", requireAdmin, (req, res) => {
     const session = getAdminSession(req);
     const idx = store.serviceRequests.findIndex((r) => r.id === req.params.id);
@@ -7411,7 +7924,12 @@ ${guiScript}`, "utf8");
       return;
     }
     store.serviceRequests.splice(idx, 1);
-    for (const att of [...item.attachments, ...item.resultAttachment ? [item.resultAttachment] : []]) {
+    const allAtts = [
+      ...item.attachments,
+      ...item.resultAttachment ? [item.resultAttachment] : [],
+      ...Array.isArray(item.resultAttachments) ? item.resultAttachments : []
+    ];
+    for (const att of allAtts) {
       try {
         const p = resolveUploadPath(att.storedFilename);
         if (fs.existsSync(p)) fs.unlinkSync(p);

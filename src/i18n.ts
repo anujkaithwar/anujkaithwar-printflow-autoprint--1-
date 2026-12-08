@@ -212,6 +212,7 @@ export function getStatusLabel(status: string, lang: Language): string {
 export function getDispatchStageLabel(stage: string | undefined, lang: Language): string {
   const map: Record<string, { hi: string; en: string }> = {
     awaiting_payment: { hi: 'पेमेंट प्रतीक्षारत', en: 'Awaiting Payment' },
+    awaiting_admin_approval: { hi: 'एडमिन फोटो अप्रूवल प्रतीक्षारत', en: 'Awaiting Admin Approval' },
     waiting_for_pc: { hi: 'PC / प्रिंटर को भेजा जा रहा है...', en: 'Sending to PC / Printer...' },
     sent_to_pc: { hi: 'PC पर पहुँच गया · प्रिंट हो रहा है', en: 'Sent to PC · Printing Now' },
     printing_on_network: { hi: 'नेटवर्क प्रिंटर को भेजा गया', en: 'Sent to Network Printer' },
@@ -222,6 +223,25 @@ export function getDispatchStageLabel(stage: string | undefined, lang: Language)
     dispatch_failed: { hi: 'प्रिंट फेल हुआ — पुनः प्रयास करें', en: 'Print Dispatch Failed' },
   };
   return (stage && map[stage]?.[lang]) || '';
+}
+
+export function getPaperTypeLabel(paperType: string | undefined, lang: Language): string {
+  const map: Record<string, { hi: string; en: string }> = {
+    normal: { hi: 'सामान्य पेपर (Normal 70-75 GSM)', en: 'Normal Paper' },
+    gsm_80: { hi: '80 GSM स्टैंडर्ड पेपर', en: '80 GSM Paper' },
+    gsm_100: { hi: '100 GSM हैवी पेपर', en: '100 GSM Heavy Paper' },
+    glossy: { hi: 'ग्लॉसी फोटो पेपर (Glossy)', en: 'Glossy Photo Paper' },
+  };
+  return map[paperType || 'normal']?.[lang] || map.normal[lang];
+}
+
+export function getPrinterProfileLabel(profile: string | undefined, lang: Language): string {
+  const map: Record<string, { hi: string; en: string }> = {
+    high_photo_glossy: { hi: 'High Photo / Glossy Mode', en: 'High Photo / Glossy Mode' },
+    standard_color: { hi: 'Standard Color (Normal)', en: 'Standard Color (Normal)' },
+    standard_bw: { hi: 'Standard B&W', en: 'Standard B&W' },
+  };
+  return (profile && map[profile]?.[lang]) || '';
 }
 
 export function getDeliveryStatusLabel(status: string | undefined, lang: Language): string {

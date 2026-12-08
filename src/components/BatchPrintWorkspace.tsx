@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CreditCard,
   Crop,
+  Eye,
   FileText,
   Image as ImageIcon,
   Loader2,
@@ -18,13 +19,14 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
-import { getStatusLabel } from '../i18n';
+import { getPaperTypeLabel, getPrinterProfileLabel, getStatusLabel } from '../i18n';
 import type {
   ColorMode,
   CustomerProfile,
   FulfillmentMode,
   Language,
   PaperSize,
+  PaperType,
   PaymentGatewayProvider,
   PrintBatch,
   PrintJob,
@@ -33,6 +35,7 @@ import type {
 } from '../types';
 import { apiUrl } from '../utils/api';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
+import { PrintPreviewModal, type PreviewFileTarget } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
 
 interface BatchPrintWorkspaceProps {
@@ -67,6 +70,7 @@ interface BatchPrintWorkspaceProps {
     patch: {
       colorMode?: ColorMode;
       paperSize?: PaperSize;
+      paperType?: PaperType;
       sides?: PrintSides;
       copies?: number;
       pageRange?: string;
@@ -155,6 +159,7 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
   const addMoreRef = useRef<HTMLInputElement | null>(null);
   const [rangeDrafts, setRangeDrafts] = useState<Record<string, string>>({});
   const [loyaltyPhoneConfirm, setLoyaltyPhoneConfirm] = useState('');
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
 
   const isPaid = batch.paymentStatus === 'paid';
   const isCodConfirmed = Boolean(
@@ -169,10 +174,33 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
     return acc;
   }, {});
 
+  const totalDetectedPages = jobs.reduce((sum, j) => sum + Math.max(1, j.detectedPages || 1), 0);
   const totalOrderedPages = jobs.reduce(
     (sum, j) => sum + j.printablePages * Math.max(1, j.options.copies),
     0
   );
+  const bwOrderedPages = jobs.reduce(
+    (sum, j) =>
+      sum + (j.options.colorMode === 'bw' ? j.printablePages * Math.max(1, j.options.copies) : 0),
+    0
+  );
+  const colorOrderedPages = jobs.reduce(
+    (sum, j) =>
+      sum + (j.options.colorMode === 'color' ? j.printablePages * Math.max(1, j.options.copies) : 0),
+    0
+  );
+
+  const previewItems: PreviewFileTarget[] = jobs.map((j) => ({
+    id: j.id,
+    filename: j.originalFilename,
+    url: apiUrl(`/api/jobs/${j.id}/file?forPrint=1`),
+    mimeType: j.mimeType,
+    detectedPages: j.detectedPages,
+    pageRange: rangeDrafts[j.id] ?? j.options.pageRange ?? 'all',
+    colorMode: j.options.colorMode,
+    paperSize: j.options.paperSize,
+    copies: j.options.copies,
+  }));
 
   const gateways = config.payment.gateways;
   const enabledGateways: Array<{ id: PaymentGatewayProvider; label: string }> = [];
@@ -216,6 +244,15 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPreviewIdx(0)}
+                className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>{lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Print Preview'}</span>
+              </button>
+
               {!isOrderConfirmed && (
                 <>
                   <input
@@ -258,6 +295,19 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
             </div>
           </div>
 
+          {/* Grand Total Page Count Banner Across Multiple PDFs & Images */}
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="font-bold text-blue-950">
+              {lang === 'hi'
+                ? `सभी ${jobs.length} फाइलों में कुल पेज: ${totalDetectedPages} मूल पेज · ${totalOrderedPages} पेज प्रिंट होंगे`
+                : `Total across all ${jobs.length} files: ${totalDetectedPages} detected pages · ${totalOrderedPages} pages to print`}
+            </div>
+            <div className="flex items-center gap-3 font-mono text-[11px] font-semibold text-slate-700">
+              <span>B&amp;W: {bwOrderedPages}p</span>
+              <span>Color: {colorOrderedPages}p</span>
+            </div>
+          </div>
+
           {/* Live Printer Routing Breakdown Strip */}
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs space-y-1">
             <p className="font-semibold text-slate-800 flex items-center gap-1.5">
@@ -280,7 +330,7 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
 
           {/* Individual File Rows */}
           <div className="divide-y divide-slate-200 border-t border-b border-slate-200">
-            {jobs.map((job) => {
+            {jobs.map((job, jobIndex) => {
               const isImg = job.mimeType.startsWith('image/');
               const isPdf = job.fileExtension === '.pdf';
               const isUpdating = updatingJobId === job.id;
@@ -309,9 +359,23 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
                         </p>
                         <p className="text-[11px] font-mono text-slate-500">
                           {job.code} · {job.fileExtension.replace('.', '').toUpperCase()} ·{' '}
-                          {job.printablePages}/{job.detectedPages}p ·{' '}
+                          {job.options.isPhotoSheet && job.options.photoCount
+                            ? `${job.options.photoCount} photos (${job.printablePages} sheet) · `
+                            : `${job.printablePages}/${job.detectedPages}p · `}
                           <span className="text-blue-700 font-semibold">{job.assignedPrinter}</span>
                         </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                          {job.printerProfile && (
+                            <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-semibold text-slate-700">
+                              {getPrinterProfileLabel(job.printerProfile, lang)}
+                            </span>
+                          )}
+                          {job.photoApprovalStatus === 'pending_approval' && (
+                            <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-900">
+                              {lang === 'hi' ? 'एडमिन अप्रूवल बाकी' : 'Needs Admin Approval'}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -319,6 +383,15 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
                       <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
                         ₹{job.pricingBreakdown.totalAmount.toFixed(2)}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewIdx(jobIndex)}
+                        className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title={lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Print Preview'}
+                      >
+                        <Eye className="w-3 h-3 text-blue-600" />
+                        <span>{lang === 'hi' ? 'प्रीव्यू' : 'Preview'}</span>
+                      </button>
                       {!isOrderConfirmed && (isImg || isPdf) && (
                         <button
                           type="button"
@@ -345,7 +418,7 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
 
                   {/* Per-File Print Settings */}
                   {!isOrderConfirmed ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
                       <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
                         <button
                           type="button"
@@ -386,6 +459,27 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
                         <option value="Letter">Letter</option>
                         <option value="Legal">Legal</option>
                         <option value="Photo_4x6">Photo 4×6</option>
+                      </select>
+
+                      <select
+                        disabled={isUpdating}
+                        value={job.options.paperType || 'normal'}
+                        onChange={(e) =>
+                          onUpdateJobOption(job.id, { paperType: e.target.value as PaperType })
+                        }
+                        className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2 font-medium text-slate-800"
+                        title={lang === 'hi' ? 'पेपर क्वालिटी' : 'Paper Quality'}
+                      >
+                        <option value="normal">Normal (₹0)</option>
+                        <option value="gsm_80">
+                          80 GSM (+₹{config.pricing.paper80GsmExtra ?? 1})
+                        </option>
+                        <option value="gsm_100">
+                          100 GSM (+₹{config.pricing.paper100GsmExtra ?? 3})
+                        </option>
+                        <option value="glossy">
+                          Glossy (+₹{config.pricing.paperGlossyExtra ?? 15})
+                        </option>
                       </select>
 
                       <select
@@ -458,7 +552,8 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                       <span className="font-mono">
                         {job.options.colorMode === 'color' ? 'Color' : 'B&W'} ·{' '}
-                        {job.options.paperSize.replace('_', ' ')} · {job.options.copies}× ·{' '}
+                        {job.options.paperSize.replace('_', ' ')} ·{' '}
+                        {getPaperTypeLabel(job.options.paperType, lang)} · {job.options.copies}× ·{' '}
                         {job.options.sides}
                       </span>
                       <span className="font-semibold text-blue-700">
@@ -926,6 +1021,20 @@ export const BatchPrintWorkspace: React.FC<BatchPrintWorkspaceProps> = ({
           </div>
         )}
       </div>
+
+      {previewIdx !== null && previewItems.length > 0 && (
+        <PrintPreviewModal
+          lang={lang}
+          items={previewItems}
+          initialIndex={previewIdx}
+          title={
+            lang === 'hi'
+              ? `बैच प्रिंट प्रीव्यू (${jobs.length} फाइलें · कुल ${totalOrderedPages} पेज)`
+              : `Batch Print Preview (${jobs.length} files · ${totalOrderedPages} total pages)`
+          }
+          onClose={() => setPreviewIdx(null)}
+        />
+      )}
     </div>
   );
 };

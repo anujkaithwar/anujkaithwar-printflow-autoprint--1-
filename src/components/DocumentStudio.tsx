@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -25,16 +25,18 @@ import {
   UserSquare2,
   X,
 } from 'lucide-react';
-import type { ColorMode, Language, PaperSize } from '../types';
+import type { BusinessSettings, ColorMode, Language, PaperSize, PaperType } from '../types';
 import {
   buildMultiPagePdfFromCanvases,
   getCollageLayoutRects,
   inspectPdfProtection,
+  loadImageElement,
+  packMultiPhotoLayout,
   readFileAsDataUrl,
   renderA4GridCanvases,
   renderCollageCanvas,
   renderIdCardA4Canvas,
-  renderPassportSheetCanvases,
+  renderMultiPhotoSheetCanvases,
   renderPdfPagesAsImages,
   renderTransformedImageDataUrl,
   unlockPdfToFile,
@@ -42,6 +44,8 @@ import {
   type CollageSlotItem,
   type CropRectNormalized,
   type ImageFilterPreset,
+  type MultiPhotoPaper,
+  type PhotoSheetItem,
 } from '../utils/documentStudioUtils';
 
 export type StudioToolMode =
@@ -58,12 +62,17 @@ interface DocumentStudioProps {
   initialMode?: StudioToolMode;
   initialImageUrl?: string;
   initialFilename?: string;
+  pricing?: BusinessSettings['pricing'];
   onClose: () => void;
   onExportReady: (
     file: File,
     recommendedOptions?: {
       colorMode?: ColorMode;
       paperSize?: PaperSize;
+      paperType?: PaperType;
+      isPhotoSheet?: boolean;
+      photoCount?: number;
+      photoSheetSummary?: string;
     }
   ) => Promise<void>;
 }
@@ -79,6 +88,27 @@ const ASPECT_PRESETS: Array<{ id: string; label: string; ratio: number | null }>
   { id: 'passport', label: '35×45 mm', ratio: 35 / 45 },
   { id: 'idcard', label: 'ID Card', ratio: 85.6 / 54 },
   { id: 'a4', label: 'A4', ratio: 210 / 297 },
+];
+
+const PHOTO_ITEM_PRESETS: Array<{ id: string; label: string; w: number; h: number }> = [
+  { id: '35x45', label: 'Passport (35×45 mm)', w: 35, h: 45 },
+  { id: '25x30', label: 'Stamp (25×30 mm)', w: 25, h: 30 },
+  { id: '51x51', label: '2×2 Inch (51×51 mm)', w: 50.8, h: 50.8 },
+  { id: '86x54', label: 'Card / ID (86×54 mm)', w: 85.6, h: 54 },
+  { id: '100x150', label: '4×6 Photo (100×150 mm)', w: 100, h: 150 },
+  { id: '180x130', label: 'Large Image (180×130 mm)', w: 180, h: 130 },
+];
+
+const PAPER_QUALITY_OPTIONS: Array<{
+  id: PaperType;
+  labelEn: string;
+  labelHi: string;
+  printerHintEn: string;
+}> = [
+  { id: 'normal', labelEn: 'Normal Paper', labelHi: 'नॉर्मल पेपर', printerHintEn: 'Standard' },
+  { id: 'gsm_80', labelEn: '80 GSM Paper', labelHi: '80 GSM पेपर', printerHintEn: 'Standard' },
+  { id: 'gsm_100', labelEn: '100 GSM Paper', labelHi: '100 GSM पेपर', printerHintEn: 'Standard' },
+  { id: 'glossy', labelEn: 'Glossy Photo Paper', labelHi: 'ग्लॉसी फोटो पेपर', printerHintEn: 'High Photo' },
 ];
 
 const FILTER_PRESETS: Array<{ id: ImageFilterPreset; labelEn: string; labelHi: string }> = [
@@ -106,6 +136,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
   initialMode = 'crop',
   initialImageUrl,
   initialFilename,
+  pricing,
   onClose,
   onExportReady,
 }) => {
@@ -165,13 +196,32 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
   );
   const [collagePreviewUrl, setCollagePreviewUrl] = useState<string>('');
 
-  // Passport Studio State
-  const [passportPhotoUrl, setPassportPhotoUrl] = useState<string>(initialImageUrl || '');
-  const [passportPaper, setPassportPaper] = useState<'A4' | 'Photo_4x6'>('A4');
-  const [passportSize, setPassportSize] = useState<'35x45' | '25x30' | '51x51'>('35x45');
-  const [passportCopies, setPassportCopies] = useState<number>(8);
-  const [passportBorder, setPassportBorder] = useState(true);
-  const [passportPreviewUrls, setPassportPreviewUrls] = useState<string[]>([]);
+  // Mixed Multi-Person Photo & Custom Image Sheet State
+  const [photoItems, setPhotoItems] = useState<PhotoSheetItem[]>(() =>
+    initialImageUrl
+      ? [
+          {
+            id: 'photo-init-1',
+            name: initialFilename || (lang === 'hi' ? 'फोटो 1' : 'Photo 1'),
+            dataUrl: initialImageUrl,
+            quantity: 6,
+            widthMm: 35,
+            heightMm: 45,
+            fitMode: 'cover',
+          },
+        ]
+      : []
+  );
+  const [photoPaper, setPhotoPaper] = useState<MultiPhotoPaper>('A4');
+  const [photoPaperType, setPhotoPaperType] = useState<PaperType>('glossy');
+  const [photoGapMm, setPhotoGapMm] = useState<number>(3);
+  const [photoBorder, setPhotoBorder] = useState(true);
+  const [photoForceSinglePage, setPhotoForceSinglePage] = useState<boolean>(true);
+  const [photoPreviewUrls, setPhotoPreviewUrls] = useState<string[]>([]);
+  const [cropPhotoItemId, setCropPhotoItemId] = useState<string | null>(null);
+  const [collagePaperType, setCollagePaperType] = useState<PaperType>('glossy');
+  const [gridPaperType, setGridPaperType] = useState<PaperType>('normal');
+  const [cameraPaperType, setCameraPaperType] = useState<PaperType>('glossy');
 
   // A4 Multi-Image Grid State
   const [gridImages, setGridImages] = useState<Array<{ id: string; url: string; name: string }>>(() =>
@@ -207,9 +257,37 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
   const [unlockedReadyFile, setUnlockedReadyFile] = useState<File | null>(null);
   const [unlockedPageCount, setUnlockedPageCount] = useState(0);
 
+  const appendPhotoItemToSheet = useCallback(
+    (
+      dataUrl: string,
+      name: string,
+      opts?: { widthMm?: number; heightMm?: number; quantity?: number; fitMode?: 'cover' | 'contain' }
+    ) => {
+      setPhotoItems((prev) => [
+        ...prev,
+        {
+          id: `ph-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: name || `Person ${prev.length + 1}`,
+          dataUrl,
+          quantity: opts?.quantity ?? 4,
+          widthMm: opts?.widthMm ?? 35,
+          heightMm: opts?.heightMm ?? 45,
+          fitMode: opts?.fitMode ?? 'cover',
+        },
+      ]);
+    },
+    []
+  );
+
   const openCropperWithImage = useCallback(
-    (url: string, target: 'main' | 'passport' | 'idFront' | 'idBack', preferredAspect: string) => {
+    (
+      url: string,
+      target: 'main' | 'passport' | 'idFront' | 'idBack',
+      preferredAspect: string,
+      photoItemId?: string
+    ) => {
       setCropTarget(target);
+      setCropPhotoItemId(target === 'passport' ? photoItemId || null : null);
       setRawCropSrc(url);
       setAspectId(preferredAspect);
       setRotateDeg(0);
@@ -307,8 +385,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
       return;
     }
     if (destination === 'passport') {
-      setPassportPhotoUrl(dataUrl);
-      openCropperWithImage(dataUrl, 'passport', 'passport');
+      appendPhotoItemToSheet(dataUrl, file.name.replace(/\.[^.]+$/, ''));
       return;
     }
     if (destination === 'idFront') {
@@ -323,6 +400,79 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     }
     setCroppedMainUrl(dataUrl);
     openCropperWithImage(dataUrl, 'main', 'free');
+  }
+
+  async function computeAspectAwareCustomSizeMm(dataUrl: string): Promise<{ widthMm: number; heightMm: number }> {
+    const maxW = photoPaper === 'Photo_4x6' ? 76 : photoPaper === 'A3' ? 165 : 130;
+    const maxH = photoPaper === 'Photo_4x6' ? 68 : photoPaper === 'A3' ? 160 : 125;
+    try {
+      const img = await loadImageElement(dataUrl);
+      const natW = img.naturalWidth || 4;
+      const natH = img.naturalHeight || 3;
+      const ratio = natW / natH;
+      if (ratio >= maxW / maxH) {
+        return {
+          widthMm: Math.round(maxW),
+          heightMm: Math.max(25, Math.round(maxW / ratio)),
+        };
+      }
+      return {
+        widthMm: Math.max(25, Math.round(maxH * ratio)),
+        heightMm: Math.round(maxH),
+      };
+    } catch {
+      return photoPaper === 'Photo_4x6' ? { widthMm: 72, heightMm: 54 } : { widthMm: 120, heightMm: 90 };
+    }
+  }
+
+  async function handleAddMultiPhotoFiles(files: File[], isCustomLarge = false) {
+    setErrorMsg('');
+    for (const f of files) {
+      if (f.type.startsWith('image/')) {
+        const u = await readFileAsDataUrl(f);
+        if (isCustomLarge) {
+          const dims = await computeAspectAwareCustomSizeMm(u);
+          appendPhotoItemToSheet(u, f.name.replace(/\.[^.]+$/, ''), {
+            quantity: 1,
+            widthMm: dims.widthMm,
+            heightMm: dims.heightMm,
+            fitMode: 'contain',
+          });
+        } else {
+          appendPhotoItemToSheet(u, f.name.replace(/\.[^.]+$/, ''), {
+            quantity: 4,
+            widthMm: 35,
+            heightMm: 45,
+            fitMode: 'cover',
+          });
+        }
+      } else if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+        try {
+          const imgs = await renderPdfPagesAsImages(f, undefined, 4);
+          for (let idx = 0; idx < imgs.length; idx++) {
+            const imgUrl = imgs[idx];
+            if (isCustomLarge) {
+              const dims = await computeAspectAwareCustomSizeMm(imgUrl);
+              appendPhotoItemToSheet(imgUrl, `${f.name.replace(/\.pdf$/i, '')}-p${idx + 1}`, {
+                quantity: 1,
+                widthMm: dims.widthMm,
+                heightMm: dims.heightMm,
+                fitMode: 'contain',
+              });
+            } else {
+              appendPhotoItemToSheet(imgUrl, `${f.name.replace(/\.pdf$/i, '')}-p${idx + 1}`, {
+                quantity: 2,
+                widthMm: 35,
+                heightMm: 45,
+                fitMode: 'cover',
+              });
+            }
+          }
+        } catch {
+          // Ignore invalid/protected pdf in bulk add
+        }
+      }
+    }
   }
 
   // Handle mouse / touch dragging for visual crop box
@@ -416,7 +566,14 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
         bwEnhance,
       });
       if (cropTarget === 'passport') {
-        setPassportPhotoUrl(outUrl);
+        if (cropPhotoItemId) {
+          setPhotoItems((prev) =>
+            prev.map((it) => (it.id === cropPhotoItemId ? { ...it, dataUrl: outUrl } : it))
+          );
+        } else {
+          appendPhotoItemToSheet(outUrl, lang === 'hi' ? 'फोटो' : 'Photo');
+        }
+        setCropPhotoItemId(null);
         setCropModalOpen(false);
       } else if (cropTarget === 'idFront') {
         setIdFrontUrl(outUrl);
@@ -617,28 +774,61 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     collageBorder,
   ]);
 
-  // Live Preview: Passport Sheet
+  const photoLayoutInfo = useMemo(
+    () =>
+      packMultiPhotoLayout({
+        items: photoItems,
+        paper: photoPaper,
+        showBorder: photoBorder,
+        gapMm: photoGapMm,
+        fitSinglePage: photoForceSinglePage,
+      }),
+    [photoItems, photoPaper, photoBorder, photoGapMm, photoForceSinglePage]
+  );
+
+  const photoPricingEstimate = useMemo(() => {
+    const unitPhotoRate = pricing?.photoPerUnitRate ?? 5;
+    const paperExtra =
+      photoPaperType === 'gsm_80'
+        ? pricing?.paper80GsmExtra ?? 1
+        : photoPaperType === 'gsm_100'
+        ? pricing?.paper100GsmExtra ?? 3
+        : photoPaperType === 'glossy'
+        ? pricing?.paperGlossyExtra ?? 15
+        : 0;
+    const photosCost = photoLayoutInfo.totalPhotos * unitPhotoRate;
+    const sheetsCost =
+      photoLayoutInfo.totalPhotos > 0 ? photoLayoutInfo.totalPages * paperExtra : 0;
+    return {
+      unitPhotoRate,
+      paperExtra,
+      photosCost,
+      sheetsCost,
+      total: photosCost + sheetsCost,
+    };
+  }, [photoLayoutInfo.totalPages, photoLayoutInfo.totalPhotos, photoPaperType, pricing]);
+
+  // Live Preview: Mixed Multi-Person Photo & Custom Image Sheet
   useEffect(() => {
-    if (mode !== 'passport' || !passportPhotoUrl) {
-      setPassportPreviewUrls([]);
+    if (mode !== 'passport' || photoLayoutInfo.totalPhotos === 0) {
+      setPhotoPreviewUrls([]);
       return;
     }
     let cancelled = false;
     void (async () => {
       try {
-        const { canvases } = await renderPassportSheetCanvases(
+        const { canvases } = await renderMultiPhotoSheetCanvases(
           {
-            photoDataUrl: passportPhotoUrl,
-            paper: passportPaper,
-            sizePreset: passportSize,
-            copies: passportCopies,
-            showBorder: passportBorder,
-            gapMm: 3,
+            items: photoItems,
+            paper: photoPaper,
+            showBorder: photoBorder,
+            gapMm: photoGapMm,
+            fitSinglePage: photoForceSinglePage,
           },
-          100
+          105
         );
         if (!cancelled) {
-          setPassportPreviewUrls(canvases.map((c) => c.toDataURL('image/jpeg', 0.82)));
+          setPhotoPreviewUrls(canvases.map((c) => c.toDataURL('image/jpeg', 0.84)));
         }
       } catch {
         // Ignore transient preview error
@@ -647,7 +837,15 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [mode, passportPhotoUrl, passportPaper, passportSize, passportCopies, passportBorder]);
+  }, [
+    mode,
+    photoItems,
+    photoPaper,
+    photoBorder,
+    photoGapMm,
+    photoForceSinglePage,
+    photoLayoutInfo.totalPhotos,
+  ]);
 
   // Live Preview: A4 Multi-Image Grid
   useEffect(() => {
@@ -734,7 +932,12 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
       const res = await fetch(capturedPhotoUrl);
       const blob = await res.blob();
       const file = new File([blob], `camera-photo-${Date.now()}.jpg`, { type: 'image/jpeg' });
-      await onExportReady(file, { colorMode: 'color', paperSize: 'A4' });
+      await onExportReady(file, {
+        colorMode: 'color',
+        paperSize: 'A4',
+        paperType: cameraPaperType,
+        isPhotoSheet: cameraPaperType === 'glossy',
+      });
     } finally {
       setBusyMsg('');
     }
@@ -764,7 +967,13 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
         pagePt[1],
         `photo-collage-${collageLayout}.pdf`
       );
-      await onExportReady(file, { colorMode: 'color', paperSize: collagePaper });
+      await onExportReady(file, {
+        colorMode: 'color',
+        paperSize: collagePaper,
+        paperType: collagePaperType,
+        isPhotoSheet: true,
+        photoCount: collageSlots.filter((s) => Boolean(s?.url)).length || 1,
+      });
     } catch {
       setErrorMsg(lang === 'hi' ? 'कोलाज बनाने में त्रुटि आई।' : 'Failed to build photo collage PDF.');
     } finally {
@@ -772,31 +981,44 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     }
   }
 
-  async function handleExportPassportPdf() {
-    if (!passportPhotoUrl) return;
-    setBusyMsg(lang === 'hi' ? 'पासपोर्ट फोटो शीट बन रही है...' : 'Generating passport photo PDF...');
+  async function handleExportMultiPhotoPdf() {
+    if (photoLayoutInfo.totalPhotos === 0) return;
+    setBusyMsg(lang === 'hi' ? 'मल्टी-फोटो शीट PDF बन रहा है...' : 'Generating photo sheet PDF...');
     setErrorMsg('');
     try {
-      const { canvases, pagePt } = await renderPassportSheetCanvases(
+      const { canvases, pagePt, totalPages, totalPhotos } = await renderMultiPhotoSheetCanvases(
         {
-          photoDataUrl: passportPhotoUrl,
-          paper: passportPaper,
-          sizePreset: passportSize,
-          copies: passportCopies,
-          showBorder: passportBorder,
-          gapMm: 3,
+          items: photoItems,
+          paper: photoPaper,
+          showBorder: photoBorder,
+          gapMm: photoGapMm,
+          fitSinglePage: photoForceSinglePage,
         },
+        240
+      );
+      const summaryParts = photoItems
+        .filter((it) => it.quantity > 0)
+        .map((it) => `${it.name}×${it.quantity}(${Math.round(it.widthMm)}×${Math.round(it.heightMm)}mm)`);
+      const photoSheetSummary = `${summaryParts.join(', ')} · ${totalPhotos} photos on ${totalPages} ${photoPaper}`.slice(
+        0,
         240
       );
       const file = await buildMultiPagePdfFromCanvases(
         canvases,
         pagePt[0],
         pagePt[1],
-        `passport-photos-${passportCopies}x.pdf`
+        `photo-sheet-${totalPhotos}photos-${photoPaper}.pdf`
       );
-      await onExportReady(file, { colorMode: 'color', paperSize: passportPaper });
+      await onExportReady(file, {
+        colorMode: 'color',
+        paperSize: photoPaper,
+        paperType: photoPaperType,
+        isPhotoSheet: true,
+        photoCount: totalPhotos,
+        photoSheetSummary,
+      });
     } catch {
-      setErrorMsg(lang === 'hi' ? 'पासपोर्ट शीट बनाने में त्रुटि आई।' : 'Failed to create passport sheet.');
+      setErrorMsg(lang === 'hi' ? 'फोटो शीट बनाने में त्रुटि आई।' : 'Failed to create photo sheet.');
     } finally {
       setBusyMsg('');
     }
@@ -824,7 +1046,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
         pagePt[1],
         `a4-grid-${gridPerPage}-per-page.pdf`
       );
-      await onExportReady(file, { paperSize: 'A4' });
+      await onExportReady(file, { paperSize: 'A4', paperType: gridPaperType });
     } catch {
       setErrorMsg(lang === 'hi' ? 'A4 ग्रिड PDF बनाने में त्रुटि आई।' : 'Failed to build A4 grid PDF.');
     } finally {
@@ -936,7 +1158,7 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
     },
     {
       id: 'passport',
-      label: lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo',
+      label: lang === 'hi' ? 'पासपोर्ट + अन्य फोटो' : 'Passport + Image (1 Page)',
       icon: <UserSquare2 className="w-4 h-4" />,
     },
     {
@@ -1337,14 +1559,14 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                         void (async () => {
                           const out = await commitCurrentCrop();
                           if (out) {
-                            setPassportPhotoUrl(out);
+                            appendPhotoItemToSheet(out, lang === 'hi' ? 'क्रॉप्ड फोटो' : 'Cropped Photo');
                             setMode('passport');
                           }
                         })();
                       }}
                       className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                     >
-                      {lang === 'hi' ? '→ पासपोर्ट' : '→ Passport'}
+                      {lang === 'hi' ? '→ फोटो शीट' : '→ Photo Sheet'}
                     </button>
                     <button
                       type="button"
@@ -1681,6 +1903,27 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
 
                 {capturedPhotoUrl ? (
                   <div className="space-y-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        {lang === 'hi' ? 'पेपर क्वालिटी' : 'Paper Quality'}
+                      </label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {PAPER_QUALITY_OPTIONS.map((pq) => (
+                          <button
+                            key={pq.id}
+                            type="button"
+                            onClick={() => setCameraPaperType(pq.id)}
+                            className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                              cameraPaperType === pq.id
+                                ? 'border-blue-600 bg-blue-50 text-blue-800'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
+                          >
+                            {lang === 'hi' ? pq.labelHi : pq.labelEn}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       disabled={Boolean(busyMsg)}
@@ -1706,13 +1949,16 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setPassportPhotoUrl(capturedPhotoUrl);
+                          appendPhotoItemToSheet(
+                            capturedPhotoUrl,
+                            lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo'
+                          );
                           setMode('passport');
                         }}
                         className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                       >
                         <UserSquare2 className="w-3.5 h-3.5 text-blue-600" />
-                        <span>{lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo'}</span>
+                        <span>{lang === 'hi' ? 'फोटो शीट में जोड़ें' : 'Add to Photo Sheet'}</span>
                       </button>
                       <button
                         type="button"
@@ -1989,6 +2235,28 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                     <span>{lang === 'hi' ? 'फ्रेम बॉर्डर लाइन दिखाएं' : 'Show Thin Photo Frame Border'}</span>
                   </label>
 
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {lang === 'hi' ? 'पेपर क्वालिटी (Printer Auto Setting)' : 'Paper Quality'}
+                    </label>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {PAPER_QUALITY_OPTIONS.map((pq) => (
+                        <button
+                          key={pq.id}
+                          type="button"
+                          onClick={() => setCollagePaperType(pq.id)}
+                          className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                            collagePaperType === pq.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-800'
+                              : 'border-slate-200 bg-white text-slate-700'
+                          }`}
+                        >
+                          {lang === 'hi' ? pq.labelHi : pq.labelEn}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     disabled={!hasFilledSlot || Boolean(busyMsg)}
@@ -2029,195 +2297,542 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
             );
           })()}
 
-          {/* TAB 2: PASSPORT SIZE PHOTO MAKER */}
+          {/* TAB 2: MIXED MULTI-PERSON PHOTO & CUSTOM IMAGE SHEET COMPOSER */}
           {mode === 'passport' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <div className="lg:col-span-5 space-y-4">
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex items-center gap-4">
-                  <div className="w-20 h-24 rounded-lg border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0">
-                    {passportPhotoUrl ? (
-                      <img src={passportPhotoUrl} alt="Passport face" className="w-full h-full object-cover" />
-                    ) : (
-                      <UserSquare2 className="w-8 h-8 text-slate-300" />
-                    )}
-                  </div>
-                  <div className="space-y-2 flex-1">
-                    <div className="flex flex-wrap gap-1.5">
-                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>
-                          {passportPhotoUrl
-                            ? lang === 'hi'
-                              ? 'नई फोटो'
-                              : 'Change'
-                            : lang === 'hi'
-                            ? 'फोटो चुनें'
-                            : 'Upload'}
-                        </span>
-                        <input
-                          type="file"
-                          accept="image/*,.pdf"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) void handlePickedSourceFile(f, 'passport');
-                          }}
-                        />
-                      </label>
-                      <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
-                        <Camera className="w-3.5 h-3.5 text-blue-600" />
-                        <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          capture="user"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) void handlePickedSourceFile(f, 'passport');
-                          }}
-                        />
-                      </label>
+              <div className="lg:col-span-6 space-y-4">
+                {/* Action Bar: Add passport photo(s), separate/other images, camera on 1 page */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-slate-900">
+                        {lang === 'hi'
+                          ? '1 ही पेज पर पासपोर्ट फोटो + कोई अलग इमेज साथ प्रिंट करें'
+                          : 'Combine Passport Photos + Other Image(s) on 1 Page'}
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        {lang === 'hi'
+                          ? 'पासपोर्ट फोटो (1 या कई लोगों की) + कोई भी अलग फोटो, कार्ड या डॉक्यूमेंट एक ही पेज पर सेट करें'
+                          : 'Mix passport photos (1 or multiple people) with any separate photo or document on one sheet'}
+                      </p>
                     </div>
-                    {passportPhotoUrl && (
+                    {photoItems.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => openCropperWithImage(passportPhotoUrl, 'passport', 'passport')}
-                        className="block text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                        onClick={() => setPhotoItems([])}
+                        className="text-[11px] font-semibold text-red-700 hover:underline cursor-pointer"
                       >
-                        <Scissors className="w-3.5 h-3.5 inline mr-1" />
-                        {lang === 'hi' ? 'फोटो क्रॉप / लाइट सेट करें' : 'Crop & Adjust Face'}
+                        {lang === 'hi' ? 'सब हटाएं' : 'Clear All'}
                       </button>
                     )}
                   </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer">
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{lang === 'hi' ? '+ पासपोर्ट फोटो (35×45mm)' : '+ Add Passport Photo'}</span>
+                      <input
+                        type="file"
+                        accept="image/*,.pdf"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files || []);
+                          e.target.value = '';
+                          if (files.length > 0) void handleAddMultiPhotoFiles(files, false);
+                        }}
+                      />
+                    </label>
+                    <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer">
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      <span>
+                        {lang === 'hi' ? '+ अलग इमेज / डॉक्यूमेंट (साथ में)' : '+ Add Other Image (Same Page)'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/*,.pdf"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files || []);
+                          e.target.value = '';
+                          if (files.length > 0) void handleAddMultiPhotoFiles(files, true);
+                        }}
+                      />
+                    </label>
+                    <label className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                      <Camera className="w-3.5 h-3.5 text-blue-600" />
+                      <span>{lang === 'hi' ? 'कैमरा' : 'Camera'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="user"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handlePickedSourceFile(f, 'passport');
+                        }}
+                      />
+                    </label>
+                  </div>
                 </div>
 
+                {/* Individual Photo Items with Copies, Preset/Manual Size & Fit */}
+                {photoItems.length > 0 && (
+                  <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+                    {photoItems.map((item, idx) => {
+                      const matchingPreset = PHOTO_ITEM_PRESETS.find(
+                        (p) =>
+                          Math.abs(p.w - item.widthMm) < 0.5 &&
+                          Math.abs(p.h - item.heightMm) < 0.5
+                      );
+                      return (
+                        <div
+                          key={item.id}
+                          className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5 shadow-2xs"
+                        >
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img
+                                src={item.dataUrl}
+                                alt={item.name}
+                                className="w-12 h-14 rounded-lg border border-slate-200 object-cover bg-slate-50 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <input
+                                  type="text"
+                                  value={item.name}
+                                  onChange={(e) =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id ? { ...x, name: e.target.value } : x
+                                      )
+                                    )
+                                  }
+                                  className="w-full text-xs font-bold text-slate-900 bg-transparent border-b border-transparent focus:border-blue-500 focus:outline-none truncate"
+                                  placeholder={`Photo ${idx + 1}`}
+                                />
+                                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openCropperWithImage(
+                                        item.dataUrl,
+                                        'passport',
+                                        'passport',
+                                        item.id
+                                      )
+                                    }
+                                    className="font-semibold text-blue-700 hover:underline cursor-pointer inline-flex items-center gap-1"
+                                  >
+                                    <Scissors className="w-3 h-3" />
+                                    <span>{lang === 'hi' ? 'क्रॉप' : 'Crop'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPhotoItems((prev) =>
+                                        prev.map((x) =>
+                                          x.id === item.id
+                                            ? {
+                                                ...x,
+                                                fitMode: x.fitMode === 'contain' ? 'cover' : 'contain',
+                                              }
+                                            : x
+                                        )
+                                      )
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 cursor-pointer"
+                                  >
+                                    {item.fitMode === 'contain'
+                                      ? lang === 'hi'
+                                        ? 'फुल इमेज'
+                                        : 'No Crop (Fit)'
+                                      : lang === 'hi'
+                                      ? 'फिल क्रॉप'
+                                      : 'Fill Box'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? { ...x, quantity: Math.max(0, x.quantity - 1) }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 rounded-l-lg cursor-pointer"
+                                >
+                                  −
+                                </button>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  value={item.quantity}
+                                  onChange={(e) =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? {
+                                              ...x,
+                                              quantity: Math.max(
+                                                0,
+                                                Math.min(100, Number(e.target.value) || 0)
+                                              ),
+                                            }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  className="w-11 text-center text-xs font-mono font-bold text-slate-900 bg-white py-1 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? { ...x, quantity: Math.min(100, x.quantity + 1) }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 rounded-r-lg cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPhotoItems((prev) => prev.filter((x) => x.id !== item.id))
+                                }
+                                className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                                aria-label="Remove photo item"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Size Preset + Manual Width x Height (mm) */}
+                          <div className="grid grid-cols-12 gap-2 items-center">
+                            <div className="col-span-6">
+                              <select
+                                value={matchingPreset?.id || 'custom'}
+                                onChange={(e) => {
+                                  const sel = PHOTO_ITEM_PRESETS.find((p) => p.id === e.target.value);
+                                  if (sel) {
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? { ...x, widthMm: sel.w, heightMm: sel.h }
+                                          : x
+                                      )
+                                    );
+                                  }
+                                }}
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
+                              >
+                                {PHOTO_ITEM_PRESETS.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                                <option value="custom">
+                                  {lang === 'hi' ? 'मैनुअल साइज़ (mm)' : 'Custom Manual Size'}
+                                </option>
+                              </select>
+                            </div>
+                            <div className="col-span-3">
+                              <div className="relative">
+                                <input
+                                  type="number"
+                                  min={10}
+                                  max={290}
+                                  value={Math.round(item.widthMm)}
+                                  onChange={(e) =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? {
+                                              ...x,
+                                              widthMm: Math.max(
+                                                10,
+                                                Math.min(290, Number(e.target.value) || 35)
+                                              ),
+                                            }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  title="Width (mm)"
+                                  className="w-full rounded-lg border border-slate-300 px-2 py-1.5 pr-6 text-[11px] font-mono font-semibold text-slate-900"
+                                />
+                                <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[9px] text-slate-400">
+                                  W
+                                </span>
+                              </div>
+                            </div>
+                            <div className="col-span-3">
+                              <div className="relative">
+                                <input
+                                  type="number"
+                                  min={10}
+                                  max={410}
+                                  value={Math.round(item.heightMm)}
+                                  onChange={(e) =>
+                                    setPhotoItems((prev) =>
+                                      prev.map((x) =>
+                                        x.id === item.id
+                                          ? {
+                                              ...x,
+                                              heightMm: Math.max(
+                                                10,
+                                                Math.min(410, Number(e.target.value) || 45)
+                                              ),
+                                            }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  title="Height (mm)"
+                                  className="w-full rounded-lg border border-slate-300 px-2 py-1.5 pr-6 text-[11px] font-mono font-semibold text-slate-900"
+                                />
+                                <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[9px] text-slate-400">
+                                  H
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Sheet Paper Size + Single-Page Fit */}
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        {lang === 'hi' ? 'शीट साइज़ (Paper Size)' : 'Sheet Size'}
+                      </label>
+                      <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
+                        {(['A4', 'A3', 'Photo_4x6'] as const).map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setPhotoPaper(p)}
+                            className={`min-h-[34px] rounded-md text-xs font-semibold cursor-pointer ${
+                              photoPaper === p
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            {p === 'Photo_4x6' ? '4×6' : p}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-end justify-between gap-3">
+                      <div className="flex-1">
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          {lang === 'hi' ? 'फोटो गैप (mm)' : 'Gap (mm)'}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={15}
+                          value={photoGapMm}
+                          onChange={(e) =>
+                            setPhotoGapMm(Math.max(0, Math.min(15, Number(e.target.value) || 0)))
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 px-3 text-xs font-mono font-semibold text-slate-900"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 pb-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={photoBorder}
+                          onChange={(e) => setPhotoBorder(e.target.checked)}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                        />
+                        <span>{lang === 'hi' ? 'कट बॉर्डर' : 'Cut Line'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <label className="flex items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 cursor-pointer">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={photoForceSinglePage}
+                        onChange={(e) => setPhotoForceSinglePage(e.target.checked)}
+                        className="h-4 w-4 rounded border-blue-400 text-blue-600"
+                      />
+                      <div>
+                        <span className="block text-xs font-bold text-slate-900">
+                          {lang === 'hi'
+                            ? 'सभी फोटो व अलग इमेज को 1 ही पेज में फिट करें'
+                            : 'Fit All Photos & Other Images on 1 Page'}
+                        </span>
+                        <span className="block text-[10px] text-slate-600">
+                          {lang === 'hi'
+                            ? 'जगह कम पड़ने पर सभी को ऑटो-स्केल करके एक ही पेज पर सेट कर देता है'
+                            : 'Automatically scales items proportionally if needed so nothing spills to page 2'}
+                        </span>
+                      </div>
+                    </div>
+                    {photoForceSinglePage && (photoLayoutInfo.scaleApplied ?? 1) < 0.999 && (
+                      <span className="rounded bg-blue-100 px-2 py-0.5 text-[10px] font-mono font-bold text-blue-800 shrink-0">
+                        {Math.round((photoLayoutInfo.scaleApplied ?? 1) * 100)}%
+                      </span>
+                    )}
+                  </label>
+                </div>
+
+                {/* Paper Type Selector (Normal / 80 GSM / 100 GSM / Glossy) */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    {lang === 'hi' ? 'पासपोर्ट साइज़ चुनें' : 'Photo Size Preset'}
+                    {lang === 'hi'
+                      ? 'पेपर क्वालिटी चुनें (ऑटो प्रिंटर सेटिंग सहित)'
+                      : 'Paper Quality (Auto Printer Setting)'}
                   </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[
-                      { id: '35x45' as const, label: '35×45 mm', sub: 'India / Visa' },
-                      { id: '25x30' as const, label: '25×30 mm', sub: 'Stamp Size' },
-                      { id: '51x51' as const, label: '2×2 Inch', sub: 'US / OCI' },
-                    ].map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => setPassportSize(s.id)}
-                        className={`rounded-lg border px-2 py-2 text-center cursor-pointer ${
-                          passportSize === s.id
-                            ? 'border-blue-600 bg-blue-50 text-blue-800'
-                            : 'border-slate-200 bg-white text-slate-700'
-                        }`}
-                      >
-                        <span className="block text-xs font-bold">{s.label}</span>
-                        <span className="block text-[10px] text-slate-500">{s.sub}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      {lang === 'hi' ? 'शीट पेपर' : 'Sheet Paper'}
-                    </label>
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
-                      {(['A4', 'Photo_4x6'] as const).map((p) => (
+                  <div className="grid grid-cols-2 gap-2">
+                    {PAPER_QUALITY_OPTIONS.map((pq) => {
+                      const extra =
+                        pq.id === 'gsm_80'
+                          ? pricing?.paper80GsmExtra ?? 1
+                          : pq.id === 'gsm_100'
+                          ? pricing?.paper100GsmExtra ?? 3
+                          : pq.id === 'glossy'
+                          ? pricing?.paperGlossyExtra ?? 15
+                          : 0;
+                      return (
                         <button
-                          key={p}
+                          key={pq.id}
                           type="button"
-                          onClick={() => setPassportPaper(p)}
-                          className={`min-h-[36px] rounded-md text-xs font-semibold cursor-pointer ${
-                            passportPaper === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                          onClick={() => setPhotoPaperType(pq.id)}
+                          className={`rounded-xl border px-3 py-2 text-left cursor-pointer transition-colors ${
+                            photoPaperType === pq.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-900'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                           }`}
                         >
-                          {p === 'A4' ? 'A4' : '4×6'}
+                          <div className="flex items-center justify-between text-xs font-bold">
+                            <span>{lang === 'hi' ? pq.labelHi : pq.labelEn}</span>
+                            <span className="font-mono text-[11px]">
+                              {extra > 0 ? `+₹${extra}` : '₹0'}
+                            </span>
+                          </div>
+                          <span className="block text-[10px] text-slate-500 mt-0.5">
+                            {lang === 'hi' ? 'प्रिंटर मोड:' : 'Printer:'}{' '}
+                            {pq.id === 'glossy'
+                              ? 'High Photo Glossy'
+                              : 'Photo Sheet High Color'}
+                          </span>
                         </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      {lang === 'hi' ? 'फोटो संख्या (Copies)' : 'Photo Copies'}
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={60}
-                      value={passportCopies}
-                      onChange={(e) => setPassportCopies(Math.max(1, Math.min(60, Number(e.target.value) || 1)))}
-                      className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-sm font-mono font-semibold text-slate-900"
-                    />
+                      );
+                    })}
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5">
-                  {[4, 6, 8, 12, 16, 20, 24, 30, 36].map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      onClick={() => setPassportCopies(cnt)}
-                      className={`min-h-[32px] rounded-md border px-2.5 text-xs font-mono font-semibold cursor-pointer ${
-                        passportCopies === cnt
-                          ? 'border-blue-600 bg-blue-50 text-blue-700'
-                          : 'border-slate-200 bg-white text-slate-700'
-                      }`}
-                    >
-                      {cnt}
-                    </button>
-                  ))}
+                {/* Live Per-Photo Billing Breakdown */}
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
+                    <span>
+                      {photoLayoutInfo.totalPhotos} {lang === 'hi' ? 'फोटो' : 'photos'} × ₹
+                      {photoPricingEstimate.unitPhotoRate}/photo
+                    </span>
+                    <span className="font-mono">₹{photoPricingEstimate.photosCost.toFixed(2)}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>
+                      {photoLayoutInfo.totalPages} {lang === 'hi' ? 'शीट' : 'sheet(s)'} (
+                      {photoPaper === 'Photo_4x6' ? '4×6' : photoPaper} ·{' '}
+                      {PAPER_QUALITY_OPTIONS.find((p) => p.id === photoPaperType)?.labelEn})
+                    </span>
+                    <span className="font-mono">
+                      {photoPricingEstimate.sheetsCost > 0
+                        ? `+₹${photoPricingEstimate.sheetsCost.toFixed(2)}`
+                        : '₹0.00'}
+                    </span>
+                  </div>
+                  <div className="border-t border-emerald-200 pt-1.5 flex items-center justify-between text-sm font-bold text-emerald-900">
+                    <span>{lang === 'hi' ? 'अनुमानित प्रिंट बिल' : 'Estimated Photo Total'}</span>
+                    <span className="font-mono">₹{photoPricingEstimate.total.toFixed(2)}</span>
+                  </div>
                 </div>
-
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={passportBorder}
-                    onChange={(e) => setPassportBorder(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                  />
-                  <span>{lang === 'hi' ? 'काटने के लिए बॉर्डर लाइन (Cut Border)' : 'Add Thin Cut Border'}</span>
-                </label>
 
                 <button
                   type="button"
-                  disabled={!passportPhotoUrl || Boolean(busyMsg)}
-                  onClick={() => void handleExportPassportPdf()}
+                  disabled={photoLayoutInfo.totalPhotos === 0 || Boolean(busyMsg)}
+                  onClick={() => void handleExportMultiPhotoPdf()}
                   className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
                 >
                   <Check className="w-4 h-4" />
                   <span>
                     {lang === 'hi'
-                      ? `${passportCopies} पासपोर्ट फोटो शीट प्रिंट करें (${passportPaper.replace('_', ' ')})`
-                      : `Create & Print ${passportCopies} Passport Photos`}
+                      ? `${photoLayoutInfo.totalPhotos} फोटो शीट बनाएं व प्रिंट करें (${photoLayoutInfo.totalPages} पेज)`
+                      : `Create & Print ${photoLayoutInfo.totalPhotos} Photos (${photoLayoutInfo.totalPages} Sheet)`}
                   </span>
                 </button>
               </div>
 
-              <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-slate-100 p-4">
-                <div className="flex items-center justify-between text-xs text-slate-600 mb-3">
-                  <span className="font-semibold text-slate-800">
-                    {lang === 'hi' ? 'लाइव शीट प्रीव्यू' : 'Live Sheet Preview'}
-                  </span>
+              <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-slate-100 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 mb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-slate-800">
+                      {lang === 'hi' ? 'लाइव शीट प्रीव्यू' : 'Live Sheet Preview'}
+                    </span>
+                    {photoLayoutInfo.totalPhotos > 0 && photoLayoutInfo.totalPages === 1 && (
+                      <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                        {photoLayoutInfo.scaleApplied < 0.999
+                          ? lang === 'hi'
+                            ? `1 पेज ऑटो-फिट (${Math.round(photoLayoutInfo.scaleApplied * 100)}%)`
+                            : `1-Page Auto-Fit (${Math.round(photoLayoutInfo.scaleApplied * 100)}%)`
+                          : lang === 'hi'
+                          ? '1 पेज पर फिट'
+                          : 'Fits on 1 Page'}
+                      </span>
+                    )}
+                  </div>
                   <span className="font-mono tabular-nums">
-                    {passportPreviewUrls.length || 1} {lang === 'hi' ? 'पेज' : 'sheet(s)'}
+                    {photoLayoutInfo.totalPhotos} photos · {photoLayoutInfo.totalPages}{' '}
+                    {lang === 'hi' ? 'पेज' : 'sheet(s)'}
                   </span>
                 </div>
-                {passportPreviewUrls.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[420px] overflow-y-auto">
-                    {passportPreviewUrls.map((u, idx) => (
+                {photoPreviewUrls.length > 0 ? (
+                  <div
+                    className={`grid gap-3 max-h-[540px] overflow-y-auto ${
+                      photoPreviewUrls.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
+                    }`}
+                  >
+                    {photoPreviewUrls.map((u, idx) => (
                       <div key={idx} className="bg-white rounded-lg border border-slate-200 p-2 shadow-xs">
-                        <img src={u} alt={`Passport sheet ${idx + 1}`} className="w-full h-auto" />
+                        <img src={u} alt={`Photo sheet ${idx + 1}`} className="w-full h-auto" />
+                        <span className="mt-1 block text-center text-[11px] font-mono text-slate-500">
+                          Sheet {idx + 1} / {photoPreviewUrls.length}
+                        </span>
                       </div>
                     ))}
                   </div>
                 ) : (
-                  <div className="py-16 text-center text-xs text-slate-500">
+                  <div className="py-20 text-center text-xs text-slate-500">
                     {lang === 'hi'
-                      ? 'प्रीव्यू देखने के लिए पहले फोटो चुनें।'
-                      : 'Upload a photo to preview passport layout.'}
+                      ? 'प्रीव्यू देखने के लिए ऊपर से पासपोर्ट फोटो या कोई अलग इमेज जोड़ें।'
+                      : 'Upload passport photos or any separate image on the left to preview 1-page layout.'}
                   </div>
                 )}
               </div>
@@ -2399,20 +3014,42 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={gridImages.length === 0 || Boolean(busyMsg)}
-                  onClick={() => void handleExportA4GridPdf()}
-                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>
-                    {lang === 'hi'
-                      ? `${Math.max(1, Math.ceil(gridImages.length / gridPerPage))} A4 पेज प्रिंट के लिए अपलोड करें`
-                      : `Export & Print ${Math.max(1, Math.ceil(gridImages.length / gridPerPage))} A4 Page(s)`}
-                  </span>
-                </button>
-              </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {lang === 'hi' ? 'पेपर क्वालिटी' : 'Paper Quality'}
+                    </label>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {PAPER_QUALITY_OPTIONS.map((pq) => (
+                        <button
+                          key={pq.id}
+                          type="button"
+                          onClick={() => setGridPaperType(pq.id)}
+                          className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                            gridPaperType === pq.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-800'
+                              : 'border-slate-200 bg-white text-slate-700'
+                          }`}
+                        >
+                          {lang === 'hi' ? pq.labelHi : pq.labelEn}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={gridImages.length === 0 || Boolean(busyMsg)}
+                    onClick={() => void handleExportA4GridPdf()}
+                    className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>
+                      {lang === 'hi'
+                        ? `${Math.max(1, Math.ceil(gridImages.length / gridPerPage))} A4 पेज प्रिंट के लिए अपलोड करें`
+                        : `Export & Print ${Math.max(1, Math.ceil(gridImages.length / gridPerPage))} A4 Page(s)`}
+                    </span>
+                  </button>
+                </div>
 
               <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-slate-100 p-4">
                 <div className="flex items-center justify-between text-xs text-slate-600 mb-3">

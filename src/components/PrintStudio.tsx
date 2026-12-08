@@ -9,6 +9,8 @@ import {
   Crop,
   Download,
   ExternalLink,
+  Eye,
+  FileCheck2,
   FileKey2,
   FileText,
   Grid2x2,
@@ -29,6 +31,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  ShieldCheck,
   Truck,
   Upload,
   User,
@@ -38,12 +41,14 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { copy, getStatusLabel } from '../i18n';
+import { copy, getPaperTypeLabel, getPrinterProfileLabel, getStatusLabel } from '../i18n';
 import { BatchPrintWorkspace } from './BatchPrintWorkspace';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import { DigitalServicesPortal } from './DigitalServicesPortal';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
+import { PrintPreviewModal } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
+import { ResumeBuilder } from './ResumeBuilder';
 import type {
   AdSenseSettings,
   ColorMode,
@@ -52,6 +57,7 @@ import type {
   FulfillmentMode,
   Language,
   PaperSize,
+  PaperType,
   PaymentGatewayProvider,
   PrintBatch,
   PrintJob,
@@ -140,6 +146,48 @@ function loadExternalScript(src: string): Promise<void> {
 function isValidTenDigitPhone(raw: string): boolean {
   const digits = raw.replace(/\D/g, '');
   return digits.length >= 10 && digits.length <= 15;
+}
+
+const CUSTOMER_SESSION_STORAGE_KEY = 'pf_customer_session_v1';
+const CUSTOMER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function readStoredCustomerSession(): { token: string; expiresAt: number } | null {
+  try {
+    const raw = window.localStorage.getItem(CUSTOMER_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown };
+    if (
+      typeof parsed?.token === 'string' &&
+      parsed.token.trim().length > 0 &&
+      typeof parsed?.expiresAt === 'number' &&
+      parsed.expiresAt > Date.now()
+    ) {
+      return { token: parsed.token, expiresAt: parsed.expiresAt };
+    }
+    window.localStorage.removeItem(CUSTOMER_SESSION_STORAGE_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredCustomerSession(token: string) {
+  try {
+    window.localStorage.setItem(
+      CUSTOMER_SESSION_STORAGE_KEY,
+      JSON.stringify({ token, expiresAt: Date.now() + CUSTOMER_SESSION_TTL_MS })
+    );
+  } catch {
+    // Ignore storage quota / privacy mode error
+  }
+}
+
+function clearStoredCustomerSession() {
+  try {
+    window.localStorage.removeItem(CUSTOMER_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage error
+  }
 }
 
 function isValidAdSensePublisher(pubId?: string): pubId is string {
@@ -253,8 +301,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
   const printFrameRef = useRef<HTMLIFrameElement | null>(null);
 
-  const [studioPortalTab, setStudioPortalTab] = useState<'print' | 'services'>('print');
+  const [studioPortalTab, setStudioPortalTab] = useState<'print' | 'resume' | 'services'>('print');
   const [pendingServicesAuthResume, setPendingServicesAuthResume] = useState(false);
+  const [showSinglePreview, setShowSinglePreview] = useState(false);
 
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -267,12 +316,21 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [phoneValidationError, setPhoneValidationError] = useState(false);
   const [pendingEditedUpload, setPendingEditedUpload] = useState<{
     file: File;
-    opts?: { colorMode?: ColorMode; paperSize?: PaperSize };
+    opts?: {
+      colorMode?: ColorMode;
+      paperSize?: PaperSize;
+      paperType?: PaperType;
+      isPhotoSheet?: boolean;
+      photoCount?: number;
+      photoSheetSummary?: string;
+    };
   } | null>(null);
   const [lookupInput, setLookupInput] = useState(initialBatchCode || initialJobCode || '');
 
-  // Regular Customer Account state (kept strictly in React memory)
-  const [customerToken, setCustomerToken] = useState('');
+  // Regular Customer Account state (persisted for 30 days in localStorage until manual logout)
+  const [customerToken, setCustomerToken] = useState<string>(
+    () => readStoredCustomerSession()?.token || ''
+  );
   const [customerProfile, setCustomerProfile] = useState<CustomerProfile | null>(null);
   const [customerRecentJobs, setCustomerRecentJobs] = useState<PrintJob[]>([]);
   const [showCustomerAuthModal, setShowCustomerAuthModal] = useState(false);
@@ -283,6 +341,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [custAuthError, setCustAuthError] = useState('');
   const [custAuthLoading, setCustAuthLoading] = useState(false);
   const [showCustomerOrders, setShowCustomerOrders] = useState(false);
+  const [showCustomerCerts, setShowCustomerCerts] = useState(false);
 
   const [activeJob, setActiveJob] = useState<PrintJob | null>(null);
   const [activeBatch, setActiveBatch] = useState<PrintBatch | null>(null);
@@ -379,6 +438,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       }
     }
   }, [activeJob?.id, activeJob?.deliveryAddress, activeJob?.fulfillmentMode]);
+
+  useEffect(() => {
+    const stored = readStoredCustomerSession();
+    if (stored?.token) {
+      void refreshCustomerSession(stored.token);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (initialBatchCode) {
@@ -542,6 +609,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       });
       if (!res.ok) {
         if (res.status === 401) {
+          clearStoredCustomerSession();
           setCustomerToken('');
           setCustomerProfile(null);
           setCustomerRecentJobs([]);
@@ -550,8 +618,24 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       }
       const data = await res.json();
       if (data.customer) {
-        setCustomerProfile(data.customer);
+        const cust = data.customer as CustomerProfile;
+        saveStoredCustomerSession(activeToken);
+        setCustomerProfile(cust);
         setCustomerRecentJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
+        setCustomerName((prev) => prev || cust.name || '');
+        setCustomerPhone((prev) => prev || cust.phone || '');
+        const firstAddr = cust.savedAddresses?.[0];
+        if (firstAddr) {
+          setAddrFullName((prev) => prev || firstAddr.fullName || cust.name || '');
+          setAddrPhone((prev) => prev || firstAddr.phone || cust.phone || '');
+          setAddrLine1((prev) => prev || firstAddr.addressLine1 || '');
+          setAddrLine2((prev) => prev || firstAddr.addressLine2 || '');
+          setAddrLandmark((prev) => prev || firstAddr.landmark || '');
+          setAddrCity((prev) => prev || firstAddr.city || '');
+          setAddrPincode((prev) => prev || firstAddr.pincode || '');
+          setAddrLat((prev) => (prev === null && typeof firstAddr.lat === 'number' ? firstAddr.lat : prev));
+          setAddrLng((prev) => (prev === null && typeof firstAddr.lng === 'number' ? firstAddr.lng : prev));
+        }
       }
     } catch {
       // Keep current session silently if offline
@@ -614,6 +698,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       }
       if (data.token && data.customer) {
         const cust = data.customer as CustomerProfile;
+        saveStoredCustomerSession(data.token);
         setCustomerToken(data.token);
         setCustomerProfile(cust);
         setCustomerRecentJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
@@ -660,22 +745,34 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   }
 
   function handleCustomerLogout() {
+    clearStoredCustomerSession();
     setCustomerToken('');
     setCustomerProfile(null);
     setCustomerRecentJobs([]);
     setShowCustomerOrders(false);
+    setShowCustomerCerts(false);
     setPendingDeliveryAuthResume(false);
     setPendingServicesAuthResume(false);
   }
 
   function requireValidPhoneOrFocus(): boolean {
+    const isPhoneRequired = Boolean(config.payment?.requireCustomerPhone);
+    const trimmedPhone = customerPhone.trim();
+    if (!isPhoneRequired && trimmedPhone === '') {
+      setPhoneValidationError(false);
+      return true;
+    }
     if (isValidTenDigitPhone(customerPhone)) {
       setPhoneValidationError(false);
       return true;
     }
     setPhoneValidationError(true);
     setErrorMsg(
-      lang === 'hi'
+      !isPhoneRequired && trimmedPhone !== ''
+        ? lang === 'hi'
+          ? 'कृपया 10 अंकों का सही मोबाइल नंबर दर्ज करें या नंबर बॉक्स खाली छोड़ दें (जरूरी नहीं)।'
+          : 'Enter a valid 10-digit mobile number or leave it blank (optional).'
+        : lang === 'hi'
         ? 'प्रिंट करने के लिए कृपया 10 अंकों का मोबाइल नंबर दर्ज करें।'
         : 'Please enter a valid 10-digit mobile number before uploading.'
     );
@@ -694,7 +791,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     try {
       const form = new FormData();
       for (const f of list) {
-        form.append('files', f);
+        form.append('files[]', f);
       }
       form.append('shopId', config.shopId);
       form.append('source', sourceMode);
@@ -752,6 +849,12 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     opts?: {
       colorMode?: ColorMode;
       paperSize?: PaperSize;
+      paperType?: PaperType;
+      copies?: number;
+      notes?: string;
+      isPhotoSheet?: boolean;
+      photoCount?: number;
+      photoSheetSummary?: string;
       skipPasswordCheck?: boolean;
     }
   ) {
@@ -783,8 +886,17 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       form.append('shopId', config.shopId);
       form.append('colorMode', opts?.colorMode || 'bw');
       form.append('paperSize', opts?.paperSize || 'A4');
+      form.append('paperType', opts?.paperType || 'normal');
+      if (opts?.isPhotoSheet) form.append('isPhotoSheet', 'true');
+      if (typeof opts?.photoCount === 'number' && opts.photoCount > 0) {
+        form.append('photoCount', String(opts.photoCount));
+      }
+      if (opts?.photoSheetSummary) {
+        form.append('photoSheetSummary', opts.photoSheetSummary);
+      }
       form.append('sides', 'single');
-      form.append('copies', '1');
+      form.append('copies', String(Math.max(1, opts?.copies || 1)));
+      if (opts?.notes) form.append('notes', opts.notes);
       form.append('pageRange', 'all');
       form.append('orientation', 'auto');
       form.append('source', sourceMode);
@@ -821,7 +933,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   async function replaceActiveJobFile(
     jobId: string,
     file: File,
-    opts?: { colorMode?: ColorMode; paperSize?: PaperSize }
+    opts?: {
+      colorMode?: ColorMode;
+      paperSize?: PaperSize;
+      paperType?: PaperType;
+      isPhotoSheet?: boolean;
+      photoCount?: number;
+      photoSheetSummary?: string;
+    }
   ) {
     setErrorMsg('');
     setUploading(true);
@@ -830,6 +949,16 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       form.append('file', file);
       if (opts?.colorMode) form.append('colorMode', opts.colorMode);
       if (opts?.paperSize) form.append('paperSize', opts.paperSize);
+      if (opts?.paperType) form.append('paperType', opts.paperType);
+      if (opts?.isPhotoSheet !== undefined) {
+        form.append('isPhotoSheet', opts.isPhotoSheet ? 'true' : 'false');
+      }
+      if (typeof opts?.photoCount === 'number' && opts.photoCount > 0) {
+        form.append('photoCount', String(opts.photoCount));
+      }
+      if (opts?.photoSheetSummary) {
+        form.append('photoSheetSummary', opts.photoSheetSummary);
+      }
 
       const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/replace-file`), {
         method: 'POST',
@@ -895,6 +1024,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     patch: {
       colorMode?: ColorMode;
       paperSize?: PaperSize;
+      paperType?: PaperType;
       sides?: PrintSides;
       copies?: number;
       pageRange?: string;
@@ -1310,6 +1440,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   async function updateOption(patch: {
     colorMode?: ColorMode;
     paperSize?: PaperSize;
+    paperType?: PaperType;
     sides?: PrintSides;
     copies?: number;
     pageRange?: string;
@@ -2113,12 +2244,18 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   <CheckCircle2 className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    {lang === 'hi' ? 'स्वागत है,' : 'Welcome,'} {customerProfile.name}{' '}
-                    <span className="font-mono text-xs text-slate-500">
-                      ({customerProfile.phone})
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                      {lang === 'hi' ? 'स्वागत है,' : 'Welcome,'} {customerProfile.name}{' '}
+                      <span className="font-mono text-xs text-slate-500">
+                        ({customerProfile.phone})
+                      </span>
+                    </p>
+                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>{lang === 'hi' ? '30 दिन ऑटो-लॉगिन' : '30-Day Auto-Login'}</span>
                     </span>
-                  </p>
+                  </div>
                   <p className="text-[11px] text-amber-800 font-medium tabular-nums">
                     {lang === 'hi' ? 'लॉयल्टी पॉइंट्स:' : 'Loyalty Points:'}{' '}
                     <strong className="font-mono">{customerProfile.loyaltyPoints} pts</strong> ·{' '}
@@ -2128,30 +2265,142 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowCustomerOrders((v) => !v);
-                    void refreshCustomerSession();
-                  }}
-                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <History className="w-3.5 h-3.5 text-blue-600" />
-                  <span>
-                    {lang === 'hi' ? 'मेरे ऑर्डर' : 'My Orders'} ({customerRecentJobs.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCustomerLogout}
-                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>{lang === 'hi' ? 'लॉगआउट' : 'Logout'}</span>
-                </button>
-              </div>
+              {(() => {
+                const profileDocs = (customerProfile.serviceRequests || []).flatMap((sr) => {
+                  const combined = [
+                    ...(sr.resultAttachments || []),
+                    ...(sr.resultAttachment ? [sr.resultAttachment] : []),
+                  ];
+                  const unique = combined.filter(
+                    (d, idx, arr) => arr.findIndex((x) => x.id === d.id) === idx
+                  );
+                  return unique.map((doc) => ({ sr, doc }));
+                });
+                const savedResumeCount = customerProfile.resumes?.length || 0;
+                return (
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomerCerts((v) => !v);
+                        setShowCustomerOrders(false);
+                        void refreshCustomerSession();
+                      }}
+                      className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                        showCustomerCerts
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                          : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                      }`}
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>
+                        {lang === 'hi' ? 'सर्टिफिकेट / PDF' : 'Certificates / PDFs'} ({profileDocs.length})
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setStudioPortalTab('resume')}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>
+                        {lang === 'hi' ? 'मेरे रेज़्यूमे' : 'My Resumes'} ({savedResumeCount})
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomerOrders((v) => !v);
+                        setShowCustomerCerts(false);
+                        void refreshCustomerSession();
+                      }}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <History className="w-3.5 h-3.5 text-blue-600" />
+                      <span>
+                        {lang === 'hi' ? 'मेरे ऑर्डर' : 'My Orders'} ({customerRecentJobs.length})
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleCustomerLogout}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>{lang === 'hi' ? 'लॉगआउट' : 'Logout'}</span>
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
+
+            {showCustomerCerts && (() => {
+              const profileDocs = (customerProfile.serviceRequests || []).flatMap((sr) => {
+                const combined = [
+                  ...(sr.resultAttachments || []),
+                  ...(sr.resultAttachment ? [sr.resultAttachment] : []),
+                ];
+                const unique = combined.filter(
+                  (d, idx, arr) => arr.findIndex((x) => x.id === d.id) === idx
+                );
+                return unique.map((doc) => ({ sr, doc }));
+              });
+              return (
+                <div className="pt-2.5 border-t border-slate-100 space-y-2">
+                  <p className="text-xs font-bold text-slate-800">
+                    {lang === 'hi'
+                      ? 'पूर्ण सेवाओं के प्रमाणपत्र, रसीदें व तैयार PDF (यहीं से डाउनलोड करें):'
+                      : 'Completed Service Certificates, Receipts & Output PDFs:'}
+                  </p>
+                  {profileDocs.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-1">
+                      {lang === 'hi'
+                        ? 'अभी किसी पूर्ण सेवा का PDF / प्रमाणपत्र अपलोड नहीं हुआ है।'
+                        : 'No completed service PDFs or certificates uploaded yet.'}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {profileDocs.map(({ sr, doc }) => {
+                        const dlUrl = apiUrl(
+                          `/api/service-requests/${sr.id}/attachment/${doc.id}?token=${encodeURIComponent(
+                            customerToken
+                          )}&download=1`
+                        );
+                        return (
+                          <div
+                            key={`${sr.id}-${doc.id}`}
+                            className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <span className="inline-block rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900 mr-1.5">
+                                {doc.fieldLabel || 'Certificate / PDF'}
+                              </span>
+                              <span className="font-semibold text-slate-900 truncate">
+                                {sr.serviceTitle}
+                              </span>
+                              <p className="text-[11px] font-mono text-slate-600 truncate mt-0.5">
+                                {sr.requestCode} · {doc.originalFilename}
+                              </p>
+                            </div>
+                            <a
+                              href={dlUrl}
+                              download={doc.originalFilename}
+                              className="min-h-[32px] inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-800 shrink-0"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>{lang === 'hi' ? 'डाउनलोड' : 'Download'}</span>
+                            </a>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {showCustomerOrders && (
               <div className="pt-2 border-t border-slate-100">
@@ -2204,7 +2453,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         )}
       </section>
 
-      {/* Workspace Switcher: Multi-File Print vs Customer Digital Services */}
+      {/* Workspace Switcher: Multi-File Print vs Free Resume Builder vs Customer Digital Services */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
         <button
           type="button"
@@ -2217,6 +2466,22 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         >
           <Printer className="w-4 h-4" />
           <span>{lang === 'hi' ? 'प्रिंट व फोटो स्टूडियो (Multi-File)' : 'Print & Photo Studio (Multi-File)'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStudioPortalTab('resume')}
+          className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            studioPortalTab === 'resume'
+              ? 'bg-indigo-600 text-white'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <FileText className="w-4 h-4" />
+          <span>
+            {lang === 'hi'
+              ? 'रेज़्यूमे बिल्डर (फ्री बनाएं · केवल प्रिंट पेमेंट)'
+              : 'Resume Builder (Free · Pay to Print)'}
+          </span>
         </button>
         <button
           type="button"
@@ -2260,6 +2525,31 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
             setShowCustomerAuthModal(true);
           }}
           onRefreshCustomerSession={() => void refreshCustomerSession()}
+        />
+      ) : studioPortalTab === 'resume' ? (
+        <ResumeBuilder
+          lang={lang}
+          customerToken={customerToken}
+          customerProfile={customerProfile}
+          savedResumes={customerProfile?.resumes || []}
+          pricing={config.pricing}
+          onRequireLogin={() => {
+            setCustomerAuthMode('login');
+            setCustAuthPhone(customerPhone);
+            setCustAuthError('');
+            setShowCustomerAuthModal(true);
+          }}
+          onRefreshCustomerSession={() => void refreshCustomerSession()}
+          onPayAndPrintResume={async (resumePdfFile, opts) => {
+            setStudioPortalTab('print');
+            await uploadFile(resumePdfFile, {
+              colorMode: opts.colorMode,
+              paperSize: opts.paperSize,
+              copies: opts.copies,
+              notes: opts.notes,
+              skipPasswordCheck: true,
+            });
+          }}
         />
       ) : (
         <>
@@ -2407,28 +2697,45 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   <span className="inline-flex items-center gap-1">
                     <Phone className="w-3.5 h-3.5 text-blue-600" />
                     <span>{t.customerPhone}</span>
-                    <span className="text-red-600 font-bold" aria-hidden="true">
-                      *
+                    {config.payment?.requireCustomerPhone && (
+                      <span className="text-red-600 font-bold" aria-hidden="true">
+                        *
+                      </span>
+                    )}
+                  </span>
+                  {config.payment?.requireCustomerPhone ? (
+                    <span className="text-[11px] font-semibold text-red-600">
+                      {lang === 'hi' ? 'अनिवार्य' : 'Required'}
                     </span>
-                  </span>
-                  <span className="text-[11px] font-semibold text-red-600">
-                    {lang === 'hi' ? 'अनिवार्य' : 'Required'}
-                  </span>
+                  ) : (
+                    <span className="text-[11px] font-medium text-slate-500">
+                      {lang === 'hi' ? '(वैकल्पिक — जरूरी नहीं)' : '(Optional)'}
+                    </span>
+                  )}
                 </label>
                 <input
                   ref={phoneInputRef}
                   type="tel"
-                  required
+                  required={Boolean(config.payment?.requireCustomerPhone)}
                   value={customerPhone}
                   onChange={(e) => {
                     const next = e.target.value;
                     setCustomerPhone(next);
-                    if (isValidTenDigitPhone(next)) {
+                    if (
+                      isValidTenDigitPhone(next) ||
+                      (!config.payment?.requireCustomerPhone && next.trim() === '')
+                    ) {
                       setPhoneValidationError(false);
                       setErrorMsg('');
                     }
                   }}
-                  placeholder="+91 98XXXXXXXX"
+                  placeholder={
+                    config.payment?.requireCustomerPhone
+                      ? '+91 98XXXXXXXX'
+                      : lang === 'hi'
+                      ? 'वैकल्पिक (+91 98XXXXXXXX)'
+                      : 'Optional (+91 98XXXXXXXX)'
+                  }
                   className={`w-full min-h-[44px] rounded-lg border px-3 text-sm text-slate-900 font-mono tabular-nums focus:outline-none ${
                     phoneValidationError
                       ? 'border-red-500 bg-red-50/40 focus:border-red-600'
@@ -2440,9 +2747,13 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                     phoneValidationError ? 'text-red-600 font-medium' : 'text-slate-500'
                   }`}
                 >
-                  {lang === 'hi'
-                    ? 'प्रिंट अपलोड करने के लिए 10 अंकों का मोबाइल नंबर ज़रूरी है।'
-                    : 'A valid 10-digit mobile number is required before printing.'}
+                  {config.payment?.requireCustomerPhone
+                    ? lang === 'hi'
+                      ? 'प्रिंट अपलोड करने के लिए 10 अंकों का मोबाइल नंबर ज़रूरी है।'
+                      : 'A valid 10-digit mobile number is required before printing.'
+                    : lang === 'hi'
+                    ? 'मोबाइल नंबर डालना जरूरी नहीं है — बिना नंबर डाले भी सीधे अपलोड व प्रिंट कर सकते हैं।'
+                    : 'Optional — you can upload and print directly without entering a mobile number.'}
                 </p>
               </div>
             </div>
@@ -2536,7 +2847,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   {
                     id: 'passport' as StudioToolMode,
                     icon: <UserSquare2 className="w-3.5 h-3.5 text-blue-600" />,
-                    label: lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo',
+                    label: lang === 'hi' ? 'पासपोर्ट + अन्य फोटो' : 'Passport + Image (1 Page)',
                   },
                   {
                     id: 'a4grid' as StudioToolMode,
@@ -2620,9 +2931,26 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   </span>
                 </div>
                 <div className="py-3 flex items-center justify-between">
+                  <span className="text-slate-700">
+                    {lang === 'hi' ? 'पासपोर्ट / मल्टी फोटो (1 फोटो)' : 'Per Photo (Multi-Photo Sheet)'}
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-slate-900">
+                    ₹{(config.pricing.photoPerUnitRate ?? 5).toFixed(2)} / photo
+                  </span>
+                </div>
+                <div className="py-3 flex items-center justify-between">
                   <span className="text-slate-700">Photo 4×6 Glossy</span>
                   <span className="font-mono font-semibold tabular-nums text-slate-900">
                     ₹{config.pricing.photo4x6Rate.toFixed(2)} / sheet
+                  </span>
+                </div>
+                <div className="py-3 flex items-center justify-between text-xs">
+                  <span className="text-slate-600">
+                    {lang === 'hi' ? 'पेपर अपग्रेड (80 / 100 GSM / ग्लॉसी)' : 'Paper Quality (80 / 100 GSM / Glossy)'}
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-slate-800">
+                    +₹{config.pricing.paper80GsmExtra ?? 1} / +₹{config.pricing.paper100GsmExtra ?? 3} / +₹
+                    {config.pricing.paperGlossyExtra ?? 15}
                   </span>
                 </div>
                 <div className="py-3 flex items-center justify-between">
@@ -2898,6 +3226,21 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
               {/* Document Preview Window */}
               <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2">
+                  <span className="text-xs font-semibold text-slate-700">
+                    {lang === 'hi'
+                      ? `डॉक्यूमेंट प्रीव्यू (${activeJob.printablePages}/${activeJob.detectedPages} पेज)`
+                      : `Document Preview (${activeJob.printablePages}/${activeJob.detectedPages} pages)`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSinglePreview(true)}
+                    className="min-h-[30px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{lang === 'hi' ? 'प्रिंट प्रीव्यू देखें' : 'Full Print Preview'}</span>
+                  </button>
+                </div>
                 {isImage ? (
                   <img
                     src={apiUrl(`/api/jobs/${activeJob.id}/file?v=${previewNonce}`)}
@@ -2992,6 +3335,66 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                         {size.replace('_', ' ')}
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                {/* Paper Quality & Automatic Printer Property */}
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <label className="block text-xs font-medium text-slate-600">
+                      {lang === 'hi' ? 'पेपर क्वालिटी (Paper Type)' : 'Paper Quality'}
+                    </label>
+                    {activeJob.printerProfile && (
+                      <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                        {lang === 'hi' ? 'ऑटो प्रिंटर:' : 'Auto Printer:'}{' '}
+                        {getPrinterProfileLabel(activeJob.printerProfile, lang)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { id: 'normal', labelEn: 'Normal', labelHi: 'नॉर्मल', extra: 0 },
+                        {
+                          id: 'gsm_80',
+                          labelEn: '80 GSM',
+                          labelHi: '80 GSM',
+                          extra: config.pricing.paper80GsmExtra ?? 1,
+                        },
+                        {
+                          id: 'gsm_100',
+                          labelEn: '100 GSM',
+                          labelHi: '100 GSM',
+                          extra: config.pricing.paper100GsmExtra ?? 3,
+                        },
+                        {
+                          id: 'glossy',
+                          labelEn: 'Glossy Photo',
+                          labelHi: 'ग्लॉसी फोटो',
+                          extra: config.pricing.paperGlossyExtra ?? 15,
+                        },
+                      ] as const
+                    ).map((pq) => {
+                      const activePt = activeJob.options.paperType || 'normal';
+                      return (
+                        <button
+                          key={pq.id}
+                          type="button"
+                          disabled={isOrderConfirmed}
+                          onClick={() => void updateOption({ paperType: pq.id })}
+                          className={`min-h-[44px] rounded-lg border px-2.5 py-1.5 text-left text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+                            activePt === pq.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-800'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="block">{lang === 'hi' ? pq.labelHi : pq.labelEn}</span>
+                          <span className="block text-[10px] font-mono text-slate-500">
+                            {pq.extra > 0 ? `+₹${pq.extra}/sheet` : 'Standard'}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -3160,24 +3563,71 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
             {/* Price Breakdown */}
             <div className="space-y-2.5 text-sm">
-              <div className="flex justify-between text-slate-600">
-                <span>{t.printablePages}</span>
-                <span className="font-mono tabular-nums text-slate-900">
-                  {activeJob.printablePages} × {activeJob.options.copies} copies
-                </span>
-              </div>
-              <div className="flex justify-between text-slate-600">
-                <span>{t.unitRate}</span>
-                <span className="font-mono tabular-nums text-slate-900">
-                  ₹{(activeJob.pricingBreakdown.unitRate * activeJob.pricingBreakdown.multiplier).toFixed(2)}
-                </span>
-              </div>
+              {activeJob.options.isPhotoSheet &&
+              (activeJob.pricingBreakdown.photoCount || activeJob.options.photoCount) ? (
+                <>
+                  <div className="flex justify-between text-slate-700 font-medium">
+                    <span>
+                      {lang === 'hi' ? 'फोटो गिनती (Per Photo)' : 'Photo Count Billing'}
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      {activeJob.options.photoCount || activeJob.pricingBreakdown.photoCount} ×{' '}
+                      {activeJob.options.copies} × ₹
+                      {(activeJob.pricingBreakdown.photoUnitRate ?? config.pricing.photoPerUnitRate ?? 5).toFixed(2)}{' '}
+                      = ₹{(activeJob.pricingBreakdown.photoCharge ?? 0).toFixed(2)}
+                    </span>
+                  </div>
+                  {activeJob.options.photoSheetSummary && (
+                    <p className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[11px] font-mono text-slate-600">
+                      {activeJob.options.photoSheetSummary}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex justify-between text-slate-600">
+                    <span>{t.printablePages}</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      {activeJob.printablePages} × {activeJob.options.copies} copies
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>{t.unitRate}</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      ₹{(activeJob.pricingBreakdown.unitRate * activeJob.pricingBreakdown.multiplier).toFixed(2)}
+                    </span>
+                  </div>
+                </>
+              )}
+              {(activeJob.pricingBreakdown.paperSurcharge ?? 0) > 0 && (
+                <div className="flex justify-between text-slate-700">
+                  <span>
+                    {lang === 'hi' ? 'पेपर क्वालिटी' : 'Paper Quality'} (
+                    {getPaperTypeLabel(activeJob.options.paperType, lang)})
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-900">
+                    +₹{(activeJob.pricingBreakdown.paperSurcharge ?? 0).toFixed(2)}
+                  </span>
+                </div>
+              )}
               {activeJob.pricingBreakdown.duplexDiscount > 0 && (
                 <div className="flex justify-between text-emerald-700">
                   <span>{t.duplexDiscount}</span>
                   <span className="font-mono tabular-nums">
                     -₹{activeJob.pricingBreakdown.duplexDiscount.toFixed(2)}
                   </span>
+                </div>
+              )}
+              {(activeJob.photoApprovalStatus === 'pending_approval' ||
+                (config.payment.requirePhotoAdminApproval !== false &&
+                  (activeJob.options.isPhotoSheet ||
+                    activeJob.options.paperType === 'glossy' ||
+                    activeJob.options.paperSize === 'Photo_4x6' ||
+                    (activeJob.mimeType.startsWith('image/') && activeJob.options.colorMode === 'color')))) && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                  {lang === 'hi'
+                    ? 'फोटो प्रिंट नियम: पेमेंट के बाद शॉप एडमिन के Approve करने पर ही प्रिंटर शुरू होगा।'
+                    : 'Photo Print Policy: Starts printing after Shop Admin reviews & approves.'}
                 </div>
               )}
               {(activeJob.pricingBreakdown.deliveryCharge ?? 0) > 0 && (
@@ -4062,6 +4512,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
           initialMode={studioMode}
           initialImageUrl={studioInitialImg}
           initialFilename={studioInitialName}
+          pricing={config.pricing}
           onClose={() => {
             setStudioOpen(false);
             setStudioEditingJobId(null);
@@ -4072,7 +4523,10 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
               const targetId = studioEditingJobId;
               setStudioEditingJobId(null);
               await replaceActiveJobFile(targetId, editedFile, recOpts);
-            } else if (!isValidTenDigitPhone(customerPhone)) {
+            } else if (
+              (Boolean(config.payment?.requireCustomerPhone) || customerPhone.trim() !== '') &&
+              !isValidTenDigitPhone(customerPhone)
+            ) {
               setPendingEditedUpload({ file: editedFile, opts: recOpts });
               requireValidPhoneOrFocus();
             } else {
@@ -4226,6 +4680,27 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {showSinglePreview && activeJob && (
+        <PrintPreviewModal
+          lang={lang}
+          items={[
+            {
+              id: activeJob.id,
+              filename: activeJob.originalFilename,
+              url: apiUrl(`/api/jobs/${activeJob.id}/file?forPrint=1&v=${previewNonce}`),
+              mimeType: activeJob.mimeType,
+              detectedPages: activeJob.detectedPages,
+              pageRange: pageRangeInput || activeJob.options.pageRange || 'all',
+              colorMode: activeJob.options.colorMode,
+              paperSize: activeJob.options.paperSize,
+              copies: activeJob.options.copies,
+            },
+          ]}
+          title={lang === 'hi' ? 'प्रिंट प्रीव्यू (Print Preview)' : 'Print Preview'}
+          onClose={() => setShowSinglePreview(false)}
+        />
       )}
 
       {/* Google AdSense Bottom Banner (when configured in Admin Settings) */}

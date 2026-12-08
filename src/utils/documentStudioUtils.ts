@@ -182,6 +182,65 @@ export async function renderPdfPagesAsImages(
   return urls;
 }
 
+export async function renderSelectedPdfPagePreviews(
+  fileOrBytes: File | Uint8Array | ArrayBuffer,
+  pageRange = 'all',
+  maxRender = 24
+): Promise<{
+  totalPages: number;
+  selectedPages: number[];
+  renderedPages: Array<{ pageNumber: number; dataUrl: string }>;
+}> {
+  const raw =
+    fileOrBytes instanceof Uint8Array
+      ? fileOrBytes
+      : fileOrBytes instanceof ArrayBuffer
+      ? new Uint8Array(fileOrBytes)
+      : new Uint8Array(await fileOrBytes.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({ data: raw.slice() });
+  const pdfDoc = await loadingTask.promise;
+  const totalPages = pdfDoc.numPages;
+  const selectedPages = parsePageRangeNumbers(pageRange, totalPages);
+  const toRender = selectedPages.slice(0, maxRender);
+  const renderedPages: Array<{ pageNumber: number; dataUrl: string }> = [];
+
+  try {
+    for (const pNum of toRender) {
+      const page = await pdfDoc.getPage(pNum);
+      const baseVp = page.getViewport({ scale: 1.0 });
+      const scale = Math.min(2.0, Math.max(1.1, 1100 / Math.max(baseVp.width, baseVp.height)));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        canvas,
+        viewport,
+      }).promise;
+
+      renderedPages.push({
+        pageNumber: pNum,
+        dataUrl: canvas.toDataURL('image/jpeg', 0.88),
+      });
+      page.cleanup();
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await pdfDoc.cleanup();
+    await loadingTask.destroy();
+  }
+
+  return { totalPages, selectedPages, renderedPages };
+}
+
 export function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -395,6 +454,242 @@ export async function renderPassportSheetCanvases(
   }
 
   return { canvases, pagePt };
+}
+
+export type MultiPhotoPaper = 'A4' | 'A3' | 'Photo_4x6';
+
+export interface PhotoSheetItem {
+  id: string;
+  name: string;
+  dataUrl: string;
+  quantity: number;
+  widthMm: number;
+  heightMm: number;
+  fitMode: 'cover' | 'contain';
+  label?: string;
+}
+
+export interface MultiPhotoSheetConfig {
+  items: PhotoSheetItem[];
+  paper: MultiPhotoPaper;
+  showBorder: boolean;
+  gapMm: number;
+  fitSinglePage?: boolean;
+}
+
+export interface MultiPhotoPlacement {
+  itemId: string;
+  pageIndex: number;
+  xMm: number;
+  yMm: number;
+  wMm: number;
+  hMm: number;
+  fitMode: 'cover' | 'contain';
+  dataUrl: string;
+  name: string;
+}
+
+export interface MultiPhotoLayoutResult {
+  paperMm: { w: number; h: number };
+  pagePt: [number, number];
+  placements: MultiPhotoPlacement[];
+  totalPages: number;
+  totalPhotos: number;
+  scaleApplied: number;
+}
+
+export function packMultiPhotoLayout(cfg: MultiPhotoSheetConfig): MultiPhotoLayoutResult {
+  const paperMm =
+    cfg.paper === 'Photo_4x6'
+      ? { w: 152.4, h: 101.6 }
+      : cfg.paper === 'A3'
+      ? { w: 297, h: 420 }
+      : { w: 210, h: 297 };
+  const pagePt: [number, number] =
+    cfg.paper === 'Photo_4x6'
+      ? [432, 288]
+      : cfg.paper === 'A3'
+      ? [841.89, 1190.55]
+      : [595.28, 841.89];
+
+  const marginMm = cfg.paper === 'Photo_4x6' ? 4 : cfg.paper === 'A3' ? 10 : 8;
+  const baseGapMm = Math.max(0, Math.min(20, Number(cfg.gapMm ?? 3)));
+  const usableW = Math.max(10, paperMm.w - marginMm * 2);
+  const usableH = Math.max(10, paperMm.h - marginMm * 2);
+
+  interface ExpandedSlot {
+    itemId: string;
+    name: string;
+    dataUrl: string;
+    wMm: number;
+    hMm: number;
+    fitMode: 'cover' | 'contain';
+  }
+
+  const runShelfPack = (scaleFactor: number) => {
+    const gapMm = scaleFactor < 1 && baseGapMm > 0 ? Math.max(0.8, baseGapMm * scaleFactor) : baseGapMm;
+    const minDim = scaleFactor < 1 ? 6 : 10;
+    const expanded: ExpandedSlot[] = [];
+
+    for (const item of cfg.items) {
+      if (!item.dataUrl) continue;
+      const qty = Math.max(0, Math.min(200, Math.floor(Number(item.quantity) || 0)));
+      if (qty <= 0) continue;
+      const rawW = Number(item.widthMm) || 35;
+      const rawH = Number(item.heightMm) || 45;
+      const wMm = Math.max(minDim, Math.min(usableW, rawW * scaleFactor));
+      const hMm = Math.max(minDim, Math.min(usableH, rawH * scaleFactor));
+      for (let k = 0; k < qty; k++) {
+        expanded.push({
+          itemId: item.id,
+          name: item.name,
+          dataUrl: item.dataUrl,
+          wMm,
+          hMm,
+          fitMode: item.fitMode === 'contain' ? 'contain' : 'cover',
+        });
+      }
+    }
+
+    // Group identical heights cleanly via stable sort descending by rounded height
+    const sorted = [...expanded].sort((a, b) => Math.round(b.hMm * 10) - Math.round(a.hMm * 10));
+
+    const placements: MultiPhotoPlacement[] = [];
+    let pageIndex = 0;
+    let curX = marginMm;
+    let curY = marginMm;
+    let rowMaxH = 0;
+
+    for (const slot of sorted) {
+      if (curX > marginMm + 0.01 && curX + slot.wMm > paperMm.w - marginMm + 0.01) {
+        curX = marginMm;
+        curY += rowMaxH + gapMm;
+        rowMaxH = 0;
+      }
+      if (curY > marginMm + 0.01 && curY + slot.hMm > paperMm.h - marginMm + 0.01) {
+        pageIndex += 1;
+        curX = marginMm;
+        curY = marginMm;
+        rowMaxH = 0;
+      }
+      placements.push({
+        itemId: slot.itemId,
+        pageIndex,
+        xMm: Math.round(curX * 100) / 100,
+        yMm: Math.round(curY * 100) / 100,
+        wMm: slot.wMm,
+        hMm: slot.hMm,
+        fitMode: slot.fitMode,
+        dataUrl: slot.dataUrl,
+        name: slot.name,
+      });
+      curX += slot.wMm + gapMm;
+      rowMaxH = Math.max(rowMaxH, slot.hMm);
+    }
+
+    return {
+      placements,
+      totalPages: placements.length > 0 ? pageIndex + 1 : 1,
+      totalPhotos: placements.length,
+    };
+  };
+
+  const fullPack = runShelfPack(1);
+  if (!cfg.fitSinglePage || fullPack.totalPages <= 1 || fullPack.totalPhotos === 0) {
+    return {
+      paperMm,
+      pagePt,
+      placements: fullPack.placements,
+      totalPages: fullPack.totalPages,
+      totalPhotos: fullPack.totalPhotos,
+      scaleApplied: 1,
+    };
+  }
+
+  let low = 0.12;
+  let high = 1.0;
+  let bestPack = runShelfPack(low);
+  let bestScale = low;
+
+  for (let i = 0; i < 16; i++) {
+    const mid = (low + high) / 2;
+    const candidate = runShelfPack(mid);
+    if (candidate.totalPages <= 1) {
+      bestPack = candidate;
+      bestScale = mid;
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  return {
+    paperMm,
+    pagePt,
+    placements: bestPack.placements,
+    totalPages: bestPack.totalPages,
+    totalPhotos: bestPack.totalPhotos,
+    scaleApplied: Math.round(bestScale * 100) / 100,
+  };
+}
+
+export async function renderMultiPhotoSheetCanvases(
+  cfg: MultiPhotoSheetConfig,
+  dpi = 200
+): Promise<{
+  canvases: HTMLCanvasElement[];
+  pagePt: [number, number];
+  totalPages: number;
+  totalPhotos: number;
+  scaleApplied: number;
+}> {
+  const layout = packMultiPhotoLayout(cfg);
+  const mmToPx = (mm: number) => Math.round((mm / 25.4) * dpi);
+  const pageWpx = mmToPx(layout.paperMm.w);
+  const pageHpx = mmToPx(layout.paperMm.h);
+
+  const uniqueUrls = Array.from(new Set(layout.placements.map((p) => p.dataUrl)));
+  const imgEntries = await Promise.all(
+    uniqueUrls.map(async (u) => [u, await loadImageElement(u)] as const)
+  );
+  const imgMap = new Map<string, HTMLImageElement>(imgEntries);
+
+  const canvases: HTMLCanvasElement[] = [];
+  for (let p = 0; p < layout.totalPages; p++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = pageWpx;
+    canvas.height = pageHpx;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pageWpx, pageHpx);
+
+    const pagePlacements = layout.placements.filter((pl) => pl.pageIndex === p);
+    for (const pl of pagePlacements) {
+      const img = imgMap.get(pl.dataUrl);
+      if (!img) continue;
+      const x = mmToPx(pl.xMm);
+      const y = mmToPx(pl.yMm);
+      const w = Math.max(4, mmToPx(pl.wMm));
+      const h = Math.max(4, mmToPx(pl.hMm));
+      drawImageContainOrCover(ctx, img, x, y, w, h, pl.fitMode);
+      if (cfg.showBorder) {
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = Math.max(1, Math.round(dpi / 150));
+        ctx.strokeRect(x, y, w, h);
+      }
+    }
+    canvases.push(canvas);
+  }
+
+  return {
+    canvases,
+    pagePt: layout.pagePt,
+    totalPages: layout.totalPages,
+    totalPhotos: layout.totalPhotos,
+    scaleApplied: layout.scaleApplied,
+  };
 }
 
 export interface A4GridConfig {

@@ -112,6 +112,8 @@ function Enqueue-Log([string]$level, [string]$msg) {
 $workerCode = {
   param($cfg, $pcName, $TempDir, $shared)
   Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+  Add-Type -AssemblyName System.Printing -ErrorAction SilentlyContinue
+  Add-Type -AssemblyName ReachFramework -ErrorAction SilentlyContinue
   $headers = @{ "X-Agent-Key" = $cfg.agentKey; "X-PC-Name" = $pcName }
 
   function Push-Log([string]$lvl, [string]$txt) {
@@ -159,6 +161,49 @@ $workerCode = {
     })
   }
 
+  function Resolve-JobPrinterProfile($job) {
+    $raw = if ($job.printerProfile) { ([string]$job.printerProfile).Trim() } else { "" }
+    if ($raw -in @("standard_bw", "standard_color", "high_photo_glossy")) { return $raw }
+    $cm = if ($job.options -and $job.options.colorMode) { [string]$job.options.colorMode } else { "bw" }
+    if ($cm -ne "color") { return "standard_bw" }
+    $pt = if ($job.options -and $job.options.paperType) { [string]$job.options.paperType } else { "normal" }
+    $ps = if ($job.options -and $job.options.paperSize) { [string]$job.options.paperSize } else { "A4" }
+    $isPhoto = [bool]$job.isPhotoSheet -or ($pt -eq "glossy") -or ($ps -eq "Photo_4x6")
+    if ($isPhoto) { return "high_photo_glossy" }
+    return "standard_color"
+  }
+
+  function Apply-PrinterPropertiesForJob([string]$printerName, [string]$printerProfile) {
+    if ([string]::IsNullOrWhiteSpace($printerName)) { return "" }
+    try {
+      $lps = New-Object System.Printing.LocalPrintServer
+      $pq = $lps.GetPrintQueue($printerName)
+      if (-not $pq) { return "" }
+      $pt = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
+      if (-not $pt) { return "" }
+      if ($printerProfile -eq "high_photo_glossy") {
+        try { $pt.PageMediaType = [System.Printing.PageMediaType]::PhotographicGlossy } catch { }
+        try { $pt.OutputQuality = [System.Printing.OutputQuality]::Photographic } catch {
+          try { $pt.OutputQuality = [System.Printing.OutputQuality]::High } catch { }
+        }
+        try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+      } elseif ($printerProfile -eq "standard_color") {
+        try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+      } else {
+        try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $pt.OutputColor = [System.Printing.OutputColor]::Monochrome } catch { }
+      }
+      $pq.UserPrintTicket = $pt
+      $pq.Commit()
+      return $printerProfile
+    } catch {
+      return ""
+    }
+  }
+
   function New-IppAttr([byte]$tag, [string]$name, [byte[]]$valBytes) {
     $nb = [System.Text.Encoding]::UTF8.GetBytes($name)
     $nLen = [BitConverter]::GetBytes([uint16]$nb.Length); [Array]::Reverse($nLen)
@@ -169,7 +214,7 @@ $workerCode = {
     return $ms.ToArray()
   }
 
-  function Send-Ipp([string]$httpUrl, [string]$jobName, [string]$docFmt, [int]$copies, [bool]$duplex, [byte[]]$fileBytes) {
+  function Build-IppPayload([string]$httpUrl, [string]$jobName, [string]$docFmt, [int]$copies, [bool]$duplex, [string]$printerProfile, [byte[]]$fileBytes, [bool]$includeExtended) {
     $ippUri = ($httpUrl -replace '^https://','ipps://' -replace '^http://','ipp://')
     $ms = New-Object System.IO.MemoryStream
     $hdr = [byte[]]@(0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01)
@@ -190,9 +235,29 @@ $workerCode = {
     $bCopies = New-IppAttr 0x21 "copies" $cBytes; $ms.Write($bCopies, 0, $bCopies.Length)
     $sidesStr = if ($duplex) { "two-sided-long-edge" } else { "one-sided" }
     $bSides = New-IppAttr 0x44 "sides" ([System.Text.Encoding]::UTF8.GetBytes($sidesStr)); $ms.Write($bSides, 0, $bSides.Length)
+    if ($includeExtended) {
+      $cmStr = if ($printerProfile -eq "standard_bw") { "monochrome" } else { "color" }
+      $bColor = New-IppAttr 0x44 "print-color-mode" ([System.Text.Encoding]::UTF8.GetBytes($cmStr)); $ms.Write($bColor, 0, $bColor.Length)
+      $pqInt = if ($printerProfile -eq "high_photo_glossy") { 5 } else { 4 }
+      $pqBytes = [BitConverter]::GetBytes([int32]$pqInt); [Array]::Reverse($pqBytes)
+      $bQual = New-IppAttr 0x23 "print-quality" $pqBytes; $ms.Write($bQual, 0, $bQual.Length)
+      $mediaStr = if ($printerProfile -eq "high_photo_glossy") { "photographic-glossy" } else { "stationery" }
+      $bMedia = New-IppAttr 0x44 "media-type" ([System.Text.Encoding]::UTF8.GetBytes($mediaStr)); $ms.Write($bMedia, 0, $bMedia.Length)
+    }
     $ms.WriteByte(0x03); $ms.Write($fileBytes, 0, $fileBytes.Length)
-    $resp = Invoke-WebRequest -Uri $httpUrl -Method Post -ContentType "application/ipp" -Body ($ms.ToArray()) -TimeoutSec 15 -UseBasicParsing
-    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) { throw "IPP HTTP $($resp.StatusCode)" }
+    return $ms.ToArray()
+  }
+
+  function Send-Ipp([string]$httpUrl, [string]$jobName, [string]$docFmt, [int]$copies, [bool]$duplex, [string]$printerProfile, [byte[]]$fileBytes) {
+    try {
+      $payload = Build-IppPayload $httpUrl $jobName $docFmt $copies $duplex $printerProfile $fileBytes $true
+      $resp = Invoke-WebRequest -Uri $httpUrl -Method Post -ContentType "application/ipp" -Body $payload -TimeoutSec 15 -UseBasicParsing
+      if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) { throw "IPP HTTP $($resp.StatusCode)" }
+    } catch {
+      $payload2 = Build-IppPayload $httpUrl $jobName $docFmt $copies $duplex $printerProfile $fileBytes $false
+      $resp2 = Invoke-WebRequest -Uri $httpUrl -Method Post -ContentType "application/ipp" -Body $payload2 -TimeoutSec 15 -UseBasicParsing
+      if ($resp2.StatusCode -lt 200 -or $resp2.StatusCode -ge 300) { throw "IPP HTTP $($resp2.StatusCode)" }
+    }
   }
 
   function Send-Tcp9100([string]$targetHost, [int]$port, [byte[]]$fileBytes, [int]$copies) {
@@ -206,12 +271,33 @@ $workerCode = {
     }
   }
 
-  function Send-ImagePrint([string]$filePath, [string]$printerName, [int]$copies, [bool]$landscape) {
+  function Send-ImagePrint([string]$filePath, [string]$printerName, [int]$copies, [bool]$landscape, [string]$printerProfile, [string]$paperSize) {
     $img = [System.Drawing.Image]::FromFile($filePath)
     try {
       $pd = New-Object System.Drawing.Printing.PrintDocument
       if (-not [string]::IsNullOrWhiteSpace($printerName)) { $pd.PrinterSettings.PrinterName = $printerName }
       $pd.PrinterSettings.Copies = [int16][Math]::Max(1, [Math]::Min(100, $copies))
+      $pd.DefaultPageSettings.Color = ($printerProfile -ne "standard_bw")
+      try {
+        $resList = @($pd.PrinterSettings.PrinterResolutions)
+        if ($printerProfile -eq "high_photo_glossy") {
+          $hi = $resList | Where-Object { $_.Kind -eq [System.Drawing.Printing.PrinterResolutionKind]::High } | Select-Object -First 1
+          if (-not $hi) { $hi = $resList | Sort-Object X -Descending | Select-Object -First 1 }
+          if ($hi) { $pd.DefaultPageSettings.PrinterResolution = $hi }
+        } else {
+          $med = $resList | Where-Object { $_.Kind -eq [System.Drawing.Printing.PrinterResolutionKind]::Medium } | Select-Object -First 1
+          if ($med) { $pd.DefaultPageSettings.PrinterResolution = $med }
+        }
+        if ($paperSize) {
+          $pattern = switch ($paperSize) {
+            "A3" { "A3" }
+            "Photo_4x6" { "4x6|4 x 6|10x15|Postcard" }
+            default { "A4" }
+          }
+          $psMatch = @($pd.PrinterSettings.PaperSizes) | Where-Object { $_.PaperName -match $pattern } | Select-Object -First 1
+          if ($psMatch) { $pd.DefaultPageSettings.PaperSize = $psMatch }
+        }
+      } catch { }
       if ($landscape -or ($img.Width -gt $img.Height)) { $pd.DefaultPageSettings.Landscape = $true }
       $pd.add_PrintPage({
         param($sender, $ev)
@@ -245,19 +331,22 @@ $workerCode = {
     $copies = [Math]::Max(1, [int]$job.options.copies)
     $duplex = ($job.options.sides -eq "double")
     $netEp = [string]$job.networkEndpoint
+    $printerProfile = Resolve-JobPrinterProfile $job
+    $paperSize = if ($job.options -and $job.options.paperSize) { [string]$job.options.paperSize } else { "A4" }
+    $profileTag = "[$printerProfile]"
 
     if (-not [string]::IsNullOrWhiteSpace($netEp) -and ($ext -in @(".pdf", ".jpg", ".jpeg", ".png", ".txt", ".csv"))) {
       $bytes = [System.IO.File]::ReadAllBytes($localFile)
       if ($netEp -match '^socket://([^/:]+)(?::(\d+))?') {
         $h = $Matches[1]; $pt = if ($Matches[2]) { [int]$Matches[2] } else { 9100 }
         Send-Tcp9100 $h $pt $bytes $copies
-        return "Printed via Shop PC -> RAW TCP ($h`:$pt)"
+        return "Printed via Shop PC -> RAW TCP ($h`:$pt) $profileTag"
       }
       if ($netEp -match '^(https?|ipps?)://') {
         $httpUrl = ($netEp -replace '^ipps://','https://' -replace '^ipp://','http://')
         $fmt = switch ($ext) { ".pdf"{"application/pdf"} ".jpg"{"image/jpeg"} ".jpeg"{"image/jpeg"} ".png"{"image/png"} default{"text/plain"} }
-        Send-Ipp $httpUrl "$($job.code) $($job.originalFilename)" $fmt $copies $duplex $bytes
-        return "Printed via Shop PC -> IPP ($httpUrl)"
+        Send-Ipp $httpUrl "$($job.code) $($job.originalFilename)" $fmt $copies $duplex $printerProfile $bytes
+        return "Printed via Shop PC -> IPP ($httpUrl) $profileTag"
       }
     }
 
@@ -267,16 +356,21 @@ $workerCode = {
       if ($def) { $resolved = [string]$def.Name }
     }
 
+    $appliedProf = Apply-PrinterPropertiesForJob $resolved $printerProfile
+    if ($appliedProf) {
+      Push-Log "INFO" "Printer property switched on $resolved -> $appliedProf"
+    }
+
     if ($ext -in @(".jpg", ".jpeg", ".png", ".bmp", ".gif")) {
-      Send-ImagePrint $localFile $resolved $copies ($job.options.orientation -eq "landscape")
-      return "Printed image ($resolved)"
+      Send-ImagePrint $localFile $resolved $copies ($job.options.orientation -eq "landscape") $printerProfile $paperSize
+      return "Printed image ($resolved) $profileTag"
     }
     if ($ext -in @(".txt", ".csv")) {
       $txt = Get-Content -Path $localFile -Raw
       for ($c = 1; $c -le $copies; $c++) {
         if ($resolved) { $txt | Out-Printer -Name $resolved } else { $txt | Out-Printer }
       }
-      return "Printed text ($resolved)"
+      return "Printed text ($resolved) $profileTag"
     }
     if ($ext -eq ".pdf") {
       $exe = Find-PdfExe
@@ -284,21 +378,24 @@ $workerCode = {
         if ($exe -like "*SumatraPDF*") {
           $rawRange = if ($job.options -and $job.options.pageRange) { ([string]$job.options.pageRange).Trim() } else { "all" }
           $cleanRange = ($rawRange -replace '\s+', '')
-          $rangeFlag = ""
+          $settingsParts = @()
           if (-not $isSliced -and -not [string]::IsNullOrWhiteSpace($cleanRange) -and $cleanRange.ToLower() -ne "all" -and ($cleanRange -match '^[0-9,\-]+$')) {
-            $rangeFlag = "-print-settings `"$cleanRange`" "
+            $settingsParts += $cleanRange
           }
+          $settingsParts += $(if ($printerProfile -eq "standard_bw") { "monochrome" } else { "color" })
+          $settingsStr = ($settingsParts -join ",")
+          $rangeFlag = if ($settingsStr) { "-print-settings `"$settingsStr`" " } else { "" }
           $arg = if ($resolved) { "-print-to `"$resolved`" $rangeFlag-silent `"$localFile`"" } else { "-print-to-default $rangeFlag-silent `"$localFile`"" }
           for ($c = 1; $c -le $copies; $c++) {
             $proc = Start-Process -FilePath $exe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
           }
-          return "Printed PDF via SumatraPDF ($resolved)"
+          return "Printed PDF via SumatraPDF ($resolved) $profileTag"
         } else {
           for ($c = 1; $c -le $copies; $c++) {
             Start-Process -FilePath $exe -ArgumentList "/n /t `"$localFile`" `"$resolved`"" -WindowStyle Hidden -Wait
           }
-          return "Printed PDF via Reader ($resolved)"
+          return "Printed PDF via Reader ($resolved) $profileTag"
         }
       }
       if ($resolved) {
@@ -309,11 +406,11 @@ $workerCode = {
           if ($lanIp) {
             $bytes = [System.IO.File]::ReadAllBytes($localFile)
             try {
-              Send-Ipp "http://$lanIp`:631/ipp/print" "$($job.code)" "application/pdf" $copies $duplex $bytes
-              return "Printed PDF direct IPP ($lanIp)"
+              Send-Ipp "http://$lanIp`:631/ipp/print" "$($job.code)" "application/pdf" $copies $duplex $printerProfile $bytes
+              return "Printed PDF direct IPP ($lanIp) $profileTag"
             } catch {
               Send-Tcp9100 $lanIp 9100 $bytes $copies
-              return "Printed PDF direct TCP 9100 ($lanIp)"
+              return "Printed PDF direct TCP 9100 ($lanIp) $profileTag"
             }
           }
         }
@@ -333,7 +430,7 @@ $workerCode = {
         Start-Process -FilePath $localFile -Verb Print -WindowStyle Hidden -Wait
       }
     }
-    return "Printed via Windows Spooler ($resolved)"
+    return "Printed via Windows Spooler ($resolved) $profileTag"
   }
 
   $tick = 0
@@ -412,10 +509,11 @@ $workerCode = {
         foreach ($job in $resp.jobs) {
           if (-not $shared.Running -or -not $shared.AutoPrint) { break }
           $targetPrinter = if ($job.assignedPrinter) { [string]$job.assignedPrinter } elseif ($job.options.colorMode -eq "color") { [string]$cfg.colorPrinter } else { [string]$cfg.bwPrinter }
-          Push-JobEvent $job.code $job.originalFilename $targetPrinter "Printing" "Downloading & sending to printer..."
-          Push-Log "INFO" "Dispatching $($job.code) ($($job.originalFilename)) -> $targetPrinter"
+          $jobProfile = Resolve-JobPrinterProfile $job
+          Push-JobEvent $job.code $job.originalFilename $targetPrinter "Printing" "Profile: $jobProfile — downloading..."
+          Push-Log "INFO" "Dispatching $($job.code) ($($job.originalFilename)) -> $targetPrinter [$jobProfile]"
           try {
-            $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) — printing on $targetPrinter..." } | ConvertTo-Json
+            $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) — printing on $targetPrinter ($jobProfile)..." } | ConvertTo-Json
             Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $pBody -TimeoutSec 10 | Out-Null
 
             $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }

@@ -57,7 +57,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { copy, getDeliveryStatusLabel, getDispatchStageLabel, getStatusLabel } from '../i18n';
+import {
+  copy,
+  getDeliveryStatusLabel,
+  getDispatchStageLabel,
+  getPaperTypeLabel,
+  getPrinterProfileLabel,
+  getStatusLabel,
+} from '../i18n';
 import {
   inspectPdfProtection,
   parsePageRangeNumbers,
@@ -78,6 +85,7 @@ import { generateQrDataUrl } from '../utils/qrHelper';
 import { AdminServicesAndNotices } from './AdminServicesAndNotices';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
+import { PrintPreviewModal, type PreviewFileTarget } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
 
 const AdminStatsView = lazy(() =>
@@ -93,6 +101,7 @@ import type {
   GatewayEnvironment,
   IntegrationStatus,
   Language,
+  PaperType,
   PaymentGatewayProvider,
   PlatformCommissionSettings,
   PrintBatch,
@@ -333,6 +342,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [portalShopId, setPortalShopId] = useState<string>('');
   const [portalColorMode, setPortalColorMode] = useState<'bw' | 'color'>('bw');
   const [portalPaperSize, setPortalPaperSize] = useState<'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6'>('A4');
+  const [portalPaperType, setPortalPaperType] = useState<PaperType>('normal');
+  const [portalPhotoMeta, setPortalPhotoMeta] = useState<{
+    isPhotoSheet: boolean;
+    photoCount: number;
+    photoSheetSummary?: string;
+  } | null>(null);
   const [portalSides, setPortalSides] = useState<'single' | 'double'>('single');
   const [portalCopies, setPortalCopies] = useState<number>(1);
   const [portalPageRange, setPortalPageRange] = useState<string>('all');
@@ -345,14 +360,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [portalBatchQueue, setPortalBatchQueue] = useState<
     Array<{
       file: File;
+      detectedPages?: number;
       colorMode: 'bw' | 'color';
       paperSize: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
+      paperType: PaperType;
       copies: number;
+      isPhotoSheet?: boolean;
+      photoCount?: number;
+      photoSheetSummary?: string;
     }>
   >([]);
   const [portalBatchResult, setPortalBatchResult] = useState<{
     batch: PrintBatch;
     jobs: PrintJob[];
+  } | null>(null);
+  const [portalPreviewModal, setPortalPreviewModal] = useState<{
+    items: PreviewFileTarget[];
+    initialIndex: number;
   } | null>(null);
 
   // Delivery Management & Rider Live GPS State
@@ -752,6 +776,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (
         job.paymentStatus === 'paid' &&
         job.printStatus === 'queued' &&
+        job.photoApprovalStatus !== 'pending_approval' &&
+        job.photoApprovalStatus !== 'rejected' &&
         !autoPrintedJobsRef.current.has(job.id)
       ) {
         autoPrintedJobsRef.current.add(job.id);
@@ -1132,8 +1158,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   async function handleJobAction(
     jobId: string,
-    action: 'mark_paid' | 'print_now' | 'mark_completed' | 'set_status' | 'cancel' | 'reprint',
-    extra?: { stage?: string; message?: string; status?: PrintJob['printStatus'] }
+    action:
+      | 'mark_paid'
+      | 'print_now'
+      | 'mark_completed'
+      | 'set_status'
+      | 'cancel'
+      | 'reprint'
+      | 'approve_photo'
+      | 'reject_photo',
+    extra?: { stage?: string; message?: string; status?: PrintJob['printStatus']; note?: string }
   ) {
     if (!token) return;
     setUpdatingJobId(jobId);
@@ -1341,7 +1375,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       try {
         const form = new FormData();
         for (const item of portalBatchQueue) {
-          form.append('files', item.file);
+          form.append('files[]', item.file);
         }
         form.append('shopId', targetShopId);
         if (portalCustomerName.trim()) form.append('customerName', portalCustomerName.trim());
@@ -1352,9 +1386,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             portalBatchQueue.map((item) => ({
               colorMode: item.colorMode,
               paperSize: item.paperSize,
+              paperType: item.paperType || 'normal',
               sides: portalSides,
               copies: Math.max(1, item.copies || 1),
               orientation: portalOrientation,
+              isPhotoSheet: Boolean(item.isPhotoSheet),
+              photoCount: item.photoCount || 0,
+              photoSheetSummary: item.photoSheetSummary || undefined,
             }))
           )
         );
@@ -1374,6 +1412,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }
         setPortalBatchResult({ batch: data.batch, jobs: Array.isArray(data.jobs) ? data.jobs : [] });
         setPortalBatchQueue([]);
+        setPortalPhotoMeta(null);
         setPortalNotes('');
         await fetchAdminData(token, selectedShopId);
       } catch {
@@ -1409,10 +1448,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       form.append('shopId', targetShopId);
       form.append('colorMode', portalColorMode);
       form.append('paperSize', portalPaperSize);
+      form.append('paperType', portalPaperType);
       form.append('sides', portalSides);
       form.append('copies', String(Math.max(1, portalCopies || 1)));
       form.append('pageRange', trimmedRange);
       form.append('orientation', portalOrientation);
+      if (portalPhotoMeta?.isPhotoSheet) {
+        form.append('isPhotoSheet', 'true');
+        form.append('photoCount', String(Math.max(1, portalPhotoMeta.photoCount || 1)));
+        if (portalPhotoMeta.photoSheetSummary) {
+          form.append('photoSheetSummary', portalPhotoMeta.photoSheetSummary);
+        }
+      }
       if (portalCustomerName.trim()) form.append('customerName', portalCustomerName.trim());
       if (portalNotes.trim()) form.append('notes', portalNotes.trim());
       form.append('autoDispatch', trimmedRange !== 'all' && /\.pdf$/i.test(portalFile.name) ? 'false' : 'true');
@@ -1472,6 +1519,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setPortalPreviewUrl('');
       setPortalDetectedPages(1);
       setPortalPageRange('all');
+      setPortalPhotoMeta(null);
       setPortalNotes('');
       await fetchAdminData(token, selectedShopId);
 
@@ -1506,35 +1554,82 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       f: File,
       forcedColor?: 'bw' | 'color',
       forcedPaper?: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6',
-      forcedCopies?: number
+      forcedCopies?: number,
+      forcedPaperType?: PaperType,
+      photoMeta?: { isPhotoSheet: boolean; photoCount: number; photoSheetSummary?: string } | null,
+      knownPages?: number
     ) => {
       const isImg = /\.(jpe?g|png|webp|bmp|gif)$/i.test(f.name) || f.type.startsWith('image/');
+      const chosenPaper = forcedPaper || portalPaperSize;
+      const chosenType: PaperType =
+        forcedPaperType || (chosenPaper === 'Photo_4x6' ? 'glossy' : portalPaperType);
       return {
         file: f,
+        detectedPages: knownPages || 1,
         colorMode: forcedColor || (isImg ? ('color' as const) : portalColorMode),
-        paperSize: forcedPaper || portalPaperSize,
+        paperSize: chosenPaper,
+        paperType: chosenType,
         copies: forcedCopies || Math.max(1, portalCopies || 1),
+        isPhotoSheet: photoMeta?.isPhotoSheet,
+        photoCount: photoMeta?.photoCount,
+        photoSheetSummary: photoMeta?.photoSheetSummary,
       };
     };
 
     const nextItems: typeof portalBatchQueue = [...portalBatchQueue];
     if (portalFile) {
-      nextItems.push(toQueueItem(portalFile, portalColorMode, portalPaperSize, portalCopies));
+      nextItems.push(
+        toQueueItem(
+          portalFile,
+          portalColorMode,
+          portalPaperSize,
+          portalCopies,
+          portalPaperType,
+          portalPhotoMeta,
+          portalDetectedPages
+        )
+      );
       setPortalFile(null);
       setPortalPreviewUrl('');
       setPortalDetectedPages(1);
+      setPortalPhotoMeta(null);
     }
+    const newlyAddedFiles: File[] = [];
     for (const f of incoming) {
       nextItems.push(toQueueItem(f));
+      newlyAddedFiles.push(f);
     }
     setPortalBatchQueue(nextItems);
     setPortalBatchResult(null);
     setPortalError('');
+
+    // Inspect PDF page counts asynchronously so total batch page count is accurate
+    for (const pdfCandidate of newlyAddedFiles) {
+      if (!/\.pdf$/i.test(pdfCandidate.name)) continue;
+      void (async () => {
+        try {
+          const info = await inspectPdfProtection(pdfCandidate);
+          const count = Math.max(1, info.pageCount || 1);
+          setPortalBatchQueue((prev) =>
+            prev.map((it) => (it.file === pdfCandidate ? { ...it, detectedPages: count } : it))
+          );
+        } catch {
+          // Keep default 1 page fallback
+        }
+      })();
+    }
   }
 
-  async function handlePortalFileSelect(chosen: File | null, skipPasswordCheck = false) {
+  async function handlePortalFileSelect(
+    chosen: File | null,
+    skipPasswordCheck = false,
+    preservePhotoMeta = false
+  ) {
     setPortalError('');
     setPortalPdfUnlockErr('');
+    if (!preservePhotoMeta) {
+      setPortalPhotoMeta(null);
+    }
     if (!chosen) {
       setPortalFile(null);
       setPortalPreviewUrl('');
@@ -2922,11 +3017,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             </div>
                           )}
                         </td>
-                        <td className="py-3 pr-3 max-w-[230px]">
+                        <td className="py-3 pr-3 max-w-[235px]">
                           <div className="font-medium text-slate-900 truncate">{job.originalFilename}</div>
                           <div className="text-[11px] text-slate-500 tabular-nums">
                             {catLabel} · {job.options.colorMode === 'color' ? 'Color' : 'B&W'} · {job.options.paperSize} ·{' '}
                             {job.options.sides} · {job.printablePages}p × {job.options.copies}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                            <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-medium text-slate-700">
+                              {getPaperTypeLabel(job.options.paperType, lang)}
+                            </span>
+                            {job.options.isPhotoSheet && (job.options.photoCount || 0) > 0 && (
+                              <span
+                                className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-bold text-indigo-800"
+                                title={job.options.photoSheetSummary || ''}
+                              >
+                                {job.options.photoCount} {lang === 'hi' ? 'फोटो' : 'photos'}
+                              </span>
+                            )}
+                            {job.printerProfile && (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-semibold ${
+                                  job.printerProfile === 'high_photo_glossy'
+                                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                    : job.printerProfile === 'standard_color'
+                                    ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                    : 'border-slate-200 bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {getPrinterProfileLabel(job.printerProfile, lang)}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-3 pr-3 text-right font-mono tabular-nums whitespace-nowrap">
@@ -2979,6 +3100,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               {getStatusLabel(job.printStatus, lang)}
                             </span>
                           </div>
+                          {job.photoApprovalStatus === 'pending_approval' && (
+                            <div className="mt-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-900">
+                              {lang === 'hi'
+                                ? 'फोटो प्रिंट के लिए एडमिन अप्रूवल बाकी है'
+                                : 'Needs Admin Approval before Photo Print'}
+                            </div>
+                          )}
+                          {job.photoApprovalStatus === 'approved' && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-emerald-700">
+                              ✓ {lang === 'hi' ? 'फोटो प्रिंट अप्रूव्ड' : 'Photo Print Approved'}
+                            </div>
+                          )}
+                          {job.photoApprovalStatus === 'rejected' && (
+                            <div className="mt-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-800">
+                              {lang === 'hi' ? 'फोटो प्रिंट अस्वीकृत' : 'Photo Print Rejected'}
+                              {job.photoApprovalNote ? `: ${job.photoApprovalNote}` : ''}
+                            </div>
+                          )}
                           {(job.dispatchStage || job.dispatchMessage || job.lastPrinterError) && (
                             <div
                               className={`mt-0.5 text-[11px] truncate ${
@@ -3071,6 +3210,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </td>
                         <td className="py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {job.photoApprovalStatus === 'pending_approval' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={updatingJobId === job.id}
+                                  onClick={() => void handleJobAction(job.id, 'approve_photo')}
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-600 bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>{lang === 'hi' ? 'अप्रूव व प्रिंट' : 'Approve & Print'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingJobId === job.id}
+                                  onClick={() =>
+                                    void handleJobAction(job.id, 'reject_photo', {
+                                      note:
+                                        lang === 'hi'
+                                          ? 'एडमिन द्वारा फोटो प्रिंट अस्वीकृत'
+                                          : 'Rejected by Shop Admin',
+                                    })
+                                  }
+                                  className="rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] font-semibold text-red-700 hover:bg-red-100 cursor-pointer disabled:opacity-50"
+                                >
+                                  {lang === 'hi' ? 'अस्वीकार' : 'Reject'}
+                                </button>
+                              </>
+                            )}
                             {isDelivery && (
                               <button
                                 type="button"
@@ -3100,7 +3267,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             )}
                             {(job.printStatus === 'queued' ||
                               job.printStatus === 'printing' ||
-                              job.printStatus === 'error') && (
+                              job.printStatus === 'error') &&
+                              job.photoApprovalStatus !== 'pending_approval' && (
                               <button
                                 type="button"
                                 disabled={updatingJobId === job.id}
@@ -3122,7 +3290,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             )}
                             <button
                               type="button"
-                              disabled={updatingJobId === job.id}
+                              disabled={
+                                updatingJobId === job.id ||
+                                job.photoApprovalStatus === 'pending_approval' ||
+                                job.photoApprovalStatus === 'rejected'
+                              }
                               onClick={() => setPendingAutoPrintConfirm({ type: 'job', job })}
                               className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
                             >
@@ -3201,7 +3373,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   ) : (
                                     <p className="text-slate-500">Address not available</p>
                                   )}
-                                  {job.deliveryAddress?.lat != null && job.deliveryAddress?.lng != null && (
+                                  {typeof job.deliveryAddress?.lat === 'number' &&
+                                    Number.isFinite(job.deliveryAddress.lat) &&
+                                    typeof job.deliveryAddress?.lng === 'number' &&
+                                    Number.isFinite(job.deliveryAddress.lng) && (
                                     <p className="font-mono text-[11px] text-indigo-700">
                                       Customer GPS: {job.deliveryAddress.lat.toFixed(5)}, {job.deliveryAddress.lng.toFixed(5)}
                                     </p>
@@ -3254,7 +3429,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 lang={lang}
                                 shopLocation={shopLoc}
                                 customerLocation={
-                                  job.deliveryAddress?.lat != null && job.deliveryAddress?.lng != null
+                                  typeof job.deliveryAddress?.lat === 'number' &&
+                                  Number.isFinite(job.deliveryAddress.lat) &&
+                                  typeof job.deliveryAddress?.lng === 'number' &&
+                                  Number.isFinite(job.deliveryAddress.lng)
                                     ? {
                                         lat: job.deliveryAddress.lat,
                                         lng: job.deliveryAddress.lng,
@@ -3374,7 +3552,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   { mode: 'camera' as const, icon: Camera, label: lang === 'hi' ? 'कैमरा फोटो' : 'Camera Photo' },
                   { mode: 'collage' as const, icon: LayoutGrid, label: lang === 'hi' ? 'फोटो कोलाज' : 'Photo Collage' },
                   { mode: 'crop' as const, icon: Crop, label: lang === 'hi' ? 'क्रॉप व एडिट' : 'Crop & Edit' },
-                  { mode: 'passport' as const, icon: UserSquare2, label: lang === 'hi' ? 'पासपोर्ट फोटो' : 'Passport Photo' },
+                  { mode: 'passport' as const, icon: UserSquare2, label: lang === 'hi' ? 'पासपोर्ट + अन्य फोटो' : 'Passport + Image (1 Page)' },
                   { mode: 'a4grid' as const, icon: Grid2x2, label: lang === 'hi' ? 'A4 फोटो ग्रिड' : 'Images / A4' },
                   { mode: 'idcard' as const, icon: IdCard, label: lang === 'hi' ? 'ID कार्ड 1-पेज' : 'ID Card 1-Page' },
                   { mode: 'unlock' as const, icon: FileKey2, label: lang === 'hi' ? 'PDF अनलॉक' : 'Unlock PDF' },
@@ -3475,13 +3653,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <p className="text-sm font-bold text-slate-900">
                       {portalBatchQueue.length}{' '}
                       {lang === 'hi'
-                        ? 'फाइलें मल्टी-प्रिंट बैच में तैयार (और जोड़ने के लिए क्लिक करें)'
-                        : 'files queued in Multi-Print Batch (click to add more)'}
+                        ? `फाइलें मल्टी-प्रिंट बैच में तैयार · कुल ${portalBatchQueue.reduce(
+                            (s, it) => s + (it.detectedPages || 1) * Math.max(1, it.copies || 1),
+                            0
+                          )} पेज`
+                        : `files queued · ${portalBatchQueue.reduce(
+                            (s, it) => s + (it.detectedPages || 1) * Math.max(1, it.copies || 1),
+                            0
+                          )} total pages`}
                     </p>
                     <p className="text-xs text-slate-500">
                       {lang === 'hi'
-                        ? 'फोटो, कलर व ब्लैक-एंड-व्हाइट अलग-अलग प्रिंटर पर ऑटो-रूट होंगी'
-                        : 'Photo, Color & B&W files auto-route to their configured printers'}
+                        ? 'और फाइलें जोड़ने के लिए क्लिक करें · फोटो, कलर व ब्लैक-एंड-व्हाइट अलग-अलग प्रिंटर पर ऑटो-रूट होंगी'
+                        : 'Click to add more · Photo, Color & B&W files auto-route to their configured printers'}
                     </p>
                   </div>
                 ) : portalFile ? (
@@ -3511,26 +3695,70 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
 
-            {portalBatchQueue.length > 0 && (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-slate-900">
-                    {lang === 'hi' ? 'मल्टी-फाइल कतार व प्रिंटर रूट:' : 'Batch Queue & Printer Routing:'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setPortalBatchQueue([])}
-                    className="text-red-600 font-semibold hover:underline cursor-pointer"
-                  >
-                    {lang === 'hi' ? 'सभी हटाएं' : 'Clear All'}
-                  </button>
+            {portalBatchQueue.length > 0 && (() => {
+              const batchRawPages = portalBatchQueue.reduce(
+                (sum, it) => sum + Math.max(1, it.detectedPages || 1),
+                0
+              );
+              const batchPrintPages = portalBatchQueue.reduce(
+                (sum, it) => sum + Math.max(1, it.detectedPages || 1) * Math.max(1, it.copies || 1),
+                0
+              );
+              const buildBatchPreviewItems = (): PreviewFileTarget[] =>
+                portalBatchQueue.map((it, idx) => ({
+                  id: `portal-batch-${idx}`,
+                  filename: it.file.name,
+                  file: it.file,
+                  mimeType: it.file.type,
+                  detectedPages: it.detectedPages || 1,
+                  pageRange: 'all',
+                  colorMode: it.colorMode,
+                  paperSize: it.paperSize,
+                  copies: it.copies,
+                }));
+              return (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-bold text-slate-900">
+                      {lang === 'hi' ? 'मल्टी-फाइल कतार व प्रिंटर रूट:' : 'Batch Queue & Printer Routing:'}
+                    </span>
+                    <span className="ml-2 inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-bold text-blue-900">
+                      {lang === 'hi'
+                        ? `कुल ${batchRawPages} मूल पेज · ${batchPrintPages} प्रिंट पेज`
+                        : `${batchRawPages} PDF/doc pages · ${batchPrintPages} total print pages`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPortalPreviewModal({
+                          items: buildBatchPreviewItems(),
+                          initialIndex: 0,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Print Preview'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPortalBatchQueue([])}
+                      className="text-red-600 font-semibold hover:underline cursor-pointer"
+                    >
+                      {lang === 'hi' ? 'सभी हटाएं' : 'Clear All'}
+                    </button>
+                  </div>
                 </div>
                 <div className="divide-y divide-slate-200 bg-white rounded-lg border border-slate-200">
                   {portalBatchQueue.map((item, idx) => {
                     const pShop = shops.find((s) => s.id === (portalShopId || editingShopId || shops[0]?.id));
                     const isImgFile = /\.(jpe?g|png|webp|bmp|gif)$/i.test(item.file.name) || item.file.type.startsWith('image/');
+                    const isPhotoItem = item.isPhotoSheet || item.paperSize === 'Photo_4x6' || item.paperType === 'glossy' || (isImgFile && item.colorMode === 'color');
                     const routedPrinter =
-                      item.paperSize === 'Photo_4x6' || (isImgFile && item.colorMode === 'color')
+                      isPhotoItem
                         ? pShop?.settings.printers.photoPrinterName ||
                           pShop?.settings.printers.colorPrinterName ||
                           'Photo Printer'
@@ -3541,10 +3769,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     return (
                       <div key={`${item.file.name}-${idx}`} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="min-w-0 flex-1">
-                          <p className="font-semibold text-slate-900 truncate max-w-[200px]">{item.file.name}</p>
-                          <p className="text-[11px] font-mono text-blue-700">{routedPrinter}</p>
+                          <p className="font-semibold text-slate-900 truncate max-w-[210px]">
+                            {item.file.name}{' '}
+                            <span className="font-mono text-[11px] font-bold text-slate-600">
+                              ({item.detectedPages || 1}p)
+                            </span>
+                          </p>
+                          <p className="text-[11px] font-mono text-blue-700">
+                            {routedPrinter} ·{' '}
+                            {item.colorMode === 'bw'
+                              ? 'Standard B&W'
+                              : isPhotoItem
+                              ? 'High Photo / Glossy'
+                              : 'Standard Color'}
+                          </p>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPortalPreviewModal({
+                                items: buildBatchPreviewItems(),
+                                initialIndex: idx,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-blue-50 hover:border-blue-300 cursor-pointer"
+                            title={lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Print Preview'}
+                          >
+                            <Eye className="w-3 h-3 text-blue-600" />
+                            <span>{lang === 'hi' ? 'प्रीव्यू' : 'Preview'}</span>
+                          </button>
                           <select
                             value={item.colorMode}
                             onChange={(e) => {
@@ -3563,7 +3817,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             onChange={(e) => {
                               const v = e.target.value as 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
                               setPortalBatchQueue((prev) =>
-                                prev.map((it, i) => (i === idx ? { ...it, paperSize: v } : it))
+                                prev.map((it, i) =>
+                                  i === idx
+                                    ? {
+                                        ...it,
+                                        paperSize: v,
+                                        paperType: v === 'Photo_4x6' ? 'glossy' : it.paperType,
+                                      }
+                                    : it
+                                )
                               );
                             }}
                             className="rounded border border-slate-300 px-1.5 py-1 bg-white"
@@ -3571,6 +3833,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <option value="A4">A4</option>
                             <option value="A3">A3</option>
                             <option value="Photo_4x6">Photo 4×6</option>
+                          </select>
+                          <select
+                            value={item.paperType || 'normal'}
+                            onChange={(e) => {
+                              const v = e.target.value as PaperType;
+                              setPortalBatchQueue((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, paperType: v } : it))
+                              );
+                            }}
+                            className="rounded border border-slate-300 px-1.5 py-1 bg-white"
+                          >
+                            <option value="normal">Normal</option>
+                            <option value="gsm_80">80 GSM</option>
+                            <option value="gsm_100">100 GSM</option>
+                            <option value="glossy">Glossy</option>
                           </select>
                           <input
                             type="number"
@@ -3600,27 +3877,59 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   })}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {portalFile && portalPreviewUrl && (
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-slate-800">
-                    {lang === 'hi' ? 'प्रिंट प्रीव्यू' : 'Document / Photo Preview'}
+                    {lang === 'hi'
+                      ? `प्रिंट प्रीव्यू (${portalDetectedPages} पेज)`
+                      : `Document / Photo Preview (${portalDetectedPages}p)`}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handlePortalFileSelect(null)}
-                    className="text-red-600 hover:underline font-semibold cursor-pointer"
-                  >
-                    {lang === 'hi' ? 'हटाएं' : 'Remove'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPortalPreviewModal({
+                          items: [
+                            {
+                              id: 'portal-single',
+                              filename: portalFile.name,
+                              file: portalFile,
+                              mimeType: portalFile.type,
+                              detectedPages: portalDetectedPages,
+                              pageRange: portalPageRange || 'all',
+                              colorMode: portalColorMode,
+                              paperSize: portalPaperSize,
+                              copies: portalCopies,
+                            },
+                          ],
+                          initialIndex: 0,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{lang === 'hi' ? 'फुल प्रिंट प्रीव्यू' : 'Full Print Preview'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePortalFileSelect(null)}
+                      className="text-red-600 hover:underline font-semibold cursor-pointer"
+                    >
+                      {lang === 'hi' ? 'हटाएं' : 'Remove'}
+                    </button>
+                  </div>
                 </div>
                 {/\.(jpe?g|png|webp|bmp|gif)$/i.test(portalFile.name) ? (
                   <img
                     src={portalPreviewUrl}
                     alt={portalFile.name}
-                    className="max-h-56 mx-auto rounded-lg border border-slate-200 object-contain bg-white"
+                    className={`max-h-56 mx-auto rounded-lg border border-slate-200 object-contain bg-white ${
+                      portalColorMode === 'bw' ? 'grayscale contrast-110' : ''
+                    }`}
                   />
                 ) : /\.pdf$/i.test(portalFile.name) ? (
                   <iframe
@@ -3633,6 +3942,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     {portalFile.name} ({(portalFile.size / 1024).toFixed(1)} KB)
                   </p>
                 )}
+              </div>
+            )}
+
+            {portalPhotoMeta?.isPhotoSheet && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold">
+                  {lang === 'hi'
+                    ? `फोटो शीट तैयार: ${portalPhotoMeta.photoCount} फोटो`
+                    : `Photo Sheet Ready: ${portalPhotoMeta.photoCount} photos`}
+                  {portalPhotoMeta.photoSheetSummary ? ` (${portalPhotoMeta.photoSheetSummary})` : ''}
+                </span>
+                <span className="font-mono text-[11px] font-bold text-indigo-700">
+                  {portalColorMode === 'bw'
+                    ? 'Standard B&W'
+                    : portalPaperType === 'glossy' || portalPaperSize === 'Photo_4x6' || portalPhotoMeta.isPhotoSheet
+                    ? 'High Photo / Glossy'
+                    : 'Standard Color (Normal)'}
+                </span>
               </div>
             )}
 
@@ -3656,9 +3983,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </label>
                 <select
                   value={portalPaperSize}
-                  onChange={(e) =>
-                    setPortalPaperSize(e.target.value as 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6')
-                  }
+                  onChange={(e) => {
+                    const nextSize = e.target.value as 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
+                    setPortalPaperSize(nextSize);
+                    if (nextSize === 'Photo_4x6') setPortalPaperType('glossy');
+                  }}
                   className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
                 >
                   <option value="A4">A4</option>
@@ -3666,6 +3995,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <option value="Letter">Letter</option>
                   <option value="Legal">Legal</option>
                   <option value="Photo_4x6">Photo 4×6</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  {lang === 'hi' ? 'पेपर क्वालिटी' : 'Paper Quality'}
+                </label>
+                <select
+                  value={portalPaperType}
+                  onChange={(e) => setPortalPaperType(e.target.value as PaperType)}
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                >
+                  <option value="normal">{lang === 'hi' ? 'Normal (सामान्य)' : 'Normal Paper'}</option>
+                  <option value="gsm_80">80 GSM</option>
+                  <option value="gsm_100">100 GSM</option>
+                  <option value="glossy">{lang === 'hi' ? 'Glossy (फोटो पेपर)' : 'Glossy Photo Paper'}</option>
                 </select>
               </div>
               <div>
@@ -5241,7 +5585,84 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? '1 फोटो की कीमत (₹)' : '1 Photo Price (₹)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={settings.pricing.photoPerUnitRate ?? 5}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, photoPerUnitRate: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? '80 GSM अतिरिक्त / शीट (₹)' : '80 GSM Extra / Sheet (₹)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={settings.pricing.paper80GsmExtra ?? 1}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, paper80GsmExtra: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? '100 GSM अतिरिक्त / शीट (₹)' : '100 GSM Extra / Sheet (₹)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={settings.pricing.paper100GsmExtra ?? 3}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, paper100GsmExtra: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    {lang === 'hi' ? 'Glossy पेपर अतिरिक्त / शीट (₹)' : 'Glossy Paper Extra / Sheet (₹)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={settings.pricing.paperGlossyExtra ?? 15}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        pricing: { ...settings.pricing, paperGlossyExtra: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
               </div>
+              <p className="text-[11px] text-slate-500">
+                {lang === 'hi'
+                  ? 'मल्टी-फोटो शीट में कुल फोटो गिनती × 1 फोटो कीमत + पेपर क्वालिटी चार्ज जोड़ा जाता है।'
+                  : 'Multi-photo sheets are billed as Total Photos × 1 Photo Price plus chosen Paper Quality upgrade.'}
+              </p>
             </div>
 
             {/* Payment Gateways & UPI */}
@@ -5783,6 +6204,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     {lang === 'hi'
                       ? 'पेमेंट होते ही ऑटो-प्रिंट शुरू करें'
                       : 'Auto-print immediately after payment'}
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.payment.requirePhotoAdminApproval !== false}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          requirePhotoAdminApproval: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'ग्राहक फोटो प्रिंट से पहले एडमिन अप्रूवल आवश्यक रखें (Approve के बाद ही प्रिंट होगा)'
+                      : 'Require Shop Admin approval before customer Photo Prints are dispatched to printer'}
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.payment.requireCustomerPhone)}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          requireCustomerPhone: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'शॉप प्रिंट अपलोड से पहले ग्राहक मोबाइल नंबर अनिवार्य (Required) रखें (बंद रहने पर नंबर जरूरी नहीं रहेगा)'
+                      : 'Require 10-digit customer mobile number before print upload (leave unchecked to make mobile number optional)'}
                   </span>
                 </label>
 
@@ -7039,26 +7504,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-700">
-                        {lang === 'hi'
-                          ? 'शॉप का मूल पिन (मैप पर क्लिक करके या खोजकर सेट करें)'
-                          : 'Shop Origin Pin (Click map or search address to set)'}
-                      </span>
-                      {delCfg.shopLocation?.lat != null && (
-                        <span className="font-mono text-[11px] text-indigo-700">
-                          {delCfg.shopLocation.lat.toFixed(5)}, {delCfg.shopLocation.lng.toFixed(5)}
-                          {delCfg.shopLocation.address ? ` · ${delCfg.shopLocation.address}` : ''}
-                        </span>
-                      )}
-                    </div>
-                    <DeliveryLiveMap
-                      mode="picker"
-                      lang={lang}
-                      shopLocation={delCfg.shopLocation || null}
-                      pickerLocation={delCfg.shopLocation || null}
-                      onPickLocation={(loc) => {
+                  {(() => {
+                    const validShopLoc =
+                      delCfg.shopLocation &&
+                      typeof delCfg.shopLocation.lat === 'number' &&
+                      Number.isFinite(delCfg.shopLocation.lat) &&
+                      typeof delCfg.shopLocation.lng === 'number' &&
+                      Number.isFinite(delCfg.shopLocation.lng)
+                        ? delCfg.shopLocation
+                        : null;
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-700">
+                            {lang === 'hi'
+                              ? 'शॉप का मूल पिन (मैप पर क्लिक करके या खोजकर सेट करें)'
+                              : 'Shop Origin Pin (Click map or search address to set)'}
+                          </span>
+                          {validShopLoc && (
+                            <span className="font-mono text-[11px] text-indigo-700">
+                              {validShopLoc.lat.toFixed(5)}, {validShopLoc.lng.toFixed(5)}
+                              {validShopLoc.address ? ` · ${validShopLoc.address}` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <DeliveryLiveMap
+                          mode="picker"
+                          lang={lang}
+                          shopLocation={validShopLoc}
+                          pickerLocation={validShopLoc}
+                          onPickLocation={(loc) => {
                         updateDelCfg({
                           shopLocation: {
                             lat: loc.lat,
@@ -7070,7 +7545,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }}
                       heightClass="h-[230px]"
                     />
-                  </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
@@ -7717,13 +8194,36 @@ bash scripts/cpanel-safe-pull.sh main`}
           initialMode={portalStudioMode}
           initialImageUrl={portalStudioInitImg}
           initialFilename={portalFile?.name}
+          pricing={
+            (shops.find((s) => s.id === (portalShopId || editingShopId || shops[0]?.id)) || shops[0])
+              ?.settings.pricing || settings?.pricing
+          }
           onClose={() => setPortalStudioOpen(false)}
           onExportReady={async (exportedFile, recOpts) => {
             setPortalStudioOpen(false);
             if (recOpts?.colorMode) setPortalColorMode(recOpts.colorMode);
             if (recOpts?.paperSize) setPortalPaperSize(recOpts.paperSize);
-            await handlePortalFileSelect(exportedFile, true);
+            if (recOpts?.paperType) setPortalPaperType(recOpts.paperType);
+            setPortalPhotoMeta(
+              recOpts?.isPhotoSheet
+                ? {
+                    isPhotoSheet: true,
+                    photoCount: Math.max(1, recOpts.photoCount || 1),
+                    photoSheetSummary: recOpts.photoSheetSummary,
+                  }
+                : null
+            );
+            await handlePortalFileSelect(exportedFile, true, true);
           }}
+        />
+      )}
+      {portalPreviewModal && (
+        <PrintPreviewModal
+          lang={lang}
+          items={portalPreviewModal.items}
+          initialIndex={portalPreviewModal.initialIndex}
+          title={lang === 'hi' ? 'शॉप प्रिंट प्रीव्यू (Print Preview)' : 'Shop Print Preview'}
+          onClose={() => setPortalPreviewModal(null)}
         />
       )}
     </div>

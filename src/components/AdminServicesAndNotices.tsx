@@ -7,7 +7,6 @@ import {
   Download,
   Edit3,
   ExternalLink,
-  FileText,
   Link2,
   Loader2,
   Plus,
@@ -123,6 +122,8 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [savingReqId, setSavingReqId] = useState<string | null>(null);
   const [resultFiles, setResultFiles] = useState<Record<string, File | null>>({});
+  const [resultDocLabels, setResultDocLabels] = useState<Record<string, string>>({});
+  const [resultMarkCompleted, setResultMarkCompleted] = useState<Record<string, boolean>>({});
   const [resultSendPrint, setResultSendPrint] = useState<Record<string, boolean>>({});
   const [resultColorMode, setResultColorMode] = useState<Record<string, 'color' | 'bw'>>({});
 
@@ -429,6 +430,12 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     try {
       const fd = new FormData();
       fd.append('file', file);
+      fd.append(
+        'documentLabel',
+        (resultDocLabels[reqItem.id] || '').trim() || 'Certificate / Receipt'
+      );
+      const shouldComplete = resultMarkCompleted[reqItem.id] !== false;
+      fd.append('markCompleted', shouldComplete ? 'true' : 'false');
       fd.append('sendToPrint', resultSendPrint[reqItem.id] ? 'true' : 'false');
       fd.append('colorMode', resultColorMode[reqItem.id] || 'color');
 
@@ -443,15 +450,35 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
         return;
       }
       setResultFiles((prev) => ({ ...prev, [reqItem.id]: null }));
+      setResultDocLabels((prev) => ({ ...prev, [reqItem.id]: '' }));
       setNoticeMsg(
         data.printJob?.code
           ? lang === 'hi'
-            ? `दस्तावेज़ अपलोड हुआ और फ्री प्रिंट कतार (${data.printJob.code}) में भेजा गया!`
-            : `Output uploaded & sent to Free Print (${data.printJob.code})!`
+            ? `दस्तावेज़ ग्राहक के प्रोफाइल में डाला गया और फ्री प्रिंट कतार (${data.printJob.code}) में भेजा गया!`
+            : `Document uploaded to customer profile & sent to Free Print (${data.printJob.code})!`
           : lang === 'hi'
-          ? 'तैयार दस्तावेज़ ग्राहक को भेज दिया गया।'
-          : 'Output document uploaded for customer.'
+          ? 'तैयार PDF / प्रमाणपत्र / रसीद ग्राहक के प्रोफाइल में जोड़ दिया गया।'
+          : 'Document / receipt uploaded to customer profile.'
       );
+      await loadAll();
+    } finally {
+      setSavingReqId(null);
+    }
+  }
+
+  async function handleDeleteResultAttachment(reqId: string, attId: string) {
+    setSavingReqId(reqId);
+    setErrorMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/admin/service-requests/${reqId}/result/${attId}`), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorMsg(data.error || 'Failed to remove uploaded document.');
+        return;
+      }
       await loadAll();
     } finally {
       setSavingReqId(null);
@@ -972,77 +999,145 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                       </div>
                     </div>
 
-                    {/* Result Upload + Send to Free Auto-Print */}
-                    <div className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer hover:border-blue-500">
-                          <Upload className="w-3.5 h-3.5 text-blue-600" />
-                          <span className="truncate max-w-[180px]">
-                            {resultFiles[req.id]?.name ||
-                              (req.resultAttachment
-                                ? `Uploaded: ${req.resultAttachment.originalFilename}`
-                                : lang === 'hi'
-                                ? 'तैयार फाइल चुनें'
-                                : 'Upload Result PDF/Image')}
-                          </span>
-                          <input
-                            type="file"
-                            className="hidden"
-                            accept=".pdf,.jpg,.jpeg,.png,.webp"
-                            onChange={(e) => {
-                              const picked = e.target.files?.[0] || null;
-                              setResultFiles((prev) => ({ ...prev, [req.id]: picked }));
-                            }}
-                          />
-                        </label>
+                    {/* Customer Profile Result Upload (Certificates / Receipts / PDFs) + Send to Free Auto-Print */}
+                    <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5 text-xs">
+                      {(() => {
+                        const uploadedResults = [
+                          ...(req.resultAttachments || []),
+                          ...(req.resultAttachment ? [req.resultAttachment] : []),
+                        ].filter((doc, i, arr) => arr.findIndex((d) => d.id === doc.id) === i);
+                        if (uploadedResults.length === 0) return null;
+                        return (
+                          <div className="flex flex-wrap gap-2 pb-2 border-b border-slate-100">
+                            {uploadedResults.map((doc) => (
+                              <div
+                                key={doc.id}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-emerald-900"
+                              >
+                                <span className="font-bold text-[10px] uppercase">
+                                  {doc.fieldLabel || 'Output'}
+                                </span>
+                                <span className="font-mono truncate max-w-[140px]">
+                                  {doc.originalFilename}
+                                </span>
+                                <a
+                                  href={apiUrl(
+                                    `/api/service-requests/${req.id}/attachment/${doc.id}?token=${encodeURIComponent(
+                                      token
+                                    )}`
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-blue-700 font-semibold hover:underline ml-1"
+                                >
+                                  {lang === 'hi' ? 'देखें' : 'View'}
+                                </a>
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  onClick={() => void handleDeleteResultAttachment(req.id, doc.id)}
+                                  className="text-red-500 hover:text-red-700 ml-1 cursor-pointer"
+                                  title="Delete document"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })()}
 
-                        <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(resultSendPrint[req.id])}
-                            onChange={(e) =>
-                              setResultSendPrint((prev) => ({ ...prev, [req.id]: e.target.checked }))
-                            }
-                          />
-                          <Printer className="w-3.5 h-3.5 text-blue-600" />
-                          <span>
-                            {lang === 'hi' ? 'सीधे फ्री ऑटो-प्रिंट पर भेजें' : 'Send to Auto-Print'}
-                          </span>
-                        </label>
-
-                        {resultSendPrint[req.id] && (
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           <select
-                            value={resultColorMode[req.id] || 'color'}
+                            value={resultDocLabels[req.id] || 'Certificate / प्रमाणपत्र'}
                             onChange={(e) =>
-                              setResultColorMode((prev) => ({
+                              setResultDocLabels((prev) => ({
                                 ...prev,
-                                [req.id]: e.target.value as 'color' | 'bw',
+                                [req.id]: e.target.value,
                               }))
                             }
-                            className="rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-800"
+                            title={lang === 'hi' ? 'दस्तावेज़ का प्रकार' : 'Document Type'}
                           >
-                            <option value="color">Color</option>
-                            <option value="bw">B&amp;W</option>
+                            <option value="Certificate / प्रमाणपत्र">
+                              {lang === 'hi' ? 'प्रमाणपत्र (Certificate)' : 'Certificate'}
+                            </option>
+                            <option value="Receipt / रसीद">
+                              {lang === 'hi' ? 'रसीद (Receipt)' : 'Receipt'}
+                            </option>
+                            <option value="Final PDF / फॉर्म">
+                              {lang === 'hi' ? 'तैयार PDF / फॉर्म' : 'Final PDF / Form'}
+                            </option>
+                            <option value="e-Stamp Paper">e-Stamp Paper</option>
                           </select>
-                        )}
-                      </div>
 
-                      <div className="flex items-center gap-2">
-                        {req.resultAttachment && (
-                          <a
-                            href={apiUrl(
-                              `/api/service-requests/${req.id}/attachment/${req.resultAttachment.id}?token=${encodeURIComponent(
-                                token
-                              )}`
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-semibold text-emerald-800"
-                          >
-                            <FileText className="w-3.5 h-3.5" />
-                            <span>{lang === 'hi' ? 'देखें' : 'View'}</span>
-                          </a>
-                        )}
+                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer hover:border-blue-500">
+                            <Upload className="w-3.5 h-3.5 text-blue-600" />
+                            <span className="truncate max-w-[170px]">
+                              {resultFiles[req.id]?.name ||
+                                (lang === 'hi'
+                                  ? 'ग्राहक प्रोफाइल हेतु PDF/फाइल चुनें'
+                                  : 'Choose PDF / Receipt / Cert')}
+                            </span>
+                            <input
+                              type="file"
+                              className="hidden"
+                              accept=".pdf,.jpg,.jpeg,.png,.webp"
+                              onChange={(e) => {
+                                const picked = e.target.files?.[0] || null;
+                                setResultFiles((prev) => ({ ...prev, [req.id]: picked }));
+                              }}
+                            />
+                          </label>
+
+                          <label className="inline-flex items-center gap-1 text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={resultMarkCompleted[req.id] !== false}
+                              onChange={(e) =>
+                                setResultMarkCompleted((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.checked,
+                                }))
+                              }
+                            />
+                            <span>
+                              {lang === 'hi' ? 'सेवा पूर्ण (Completed) करें' : 'Mark Completed'}
+                            </span>
+                          </label>
+
+                          <label className="inline-flex items-center gap-1 text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(resultSendPrint[req.id])}
+                              onChange={(e) =>
+                                setResultSendPrint((prev) => ({ ...prev, [req.id]: e.target.checked }))
+                              }
+                            />
+                            <Printer className="w-3.5 h-3.5 text-blue-600" />
+                            <span>
+                              {lang === 'hi' ? 'ऑटो-प्रिंट भेजें' : 'Auto-Print'}
+                            </span>
+                          </label>
+
+                          {resultSendPrint[req.id] && (
+                            <select
+                              value={resultColorMode[req.id] || 'color'}
+                              onChange={(e) =>
+                                setResultColorMode((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.value as 'color' | 'bw',
+                                }))
+                              }
+                              className="rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                            >
+                              <option value="color">Color</option>
+                              <option value="bw">B&amp;W</option>
+                            </select>
+                          )}
+                        </div>
+
                         <button
                           type="button"
                           disabled={isSaving || !resultFiles[req.id]}
@@ -1050,7 +1145,9 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                           className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 font-semibold text-white hover:bg-blue-700 cursor-pointer disabled:opacity-50"
                         >
                           <Upload className="w-3.5 h-3.5" />
-                          <span>{lang === 'hi' ? 'अपलोड करें' : 'Upload Output'}</span>
+                          <span>
+                            {lang === 'hi' ? 'प्रोफाइल में अपलोड करें' : 'Upload to Profile'}
+                          </span>
                         </button>
                       </div>
                     </div>

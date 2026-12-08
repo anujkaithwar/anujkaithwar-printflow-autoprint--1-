@@ -14,13 +14,21 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { getDeliveryStatusLabel, getDispatchStageLabel } from '../i18n';
+import {
+  getDeliveryStatusLabel,
+  getDispatchStageLabel,
+  getPaperTypeLabel,
+  getPrinterProfileLabel,
+} from '../i18n';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import type {
   DeliveryLocationPoint,
   DeliveryStatus,
   Language,
+  PaperType,
+  PhotoApprovalStatus,
   PrintJob,
+  PrinterPropertyProfile,
   PrintStatus as PrintStatusType,
   PrintStatusLabel,
   PrintStatusSnapshot,
@@ -123,6 +131,10 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
           data.job.dispatchedToPcAt || '',
           data.job.utrNumber || '',
           data.job.loyaltyAwarded ? '1' : '0',
+          data.job.photoApprovalStatus || '',
+          data.job.photoApprovalNote || '',
+          data.job.printerProfile || '',
+          data.job.options?.paperType || '',
           data.job.fulfillmentMode || '',
           data.job.deliveryStatus || '',
           String(data.job.deliveryHistory?.length || 0),
@@ -190,8 +202,15 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
   const agentName = snapshot ? snapshot.agentDeviceName : agentDeviceNameFallback;
   const paymentStatus = snapshot?.paymentStatus ?? effectiveJob?.paymentStatus ?? 'pending';
   const jobCode = snapshot?.code ?? effectiveJob?.code ?? jobId;
+  const photoApprovalStatus: PhotoApprovalStatus | undefined = effectiveJob?.photoApprovalStatus;
+  const photoApprovalNote = effectiveJob?.photoApprovalNote;
+  const printerProfile: PrinterPropertyProfile | undefined = effectiveJob?.printerProfile;
+  const paperType: PaperType | undefined = effectiveJob?.options?.paperType;
 
+  const isAwaitingPhotoApproval = photoApprovalStatus === 'pending_approval';
+  const isPhotoRejected = photoApprovalStatus === 'rejected';
   const isError =
+    isPhotoRejected ||
     statusLabel === 'Error' ||
     effectiveStatus === 'error' ||
     dispatchStage === 'dispatch_failed' ||
@@ -302,7 +321,23 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
                   : 'Syncing live with counter PC & printer...')}
             </p>
 
-            {lastPrinterError && (
+            {isAwaitingPhotoApproval && (
+              <div className="mt-2 rounded-lg border border-amber-300 bg-amber-100/80 px-2.5 py-1.5 text-[11px] font-semibold text-amber-950">
+                {lang === 'hi'
+                  ? 'फोटो प्रिंट के लिए शॉप एडमिन की मंज़ूरी (Approval) बाकी है — मंज़ूरी मिलते ही ऑटो-प्रिंट शुरू होगा।'
+                  : 'Waiting for Shop Admin approval — auto-print will start immediately once approved.'}
+              </div>
+            )}
+
+            {isPhotoRejected && (
+              <div className="mt-2 rounded-lg border border-red-300 bg-red-100/80 px-2.5 py-1.5 text-[11px] font-semibold text-red-900">
+                {lang === 'hi'
+                  ? `फोटो प्रिंट अस्वीकृत (Rejected)${photoApprovalNote ? `: ${photoApprovalNote}` : ''}`
+                  : `Photo print rejected by Shop Admin${photoApprovalNote ? `: ${photoApprovalNote}` : ''}`}
+              </div>
+            )}
+
+            {lastPrinterError && !isPhotoRejected && (
               <p className="mt-1.5 rounded-md bg-white/80 border border-red-200 px-2.5 py-1 text-[11px] font-mono text-red-700">
                 {lastPrinterError}
               </p>
@@ -436,6 +471,16 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
           </span>
         </span>
         <div className="flex flex-wrap items-center gap-2 font-mono">
+          {printerProfile && (
+            <span className="rounded bg-white/90 border border-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800">
+              {getPrinterProfileLabel(printerProfile, lang)}
+            </span>
+          )}
+          {paperType && (
+            <span className="rounded bg-white/90 border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
+              {getPaperTypeLabel(paperType, lang)}
+            </span>
+          )}
           {assignedPrinter && (
             <span className="inline-flex items-center gap-1 text-slate-700">
               <Printer className="w-3 h-3" />

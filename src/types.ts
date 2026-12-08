@@ -5,6 +5,9 @@ export type AdminRole = 'super_admin' | 'shop_owner';
 
 export type ColorMode = 'bw' | 'color';
 export type PaperSize = 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
+export type PaperType = 'normal' | 'gsm_80' | 'gsm_100' | 'glossy';
+export type PhotoApprovalStatus = 'not_required' | 'pending_approval' | 'approved' | 'rejected';
+export type PrinterPropertyProfile = 'standard_bw' | 'standard_color' | 'high_photo_glossy';
 export type PrintSides = 'single' | 'double';
 export type PrintOrientation = 'auto' | 'portrait' | 'landscape';
 export type JobSource = 'kiosk_qr' | 'web_upload' | 'whatsapp';
@@ -109,6 +112,8 @@ export interface CustomerProfile {
   totalJobsCompleted: number;
   createdAt: string;
   savedAddresses?: DeliveryAddress[];
+  resumes?: SavedResumeRecord[];
+  serviceRequests?: ServiceRequestItem[];
 }
 
 export interface AdSenseSettings {
@@ -122,16 +127,26 @@ export interface AdSenseSettings {
 export interface PrintOptions {
   colorMode: ColorMode;
   paperSize: PaperSize;
+  paperType?: PaperType;
   sides: PrintSides;
   copies: number;
   pageRange: string;
   orientation: PrintOrientation;
+  isPhotoSheet?: boolean;
+  photoCount?: number;
+  photoSheetSummary?: string;
 }
 
 export interface PricingBreakdown {
   unitRate: number;
   multiplier: number;
   duplexDiscount: number;
+  paperType?: PaperType;
+  paperExtraRate?: number;
+  paperSurcharge?: number;
+  photoCount?: number;
+  photoUnitRate?: number;
+  photoCharge?: number;
   deliveryCharge?: number;
   subtotal: number;
   totalAmount: number;
@@ -140,6 +155,7 @@ export interface PricingBreakdown {
 
 export type PrintDispatchStage =
   | 'awaiting_payment'
+  | 'awaiting_admin_approval'
   | 'waiting_for_pc'
   | 'sent_to_pc'
   | 'printing_on_network'
@@ -194,6 +210,10 @@ export interface PrintJob {
   commissionPercent?: number;
   commissionAmount?: number;
   shopNetAmount?: number;
+  photoApprovalStatus?: PhotoApprovalStatus;
+  photoApprovedAt?: string;
+  photoApprovalNote?: string;
+  printerProfile?: PrinterPropertyProfile;
   fulfillmentMode?: FulfillmentMode;
   deliveryAddress?: DeliveryAddress;
   deliveryStatus?: DeliveryStatus;
@@ -244,6 +264,9 @@ export interface PrintStatusSnapshot {
   dispatchMessage?: string;
   lastPrinterError?: string;
   assignedPrinter: string;
+  printerProfile?: PrinterPropertyProfile;
+  photoApprovalStatus?: PhotoApprovalStatus;
+  photoApprovalNote?: string;
   networkEndpoint?: string;
   pcAgentOnline: boolean;
   agentDeviceName: string | null;
@@ -314,6 +337,10 @@ export interface BusinessSettings {
     duplexDiscountPercent: number;
     a3Multiplier: number;
     photo4x6Rate: number;
+    photoPerUnitRate?: number;
+    paper80GsmExtra?: number;
+    paper100GsmExtra?: number;
+    paperGlossyExtra?: number;
     minOrderAmount: number;
   };
   payment: {
@@ -322,6 +349,8 @@ export interface BusinessSettings {
     upiQrEnabled: boolean;
     commissionPercent: number;
     autoPrintOnPayment: boolean;
+    requirePhotoAdminApproval?: boolean;
+    requireCustomerPhone?: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
     gatewayEnvironment: GatewayEnvironment;
@@ -405,6 +434,8 @@ export interface PublicConfig {
     upiPayeeName: string;
     upiQrEnabled: boolean;
     autoPrintOnPayment: boolean;
+    requirePhotoAdminApproval?: boolean;
+    requireCustomerPhone?: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
     gatewayEnvironment: GatewayEnvironment;
@@ -642,6 +673,7 @@ export interface ServiceRequestAttachment {
   storedFilename: string;
   mimeType: string;
   sizeBytes: number;
+  uploadedAt?: string;
 }
 
 export interface ServiceRequestItem {
@@ -666,6 +698,7 @@ export interface ServiceRequestItem {
   status: ServiceRequestStatus;
   adminNote?: string;
   resultAttachment?: ServiceRequestAttachment;
+  resultAttachments?: ServiceRequestAttachment[];
   linkedPrintJobId?: string;
   upiUri?: string;
   createdAt: string;
@@ -687,4 +720,44 @@ export interface AnnouncementItem {
   updatedAt?: string;
 }
 
+export interface ResumeEducationEntry {
+  id: string;
+  degree: string;
+  institution: string;
+  year: string;
+  score?: string;
+}
 
+export interface ResumeExperienceEntry {
+  id: string;
+  role: string;
+  organization: string;
+  duration: string;
+  details: string;
+}
+
+export interface ResumeData {
+  template: 'classic' | 'modern' | 'compact';
+  fullName: string;
+  headline: string;
+  email: string;
+  phone: string;
+  address: string;
+  linkedinOrWebsite?: string;
+  photoDataUrl?: string;
+  summary: string;
+  education: ResumeEducationEntry[];
+  experience: ResumeExperienceEntry[];
+  skills: string;
+  languages: string;
+  certifications: string;
+  declaration?: string;
+}
+
+export interface SavedResumeRecord {
+  id: string;
+  title: string;
+  data: ResumeData;
+  createdAt: string;
+  updatedAt: string;
+}

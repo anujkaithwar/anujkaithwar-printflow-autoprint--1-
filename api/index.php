@@ -680,6 +680,10 @@ function defaultSettings(): array
             'duplexDiscountPercent' => 10,
             'a3Multiplier' => 2,
             'photo4x6Rate' => 25,
+            'photoPerUnitRate' => 5,
+            'paper80GsmExtra' => 1,
+            'paper100GsmExtra' => 3,
+            'paperGlossyExtra' => 15,
             'minOrderAmount' => 5,
         ],
         'payment' => [
@@ -688,6 +692,8 @@ function defaultSettings(): array
             'upiQrEnabled' => true,
             'commissionPercent' => 0,
             'autoPrintOnPayment' => true,
+            'requirePhotoAdminApproval' => true,
+            'requireCustomerPhone' => false,
             'sandboxInstantPayEnabled' => true,
             'activeGateway' => 'upi_qr',
             'gatewayEnvironment' => 'sandbox',
@@ -733,11 +739,7 @@ function defaultSettings(): array
             'minPages' => 100,
             'deliveryCharge' => 40,
             'cashOnDeliveryEnabled' => false,
-            'shopLocation' => [
-                'lat' => null,
-                'lng' => null,
-                'address' => '',
-            ],
+            'shopLocation' => null,
         ],
         'serviceAutoFee' => [
             'enabled' => false,
@@ -778,6 +780,8 @@ function mergeSettings(?array $raw): array
             'upiQrEnabled' => array_key_exists('upiQrEnabled', $rp) ? (bool) $rp['upiQrEnabled'] : true,
             'commissionPercent' => min(50.0, max(0.0, round((float) ($rp['commissionPercent'] ?? 0), 2))),
             'autoPrintOnPayment' => (bool) ($rp['autoPrintOnPayment'] ?? $def['payment']['autoPrintOnPayment']),
+            'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $rp) ? (bool) $rp['requirePhotoAdminApproval'] : true,
+            'requireCustomerPhone' => !empty($rp['requireCustomerPhone']),
             'sandboxInstantPayEnabled' => (bool) ($rp['sandboxInstantPayEnabled'] ?? $def['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => (string) ($rp['activeGateway'] ?? $def['payment']['activeGateway']),
             'gatewayEnvironment' => (string) ($rp['gatewayEnvironment'] ?? $def['payment']['gatewayEnvironment']),
@@ -796,11 +800,13 @@ function mergeSettings(?array $raw): array
             'minPages' => max(1, min(5000, (int) ($rd['minPages'] ?? 100))),
             'deliveryCharge' => max(0.0, min(5000.0, round((float) ($rd['deliveryCharge'] ?? 40), 2))),
             'cashOnDeliveryEnabled' => !empty($rd['cashOnDeliveryEnabled']),
-            'shopLocation' => [
-                'lat' => $latVal,
-                'lng' => $lngVal,
-                'address' => substr(trim((string) ($rLoc['address'] ?? '')), 0, 200),
-            ],
+            'shopLocation' => ($latVal !== null && $lngVal !== null)
+                ? [
+                    'lat' => $latVal,
+                    'lng' => $lngVal,
+                    'address' => substr(trim((string) ($rLoc['address'] ?? '')), 0, 200),
+                ]
+                : null,
         ],
         'serviceAutoFee' => [
             'enabled' => !empty($rSaf['enabled']),
@@ -1050,6 +1056,8 @@ function buildPublicPaymentConfig(array $settings): array
         'upiPayeeName' => $p['upiPayeeName'],
         'upiQrEnabled' => array_key_exists('upiQrEnabled', $p) ? (bool) $p['upiQrEnabled'] : true,
         'autoPrintOnPayment' => (bool) $p['autoPrintOnPayment'],
+        'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $p) ? (bool) $p['requirePhotoAdminApproval'] : true,
+        'requireCustomerPhone' => !empty($p['requireCustomerPhone']),
         'sandboxInstantPayEnabled' => (bool) $p['sandboxInstantPayEnabled'],
         'activeGateway' => $p['activeGateway'] ?? 'upi_qr',
         'gatewayEnvironment' => $p['gatewayEnvironment'] ?? 'sandbox',
@@ -1216,6 +1224,69 @@ function upsertCustomerSavedAddressPhp(array &$state, string $phoneKey, array $a
     $state['customerAccounts'][$phoneKey]['savedAddresses'] = array_slice($list, 0, 8);
 }
 
+function sanitizeResumeDataPhp($raw): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $fullName = substr(trim((string) ($raw['fullName'] ?? '')), 0, 100);
+    if ($fullName === '') {
+        return null;
+    }
+    $tpl = in_array((string) ($raw['template'] ?? ''), ['modern', 'compact'], true) ? (string) $raw['template'] : 'classic';
+    $rawPhoto = (string) ($raw['photoDataUrl'] ?? '');
+    $photo = (str_starts_with($rawPhoto, 'data:image/') && strlen($rawPhoto) <= 750000) ? $rawPhoto : null;
+    $eduOut = [];
+    foreach (array_slice((array) ($raw['education'] ?? []), 0, 10) as $ed) {
+        if (!is_array($ed)) continue;
+        $row = [
+            'id' => !empty($ed['id']) && is_string($ed['id']) ? substr(trim($ed['id']), 0, 48) : uuidv4(),
+            'degree' => substr(trim((string) ($ed['degree'] ?? '')), 0, 120),
+            'institution' => substr(trim((string) ($ed['institution'] ?? '')), 0, 140),
+            'year' => substr(trim((string) ($ed['year'] ?? '')), 0, 40),
+        ];
+        if (!empty($ed['score'])) {
+            $row['score'] = substr(trim((string) $ed['score']), 0, 40);
+        }
+        $eduOut[] = $row;
+    }
+    $expOut = [];
+    foreach (array_slice((array) ($raw['experience'] ?? []), 0, 12) as $ex) {
+        if (!is_array($ex)) continue;
+        $expOut[] = [
+            'id' => !empty($ex['id']) && is_string($ex['id']) ? substr(trim($ex['id']), 0, 48) : uuidv4(),
+            'role' => substr(trim((string) ($ex['role'] ?? '')), 0, 120),
+            'organization' => substr(trim((string) ($ex['organization'] ?? '')), 0, 140),
+            'duration' => substr(trim((string) ($ex['duration'] ?? '')), 0, 60),
+            'details' => substr(trim((string) ($ex['details'] ?? '')), 0, 800),
+        ];
+    }
+    $res = [
+        'template' => $tpl,
+        'fullName' => $fullName,
+        'headline' => substr(trim((string) ($raw['headline'] ?? '')), 0, 120),
+        'email' => substr(trim((string) ($raw['email'] ?? '')), 0, 120),
+        'phone' => substr(trim((string) ($raw['phone'] ?? '')), 0, 30),
+        'address' => substr(trim((string) ($raw['address'] ?? '')), 0, 220),
+        'summary' => substr(trim((string) ($raw['summary'] ?? '')), 0, 1200),
+        'education' => $eduOut,
+        'experience' => $expOut,
+        'skills' => substr(trim((string) ($raw['skills'] ?? '')), 0, 600),
+        'languages' => substr(trim((string) ($raw['languages'] ?? '')), 0, 300),
+        'certifications' => substr(trim((string) ($raw['certifications'] ?? '')), 0, 600),
+    ];
+    if (!empty($raw['linkedinOrWebsite'])) {
+        $res['linkedinOrWebsite'] = substr(trim((string) $raw['linkedinOrWebsite']), 0, 160);
+    }
+    if ($photo !== null) {
+        $res['photoDataUrl'] = $photo;
+    }
+    if (!empty($raw['declaration'])) {
+        $res['declaration'] = substr(trim((string) $raw['declaration']), 0, 500);
+    }
+    return $res;
+}
+
 function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
 {
     $acct = $state['customerAccounts'][$phoneKey] ?? null;
@@ -1232,6 +1303,15 @@ function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
             }
         }
     }
+    $serviceReqs = [];
+    foreach ((array) ($state['serviceRequests'] ?? []) as $sr) {
+        if (normalizeTenDigitPhone((string) ($sr['customerPhone'] ?? '')) === $phoneKey) {
+            $serviceReqs[] = $sr;
+            if (count($serviceReqs) >= 40) {
+                break;
+            }
+        }
+    }
     return [
         'customer' => [
             'phone' => (string) $acct['phone'],
@@ -1239,6 +1319,8 @@ function buildCustomerAuthPayloadPhp(array $state, string $phoneKey): ?array
             'loyaltyPoints' => is_array($loy) ? (int) ($loy['points'] ?? 0) : 0,
             'totalJobsCompleted' => is_array($loy) ? (int) ($loy['totalJobsCompleted'] ?? 0) : 0,
             'savedAddresses' => is_array($acct['savedAddresses'] ?? null) ? array_values($acct['savedAddresses']) : [],
+            'resumes' => is_array($acct['resumes'] ?? null) ? array_values($acct['resumes']) : [],
+            'serviceRequests' => $serviceReqs,
             'createdAt' => (string) ($acct['createdAt'] ?? gmdate('c')),
         ],
         'recentJobs' => $recent,
@@ -1447,10 +1529,105 @@ function resolvePrintableFilePhp(array $job): array
     return ['path' => $originalPath, 'sliced' => false];
 }
 
+function normalizePaperTypePhp($raw): string
+{
+    $val = (string) $raw;
+    if ($val === 'gsm_80' || $val === 'gsm_100' || $val === 'glossy') {
+        return $val;
+    }
+    return 'normal';
+}
+
+function getPaperExtraRatePhp(string $paperType, array $pr): float
+{
+    if ($paperType === 'gsm_80') {
+        return max(0.0, (float) ($pr['paper80GsmExtra'] ?? 1));
+    }
+    if ($paperType === 'gsm_100') {
+        return max(0.0, (float) ($pr['paper100GsmExtra'] ?? 3));
+    }
+    if ($paperType === 'glossy') {
+        return max(0.0, (float) ($pr['paperGlossyExtra'] ?? 15));
+    }
+    return 0.0;
+}
+
+function resolvePrinterProfilePhp(array $options, string $mimeType = '', string $fileExtension = ''): string
+{
+    $ext = strtolower($fileExtension);
+    $mime = strtolower($mimeType);
+    $isPhoto = str_starts_with($mime, 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
+    $paperType = normalizePaperTypePhp($options['paperType'] ?? 'normal');
+    $isHighPhoto = $paperType === 'glossy'
+        || (($options['paperSize'] ?? 'A4') === 'Photo_4x6')
+        || !empty($options['isPhotoSheet'])
+        || ($isPhoto && (($options['colorMode'] ?? 'bw') === 'color'));
+    if ($isHighPhoto) {
+        return 'high_photo_glossy';
+    }
+    if (($options['colorMode'] ?? 'bw') === 'color') {
+        return 'standard_color';
+    }
+    return 'standard_bw';
+}
+
+function isPhotoPrintApprovalNeededPhp(array $options, array $settings, string $mimeType = '', string $fileExtension = ''): bool
+{
+    if (array_key_exists('requirePhotoAdminApproval', $settings['payment'] ?? []) && empty($settings['payment']['requirePhotoAdminApproval'])) {
+        return false;
+    }
+    $ext = strtolower($fileExtension);
+    $mime = strtolower($mimeType);
+    $isPhoto = str_starts_with($mime, 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
+    $paperType = normalizePaperTypePhp($options['paperType'] ?? 'normal');
+    return $paperType === 'glossy'
+        || (($options['paperSize'] ?? 'A4') === 'Photo_4x6')
+        || !empty($options['isPhotoSheet'])
+        || ($isPhoto && (($options['colorMode'] ?? 'bw') === 'color'));
+}
+
 function computePricing(int $printablePages, array $options, array $settings, string $fulfillmentMode = 'pickup'): array
 {
     $pr = $settings['pricing'];
     $copies = max(1, min(200, (int) ($options['copies'] ?? 1)));
+    $paperType = normalizePaperTypePhp($options['paperType'] ?? 'normal');
+    $paperExtraRate = getPaperExtraRatePhp($paperType, $pr);
+    $sheets = (($options['sides'] ?? 'single') === 'double')
+        ? (int) ceil(($printablePages * $copies) / 2)
+        : ($printablePages * $copies);
+    $paperSurcharge = round($sheets * $paperExtraRate, 2);
+    $deliveryCharge = ($fulfillmentMode === 'delivery' && !empty($settings['delivery']['enabled']))
+        ? max(0.0, round((float) ($settings['delivery']['deliveryCharge'] ?? 0), 2))
+        : 0.0;
+
+    $rawPhotoCount = max(0, min(500, (int) ($options['photoCount'] ?? 0)));
+    if (!empty($options['isPhotoSheet']) && $rawPhotoCount > 0) {
+        $photoUnitRate = max(0.5, (float) ($pr['photoPerUnitRate'] ?? 5));
+        $totalPhotos = $rawPhotoCount * $copies;
+        $photoCharge = round($totalPhotos * $photoUnitRate, 2);
+        $subtotal = round($photoCharge + $paperSurcharge, 2);
+        $printTotal = max((float) ($pr['minOrderAmount'] ?? 0), $subtotal);
+        $total = round($printTotal + $deliveryCharge, 2);
+        $res = [
+            'unitRate' => $photoUnitRate,
+            'multiplier' => 1.0,
+            'duplexDiscount' => 0.0,
+            'paperType' => $paperType,
+            'paperExtraRate' => $paperExtraRate,
+            'paperSurcharge' => $paperSurcharge,
+            'photoCount' => $totalPhotos,
+            'photoUnitRate' => $photoUnitRate,
+            'photoCharge' => $photoCharge,
+            'subtotal' => $subtotal,
+            'totalAmount' => $total,
+            'currency' => 'INR',
+        ];
+        if ($deliveryCharge > 0) {
+            $res['deliveryCharge'] = $deliveryCharge;
+        }
+        return $res;
+    }
+
     $unitRate = (($options['colorMode'] ?? 'bw') === 'color') ? (float) $pr['colorPerPage'] : (float) $pr['bwPerPage'];
     $multiplier = 1.0;
     $paper = (string) ($options['paperSize'] ?? 'A4');
@@ -1467,19 +1644,20 @@ function computePricing(int $printablePages, array $options, array $settings, st
         ? ((float) $pr['duplexDiscountPercent'] / 100.0)
         : 0.0;
 
-    $subtotal = round($printablePages * $copies * $rawPerSheet, 2);
-    $discount = round($subtotal * $duplexRate, 2);
-    $after = max(0.0, $subtotal - $discount);
-    $printTotal = max((float) $pr['minOrderAmount'], round($after, 2));
-    $deliveryCharge = ($fulfillmentMode === 'delivery' && !empty($settings['delivery']['enabled']))
-        ? max(0.0, round((float) ($settings['delivery']['deliveryCharge'] ?? 0), 2))
-        : 0.0;
+    $baseSubtotal = round($printablePages * $copies * $rawPerSheet, 2);
+    $discount = round($baseSubtotal * $duplexRate, 2);
+    $after = max(0.0, $baseSubtotal - $discount);
+    $subtotal = round($baseSubtotal + $paperSurcharge, 2);
+    $printTotal = max((float) $pr['minOrderAmount'], round($after + $paperSurcharge, 2));
     $total = round($printTotal + $deliveryCharge, 2);
 
     $res = [
         'unitRate' => $unitRate,
         'multiplier' => $multiplier,
         'duplexDiscount' => $discount,
+        'paperType' => $paperType,
+        'paperExtraRate' => $paperExtraRate,
+        'paperSurcharge' => $paperSurcharge,
         'subtotal' => $subtotal,
         'totalAmount' => $total,
         'currency' => 'INR',
@@ -1492,6 +1670,10 @@ function computePricing(int $printablePages, array $options, array $settings, st
 
 function canDispatchOrPrintJobPhp(array $job): bool
 {
+    $appSt = (string) ($job['photoApprovalStatus'] ?? '');
+    if ($appSt === 'pending_approval' || $appSt === 'rejected') {
+        return false;
+    }
     return (($job['paymentStatus'] ?? '') === 'paid') || (($job['paymentMethod'] ?? '') === 'cod');
 }
 
@@ -1554,7 +1736,13 @@ function pickAssignedPrinter(array $options, array $settings, string $mimeType =
     $ext = strtolower($fileExtension);
     $mime = strtolower($mimeType);
     $isPhoto = str_starts_with($mime, 'image/') || in_array($ext, ['.jpg', '.jpeg', '.png', '.webp'], true);
-    if (($options['paperSize'] ?? 'A4') === 'Photo_4x6' || ($isPhoto && ($options['colorMode'] ?? 'bw') === 'color')) {
+    $paperType = normalizePaperTypePhp($options['paperType'] ?? 'normal');
+    if (
+        $paperType === 'glossy'
+        || ($options['paperSize'] ?? 'A4') === 'Photo_4x6'
+        || !empty($options['isPhotoSheet'])
+        || ($isPhoto && ($options['colorMode'] ?? 'bw') === 'color')
+    ) {
         return (string) ($settings['printers']['photoPrinterName'] ?: $settings['printers']['colorPrinterName']);
     }
     return (($options['colorMode'] ?? 'bw') === 'color')
@@ -1612,9 +1800,11 @@ function parseWhatsAppCaptionPhp(string $caption, string $defaultColor): array
         $copies = max(1, min(100, (int) $cm[1]));
     }
     $orientation = strpos($lower, 'landscape') !== false ? 'landscape' : 'auto';
+    $paperType = strpos($lower, 'glossy') !== false ? 'glossy' : 'normal';
     return [
         'colorMode' => $colorMode,
         'paperSize' => $paperSize,
+        'paperType' => $paperType,
         'sides' => $sides,
         'copies' => $copies,
         'pageRange' => 'all',
@@ -1717,10 +1907,27 @@ function buildIppPrintJobPhp(
     string $docFmt,
     int $copies,
     bool $duplex,
-    string $fileBytes
+    string $fileBytes,
+    string $printerProfile = '',
+    bool $includeProfileAttrs = true
 ): string {
     $copiesVal = pack('N', max(1, min(200, $copies)));
     $header = "\x02\x00\x00\x02\x00\x00\x00\x01";
+    $extraAttrs = '';
+    if ($includeProfileAttrs && $printerProfile !== '') {
+        $qualityVal = pack('N', $printerProfile === 'high_photo_glossy' ? 5 : 4);
+        $extraAttrs .= buildIppAttrPhp(0x23, 'print-quality', $qualityVal);
+        if ($printerProfile === 'high_photo_glossy') {
+            $extraAttrs .= buildIppAttrPhp(0x44, 'media-type', 'photographic-glossy');
+            $extraAttrs .= buildIppAttrPhp(0x44, 'print-color-mode', 'color');
+        } elseif ($printerProfile === 'standard_color') {
+            $extraAttrs .= buildIppAttrPhp(0x44, 'media-type', 'stationery');
+            $extraAttrs .= buildIppAttrPhp(0x44, 'print-color-mode', 'color');
+        } else {
+            $extraAttrs .= buildIppAttrPhp(0x44, 'media-type', 'stationery');
+            $extraAttrs .= buildIppAttrPhp(0x44, 'print-color-mode', 'monochrome');
+        }
+    }
     return $header
         . "\x01"
         . buildIppAttrPhp(0x47, 'attributes-charset', 'utf-8')
@@ -1732,6 +1939,7 @@ function buildIppPrintJobPhp(
         . "\x02"
         . buildIppAttrPhp(0x21, 'copies', $copiesVal)
         . buildIppAttrPhp(0x44, 'sides', $duplex ? 'two-sided-long-edge' : 'one-sided')
+        . $extraAttrs
         . "\x03"
         . $fileBytes;
 }
@@ -1764,7 +1972,8 @@ function dispatchToNetworkPrinterPhp(
     string $ext,
     string $jobName,
     int $copies,
-    bool $duplex
+    bool $duplex,
+    string $printerProfile = ''
 ): array {
     $rawEndpoint = trim($endpoint);
     $isSocketUri = (bool) preg_match('/^socket:\/\//i', $rawEndpoint);
@@ -1830,8 +2039,8 @@ function dispatchToNetworkPrinterPhp(
         $docFmt = 'text/plain';
     }
 
-    $sendIpp = static function (string $fmt) use ($targetHttpUrl, $ippUri, $jobName, $copies, $duplex, $fileBytes): array {
-        $payload = buildIppPrintJobPhp($ippUri, $jobName, $fmt, $copies, $duplex, $fileBytes);
+    $sendIpp = static function (string $fmt, bool $includeProfile = true) use ($targetHttpUrl, $ippUri, $jobName, $copies, $duplex, $fileBytes, $printerProfile): array {
+        $payload = buildIppPrintJobPhp($ippUri, $jobName, $fmt, $copies, $duplex, $fileBytes, $printerProfile, $includeProfile);
         if (function_exists('curl_init')) {
             $ch = curl_init($targetHttpUrl);
             curl_setopt_array($ch, [
@@ -1876,9 +2085,17 @@ function dispatchToNetworkPrinterPhp(
         return ['reachable' => true, 'httpOk' => $httpCode >= 200 && $httpCode < 300, 'httpStatus' => $httpCode, 'ippStatus' => (int) $ippStatus];
     };
 
-    $res = $sendIpp($docFmt);
+    $includeProfile = true;
+    $res = $sendIpp($docFmt, $includeProfile);
+    if (!empty($res['reachable']) && $res['ippStatus'] === 0x040b) {
+        $includeProfile = false;
+        $res = $sendIpp($docFmt, false);
+    }
     if (!empty($res['reachable']) && $res['ippStatus'] === 0x040a && $docFmt !== 'application/octet-stream') {
-        $res = $sendIpp('application/octet-stream');
+        $res = $sendIpp('application/octet-stream', $includeProfile);
+        if (!empty($res['reachable']) && $res['ippStatus'] === 0x040b && $includeProfile) {
+            $res = $sendIpp('application/octet-stream', false);
+        }
     }
     if (empty($res['reachable'])) {
         return ['ok' => false, 'unreachable' => true, 'message' => (string) ($res['err'] ?? "Cannot reach IPP printer {$targetHttpUrl}")];
@@ -1925,6 +2142,18 @@ function buildMinimalTestPdfPhp(string $shopName, string $endpoint): string
 function completeAutoPrintPhp(array &$state, int $jobIdx): void
 {
     $job =& $state['jobs'][$jobIdx];
+    if (($job['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $job['printStatus'] = 'queued';
+        $job['dispatchStage'] = 'awaiting_admin_approval';
+        $job['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+        return;
+    }
+    if (($job['photoApprovalStatus'] ?? '') === 'rejected') {
+        $job['printStatus'] = 'cancelled';
+        $job['dispatchStage'] = 'dispatch_failed';
+        $job['dispatchMessage'] = (string) ($job['photoApprovalNote'] ?? 'Photo print rejected by Shop Admin');
+        return;
+    }
     if (!canDispatchOrPrintJobPhp($job)) {
         return;
     }
@@ -1939,6 +2168,9 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
     $bridge = (string) ($shop['settings']['printers']['bridgeMode'] ?? 'browser_auto');
     $pcOnline = isShopPcAgentOnlinePhp($shop);
     $networkEndpoint = resolveJobNetworkEndpointPhp($job, $shop);
+    if (empty($job['printerProfile'])) {
+        $job['printerProfile'] = resolvePrinterProfilePhp($job['options'] ?? [], (string) ($job['mimeType'] ?? ''), (string) ($job['fileExtension'] ?? ''));
+    }
     $job['networkEndpoint'] = $networkEndpoint;
     unset($job['lastPrinterError']);
 
@@ -1957,7 +2189,8 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
                 (string) ($job['fileExtension'] ?? '.pdf'),
                 trim(((string) ($job['code'] ?? '')) . ' ' . ((string) ($job['originalFilename'] ?? ''))),
                 max(1, (int) ($job['options']['copies'] ?? 1)),
-                (($job['options']['sides'] ?? 'single') === 'double')
+                (($job['options']['sides'] ?? 'single') === 'double'),
+                (string) ($job['printerProfile'] ?? '')
             );
             if (!empty($netRes['ok'])) {
                 $pages = (int) ($job['printablePages'] ?? 1);
@@ -2416,6 +2649,90 @@ if ($route === '/api/customer/addresses' && $method === 'PUT') {
     sendJson(array_merge(['address' => $cleanAddr], buildCustomerAuthPayloadPhp($state, $phoneKey) ?: []));
 }
 
+if ($route === '/api/customer/resumes' && $method === 'GET') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to access saved resumes.'], 401);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct)) {
+        sendJson(['error' => 'Customer account not found.'], 401);
+    }
+    sendJson(['resumes' => is_array($acct['resumes'] ?? null) ? array_values($acct['resumes']) : []]);
+}
+
+if ($route === '/api/customer/resumes' && $method === 'POST') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to save your resume.'], 401);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct)) {
+        sendJson(['error' => 'Customer account not found.'], 401);
+    }
+    $body = getJsonBody();
+    $cleanData = sanitizeResumeDataPhp($body['data'] ?? $body);
+    if ($cleanData === null) {
+        sendJson(['error' => 'Full Name is required to save resume.'], 400);
+    }
+    $rawId = is_string($body['id'] ?? null) ? substr(trim($body['id']), 0, 64) : '';
+    $title = substr(trim((string) ($body['title'] ?? ($cleanData['headline'] ?: ($cleanData['fullName'] . ' Resume')))), 0, 100);
+    $list = is_array($acct['resumes'] ?? null) ? array_values($acct['resumes']) : [];
+    $now = gmdate('c');
+    $foundIdx = -1;
+    if ($rawId !== '') {
+        foreach ($list as $i => $item) {
+            if (($item['id'] ?? '') === $rawId) {
+                $foundIdx = $i;
+                break;
+            }
+        }
+    }
+    if ($foundIdx >= 0) {
+        $saved = array_merge($list[$foundIdx], [
+            'title' => $title ?: (string) $list[$foundIdx]['title'],
+            'data' => $cleanData,
+            'updatedAt' => $now,
+        ]);
+        $list[$foundIdx] = $saved;
+    } else {
+        $saved = [
+            'id' => uuidv4(),
+            'title' => $title ?: ($cleanData['fullName'] . ' Resume'),
+            'data' => $cleanData,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ];
+        array_unshift($list, $saved);
+    }
+    $state['customerAccounts'][$phoneKey]['resumes'] = array_slice($list, 0, 20);
+    saveState($pdo, $state);
+    sendJson(array_merge(
+        ['resume' => $saved, 'resumes' => $state['customerAccounts'][$phoneKey]['resumes']],
+        buildCustomerAuthPayloadPhp($state, $phoneKey) ?: []
+    ));
+}
+
+if (preg_match('#^/api/customer/resumes/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey === null) {
+        sendJson(['error' => 'Please sign in to delete a saved resume.'], 401);
+    }
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    if (!is_array($acct)) {
+        sendJson(['error' => 'Customer account not found.'], 401);
+    }
+    $targetId = trim($m[1]);
+    $list = is_array($acct['resumes'] ?? null) ? array_values($acct['resumes']) : [];
+    $filtered = array_values(array_filter($list, static fn($r) => ($r['id'] ?? '') !== $targetId));
+    $state['customerAccounts'][$phoneKey]['resumes'] = $filtered;
+    saveState($pdo, $state);
+    sendJson(array_merge(['ok' => true, 'resumes' => $filtered], buildCustomerAuthPayloadPhp($state, $phoneKey) ?: []));
+}
+
 // 4. Loyalty Balance
 if ($route === '/api/loyalty/balance' && $method === 'GET') {
     $key = normalizePhoneKey((string) ($_GET['phone'] ?? ''));
@@ -2484,7 +2801,8 @@ if ($route === '/api/jobs' && $method === 'POST') {
 
     $rawCustomerPhone = trim((string) ($_POST['customerPhone'] ?? ''));
     $phoneKey = normalizeTenDigitPhone($rawCustomerPhone);
-    if ($phoneKey === '') {
+    $phoneRequired = !empty($settings['payment']['requireCustomerPhone']);
+    if ($phoneRequired && $phoneKey === '') {
         sendJson(['error' => 'Valid 10-digit customer mobile number is required before uploading for print.'], 400);
     }
 
@@ -2498,22 +2816,36 @@ if ($route === '/api/jobs' && $method === 'POST') {
     $colorMode = ($_POST['colorMode'] ?? 'bw') === 'color' ? 'color' : 'bw';
     $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
     $paperSize = in_array((string) ($_POST['paperSize'] ?? 'A4'), $allowedPapers, true) ? (string) $_POST['paperSize'] : 'A4';
+    $paperType = normalizePaperTypePhp($_POST['paperType'] ?? 'normal');
     $sides = ($_POST['sides'] ?? 'single') === 'double' ? 'double' : 'single';
     $copies = max(1, min(200, (int) ($_POST['copies'] ?? 1)));
     $pageRange = substr((string) ($_POST['pageRange'] ?? 'all'), 0, 64);
     $rawOrient = (string) ($_POST['orientation'] ?? 'auto');
     $orientation = in_array($rawOrient, ['portrait', 'landscape'], true) ? $rawOrient : 'auto';
+    $isPhotoSheetFlag = in_array(strtolower((string) ($_POST['isPhotoSheet'] ?? '')), ['true', '1'], true);
+    $parsedPhotoCount = max(0, min(500, (int) ($_POST['photoCount'] ?? 0)));
+    $photoSheetSummary = substr(trim((string) ($_POST['photoSheetSummary'] ?? '')), 0, 180);
 
     $printablePages = parsePageRangeCount($pageRange, $detectedPages);
-    $options = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+    $options = compact('colorMode', 'paperSize', 'paperType', 'sides', 'copies', 'pageRange', 'orientation');
+    if ($isPhotoSheetFlag && $parsedPhotoCount > 0) {
+        $options['isPhotoSheet'] = true;
+        $options['photoCount'] = $parsedPhotoCount;
+        if ($photoSheetSummary !== '') {
+            $options['photoSheetSummary'] = $photoSheetSummary;
+        }
+    }
     $pricing = computePricing($printablePages, $options, $settings);
+    $jobMime = (string) ($file['type'] ?: 'application/octet-stream');
+    $needsPhotoApproval = isPhotoPrintApprovalNeededPhp($options, $settings, $jobMime, $ext);
+    $printerProfile = resolvePrinterProfilePhp($options, $jobMime, $ext);
 
     $id = uuidv4();
     $code = 'PF-' . random_int(1000, 9999);
     $pin = (string) random_int(100000, 999999);
     $rawSrc = (string) ($_POST['source'] ?? 'web_upload');
     $source = in_array($rawSrc, ['kiosk_qr', 'whatsapp'], true) ? $rawSrc : 'web_upload';
-    $acctName = (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '');
+    $acctName = $phoneKey !== '' ? (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '') : '';
     $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: ($acctName !== '' ? $acctName : 'Walk-in Customer');
 
     $job = [
@@ -2527,7 +2859,7 @@ if ($route === '/api/jobs' && $method === 'POST') {
         'customerPhone' => substr($rawCustomerPhone, 0, 20),
         'originalFilename' => $originalName,
         'storedFilename' => $storedName,
-        'mimeType' => (string) ($file['type'] ?: 'application/octet-stream'),
+        'mimeType' => $jobMime,
         'fileExtension' => $ext,
         'fileSizeBytes' => (int) $file['size'],
         'detectedPages' => $detectedPages,
@@ -2537,7 +2869,9 @@ if ($route === '/api/jobs' && $method === 'POST') {
         'paymentStatus' => 'pending',
         'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $settings),
         'printStatus' => 'awaiting_payment',
-        'assignedPrinter' => pickAssignedPrinter($options, $settings, (string) ($file['type'] ?: ''), $ext),
+        'assignedPrinter' => pickAssignedPrinter($options, $settings, $jobMime, $ext),
+        'printerProfile' => $printerProfile,
+        'photoApprovalStatus' => $needsPhotoApproval ? 'pending_approval' : 'not_required',
         'createdAt' => gmdate('c'),
         'notes' => substr(trim((string) ($_POST['notes'] ?? '')), 0, 200),
         'loyaltyPointsEarned' => computeJobLoyaltyPoints($printablePages, $copies, (float) $pricing['totalAmount'], $settings['loyalty']),
@@ -2573,11 +2907,19 @@ if (preg_match('#^/api/jobs/([^/]+)/options$#', $route, $m) && $method === 'PATC
     $newOpts = [
         'colorMode' => ($body['colorMode'] ?? $currOpts['colorMode']) === 'color' ? 'color' : 'bw',
         'paperSize' => in_array((string) ($body['paperSize'] ?? ''), $allowedPapers, true) ? (string) $body['paperSize'] : $currOpts['paperSize'],
+        'paperType' => array_key_exists('paperType', $body) ? normalizePaperTypePhp($body['paperType']) : normalizePaperTypePhp($currOpts['paperType'] ?? 'normal'),
         'sides' => ($body['sides'] ?? $currOpts['sides']) === 'double' ? 'double' : 'single',
         'copies' => max(1, min(200, (int) ($body['copies'] ?? $currOpts['copies']))),
         'pageRange' => isset($body['pageRange']) ? substr((string) $body['pageRange'], 0, 64) : $currOpts['pageRange'],
         'orientation' => in_array((string) ($body['orientation'] ?? ''), ['portrait', 'landscape', 'auto'], true) ? (string) $body['orientation'] : $currOpts['orientation'],
     ];
+    if (!empty($currOpts['isPhotoSheet'])) {
+        $newOpts['isPhotoSheet'] = true;
+        $newOpts['photoCount'] = (int) ($currOpts['photoCount'] ?? 1);
+        if (!empty($currOpts['photoSheetSummary'])) {
+            $newOpts['photoSheetSummary'] = (string) $currOpts['photoSheetSummary'];
+        }
+    }
     $printablePages = parsePageRangeCount($newOpts['pageRange'], (int) $state['jobs'][$jobIdx]['detectedPages']);
     $fulfill = (string) ($state['jobs'][$jobIdx]['fulfillmentMode'] ?? 'pickup');
     $effPages = $printablePages * max(1, (int) $newOpts['copies']);
@@ -2587,11 +2929,19 @@ if (preg_match('#^/api/jobs/([^/]+)/options$#', $route, $m) && $method === 'PATC
         $state['jobs'][$jobIdx]['fulfillmentMode'] = 'pickup';
     }
     $pricing = computePricing($printablePages, $newOpts, $shop['settings'], $fulfill);
+    $jMime = (string) ($state['jobs'][$jobIdx]['mimeType'] ?? '');
+    $jExt = (string) ($state['jobs'][$jobIdx]['fileExtension'] ?? '');
     $state['jobs'][$jobIdx]['options'] = $newOpts;
     $state['jobs'][$jobIdx]['printablePages'] = $printablePages;
     $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
     $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $shop['settings']);
-    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($newOpts, $shop['settings'], (string) ($state['jobs'][$jobIdx]['mimeType'] ?? ''), (string) ($state['jobs'][$jobIdx]['fileExtension'] ?? ''));
+    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($newOpts, $shop['settings'], $jMime, $jExt);
+    $state['jobs'][$jobIdx]['printerProfile'] = resolvePrinterProfilePhp($newOpts, $jMime, $jExt);
+    if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') !== 'approved') {
+        $state['jobs'][$jobIdx]['photoApprovalStatus'] = isPhotoPrintApprovalNeededPhp($newOpts, $shop['settings'], $jMime, $jExt)
+            ? 'pending_approval'
+            : 'not_required';
+    }
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, $newOpts['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']);
     $targetKey = normalizePageRangeKeyPhp($newOpts['pageRange']);
     $storedKey = normalizePageRangeKeyPhp((string) ($state['jobs'][$jobIdx]['printSubsetPageRange'] ?? ''));
@@ -2675,6 +3025,23 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     if (in_array($reqPaper, $allowedPapers, true)) {
         $opts['paperSize'] = $reqPaper;
     }
+    if (isset($_POST['paperType'])) {
+        $opts['paperType'] = normalizePaperTypePhp($_POST['paperType']);
+    }
+    $isPhotoSheetFlag = in_array(strtolower((string) ($_POST['isPhotoSheet'] ?? '')), ['true', '1'], true);
+    $parsedPhotoCount = max(0, min(500, (int) ($_POST['photoCount'] ?? 0)));
+    if ($isPhotoSheetFlag && $parsedPhotoCount > 0) {
+        $opts['isPhotoSheet'] = true;
+        $opts['photoCount'] = $parsedPhotoCount;
+        $summary = substr(trim((string) ($_POST['photoSheetSummary'] ?? '')), 0, 180);
+        if ($summary !== '') {
+            $opts['photoSheetSummary'] = $summary;
+        } else {
+            unset($opts['photoSheetSummary']);
+        }
+    } elseif (isset($_POST['isPhotoSheet'])) {
+        unset($opts['isPhotoSheet'], $opts['photoCount'], $opts['photoSheetSummary']);
+    }
     $opts['pageRange'] = 'all';
 
     $printablePages = parsePageRangeCount('all', $detectedPages);
@@ -2686,10 +3053,11 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
         $state['jobs'][$jobIdx]['fulfillmentMode'] = 'pickup';
     }
     $pricing = computePricing($printablePages, $opts, $settings, $fulfill);
+    $jMime = (string) ($file['type'] ?: 'application/octet-stream');
 
     $state['jobs'][$jobIdx]['originalFilename'] = $originalName;
     $state['jobs'][$jobIdx]['storedFilename'] = $newStoredName;
-    $state['jobs'][$jobIdx]['mimeType'] = (string) ($file['type'] ?: 'application/octet-stream');
+    $state['jobs'][$jobIdx]['mimeType'] = $jMime;
     $state['jobs'][$jobIdx]['fileExtension'] = $ext;
     $state['jobs'][$jobIdx]['fileSizeBytes'] = (int) $file['size'];
     $state['jobs'][$jobIdx]['detectedPages'] = $detectedPages;
@@ -2697,7 +3065,11 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     $state['jobs'][$jobIdx]['options'] = $opts;
     $state['jobs'][$jobIdx]['pricingBreakdown'] = $pricing;
     $state['jobs'][$jobIdx]['upiUri'] = buildUpiUri((string) $state['jobs'][$jobIdx]['id'], (string) $state['jobs'][$jobIdx]['code'], (float) $pricing['totalAmount'], $settings);
-    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($opts, $settings, (string) ($file['type'] ?: ''), $ext);
+    $state['jobs'][$jobIdx]['assignedPrinter'] = pickAssignedPrinter($opts, $settings, $jMime, $ext);
+    $state['jobs'][$jobIdx]['printerProfile'] = resolvePrinterProfilePhp($opts, $jMime, $ext);
+    $state['jobs'][$jobIdx]['photoApprovalStatus'] = isPhotoPrintApprovalNeededPhp($opts, $settings, $jMime, $ext)
+        ? 'pending_approval'
+        : 'not_required';
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, (int) $opts['copies'], (float) $pricing['totalAmount'], $settings['loyalty']);
     $bId = (string) ($state['jobs'][$jobIdx]['batchId'] ?? '');
     if ($bId !== '') {
@@ -2768,17 +3140,19 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
     $settings = $shop['settings'];
     $rawPhone = trim((string) ($_POST['customerPhone'] ?? ''));
     $phoneKey = normalizeTenDigitPhone($rawPhone);
-    if ($phoneKey === '') {
+    $phoneRequired = !empty($settings['payment']['requireCustomerPhone']);
+    if ($phoneRequired && $phoneKey === '') {
         sendJson(['error' => 'Valid 10-digit customer mobile number is required before uploading for print.'], 400);
     }
-    if (empty($_FILES['files']) || !is_array($_FILES['files']['name'] ?? null)) {
+    if (empty($_FILES['files']) || empty($_FILES['files']['name'] ?? null)) {
         sendJson(['error' => 'Select one or more files to create a multi-print batch.'], 400);
     }
-    $names = $_FILES['files']['name'];
-    $tmps = $_FILES['files']['tmp_name'];
-    $sizes = $_FILES['files']['size'];
-    $types = $_FILES['files']['type'];
-    $errs = $_FILES['files']['error'];
+    $rawNames = $_FILES['files']['name'];
+    $names = is_array($rawNames) ? $rawNames : [$rawNames];
+    $tmps = is_array($_FILES['files']['tmp_name'] ?? null) ? $_FILES['files']['tmp_name'] : [$_FILES['files']['tmp_name']];
+    $sizes = is_array($_FILES['files']['size'] ?? null) ? $_FILES['files']['size'] : [$_FILES['files']['size']];
+    $types = is_array($_FILES['files']['type'] ?? null) ? $_FILES['files']['type'] : [$_FILES['files']['type']];
+    $errs = is_array($_FILES['files']['error'] ?? null) ? $_FILES['files']['error'] : [$_FILES['files']['error']];
     $count = count($names);
     if ($count === 0) {
         sendJson(['error' => 'Select one or more files.'], 400);
@@ -2808,7 +3182,7 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
             }
         }
     }
-    $acctName = (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '');
+    $acctName = $phoneKey !== '' ? (string) ($state['customerAccounts'][$phoneKey]['name'] ?? '') : '';
     $custName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60) ?: ($acctName ?: 'Walk-in Customer');
     $src = in_array((string) ($_POST['source'] ?? ''), ['kiosk_qr', 'whatsapp'], true) ? (string) $_POST['source'] : 'web_upload';
     if ($batchIdx < 0) {
@@ -2868,13 +3242,24 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
             ? (string) $ov['colorMode']
             : ($isImg ? 'color' : (($_POST['defaultColorMode'] ?? 'bw') === 'color' ? 'color' : 'bw'));
         $paperSize = in_array((string) ($ov['paperSize'] ?? ''), $allowedPapers, true) ? (string) $ov['paperSize'] : 'A4';
+        $paperType = normalizePaperTypePhp($ov['paperType'] ?? 'normal');
         $sides = ($ov['sides'] ?? 'single') === 'double' ? 'double' : 'single';
         $copies = max(1, min(200, (int) ($ov['copies'] ?? 1)));
         $pageRange = substr((string) ($ov['pageRange'] ?? 'all'), 0, 64);
         $orientation = in_array((string) ($ov['orientation'] ?? ''), ['portrait', 'landscape'], true) ? (string) $ov['orientation'] : 'auto';
         $printable = parsePageRangeCount($pageRange, $detected);
-        $opts = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+        $opts = compact('colorMode', 'paperSize', 'paperType', 'sides', 'copies', 'pageRange', 'orientation');
+        $ovPhotoCount = max(0, min(500, (int) ($ov['photoCount'] ?? 0)));
+        if (!empty($ov['isPhotoSheet']) && $ovPhotoCount > 0) {
+            $opts['isPhotoSheet'] = true;
+            $opts['photoCount'] = $ovPhotoCount;
+            if (!empty($ov['photoSheetSummary'])) {
+                $opts['photoSheetSummary'] = substr(trim((string) $ov['photoSheetSummary']), 0, 180);
+            }
+        }
         $pricing = computePricing($printable, $opts, $settings, 'pickup');
+        $needsPhotoApproval = isPhotoPrintApprovalNeededPhp($opts, $settings, $mime, $ext);
+        $printerProfile = resolvePrinterProfilePhp($opts, $mime, $ext);
         $id = uuidv4();
         $code = 'PF-' . random_int(1000, 9999);
         $job = [
@@ -2899,6 +3284,8 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
             'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $settings),
             'printStatus' => 'awaiting_payment',
             'assignedPrinter' => pickAssignedPrinter($opts, $settings, $mime, $ext),
+            'printerProfile' => $printerProfile,
+            'photoApprovalStatus' => $needsPhotoApproval ? 'pending_approval' : 'not_required',
             'createdAt' => gmdate('c'),
             'notes' => "Batch {$batchCode} ({$origName})",
             'batchId' => $batchId,
@@ -3036,8 +3423,12 @@ if (preg_match('#^/api/batches/([^/]+)/pay$#', $route, $m) && $method === 'POST'
                 $state['jobs'][$jIdx]['paymentStatus'] = 'pending';
                 $state['jobs'][$jIdx]['utrNumber'] = $utr;
                 $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'COD Placed · Waiting for Shop Admin Photo Approval before printing';
+                }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'COD Batch placed');
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
             }
@@ -3060,9 +3451,13 @@ if (preg_match('#^/api/batches/([^/]+)/pay$#', $route, $m) && $method === 'POST'
                 $state['jobs'][$jIdx]['utrNumber'] = $utr;
                 $state['jobs'][$jIdx]['paidAt'] = $now;
                 $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+                }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Batch paid & queued');
                 applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
             }
@@ -3130,9 +3525,13 @@ if (preg_match('#^/api/batches/([^/]+)/pay-loyalty$#', $route, $m) && $method ==
             $state['jobs'][$jIdx]['loyaltyCustomerBalance'] = $newBal;
             $state['jobs'][$jIdx]['paidAt'] = $now;
             $state['jobs'][$jIdx]['printStatus'] = 'queued';
+            if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
+                $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+            }
             ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Paid via Loyalty Points');
             applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-            if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+            if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                 completeAutoPrintPhp($state, $jIdx);
             }
             $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
@@ -3178,9 +3577,13 @@ if (preg_match('#^/api/batches/([^/]+)/gateway/(checkout|verify)$#', $route, $m)
                 $state['jobs'][$jIdx]['utrNumber'] = $state['batches'][$bIdx]['utrNumber'];
                 $state['jobs'][$jIdx]['paidAt'] = $now;
                 $state['jobs'][$jIdx]['printStatus'] = 'queued';
+                if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+                }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Verified & queued');
                 applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
                 $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
@@ -3404,8 +3807,12 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
         $state['jobs'][$jobIdx]['paymentStatus'] = 'pending';
         $state['jobs'][$jobIdx]['utrNumber'] = 'COD-' . preg_replace('/[^A-Z0-9]/', '', (string) $state['jobs'][$jobIdx]['code']);
         $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+        if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'COD Placed · Waiting for Shop Admin Photo Approval before printing';
+        }
         ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Cash on Delivery (COD) order placed');
-        if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+        if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
             completeAutoPrintPhp($state, $jobIdx);
         }
         saveState($pdo, $state);
@@ -3426,9 +3833,13 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = $utr !== '' ? $utr : ('UPI' . substr((string) time(), -8));
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Order paid & queued for printing');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -3505,9 +3916,13 @@ if (preg_match('#^/api/jobs/([^/]+)/pay-loyalty$#', $route, $m) && $method === '
     $state['jobs'][$jobIdx]['loyaltyCustomerBalance'] = $newBal;
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Paid via Loyalty Points & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -3786,9 +4201,13 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     $state['jobs'][$jobIdx]['utrNumber'] = substr($refId, 0, 48);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Payment verified & queued for delivery');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -3923,9 +4342,12 @@ if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET'
     } elseif ($printStatus === 'cancelled') {
         $statusLabel = 'Cancelled';
         $progressPercent = 100;
-    } elseif ($paymentStatus !== 'paid') {
+    } elseif ($paymentStatus !== 'paid' && ($job['paymentMethod'] ?? '') !== 'cod') {
         $statusLabel = 'Pending';
         $progressPercent = 15;
+    } elseif (($job['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $statusLabel = 'Pending';
+        $progressPercent = 45;
     } elseif ($dispatchStage === 'sent_to_pc' || $dispatchStage === 'printing_on_network') {
         $statusLabel = 'Printing';
         $progressPercent = 65;
@@ -3951,6 +4373,9 @@ if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET'
         'dispatchMessage' => $job['dispatchMessage'] ?? null,
         'lastPrinterError' => $job['lastPrinterError'] ?? null,
         'assignedPrinter' => $job['assignedPrinter'] ?? '',
+        'printerProfile' => $job['printerProfile'] ?? resolvePrinterProfilePhp($job['options'] ?? [], (string) ($job['mimeType'] ?? ''), (string) ($job['fileExtension'] ?? '')),
+        'photoApprovalStatus' => $job['photoApprovalStatus'] ?? 'not_required',
+        'photoApprovalNote' => $job['photoApprovalNote'] ?? null,
         'networkEndpoint' => $job['networkEndpoint'] ?? null,
         'pcAgentOnline' => $pcAgentOnline,
         'agentDeviceName' => $shop['agentDeviceName'] ?? null,
@@ -3995,9 +4420,13 @@ if ($route === '/api/webhook/payment' && $method === 'POST') {
     $state['jobs'][$jobIdx]['utrNumber'] = substr((string) ($body['utrNumber'] ?? ('WH-' . time())), 0, 40);
     $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
     $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+    if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Webhook payment confirmed & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -4055,6 +4484,7 @@ if ($route === '/api/webhook/whatsapp' && $method === 'POST') {
         $stored = uuidv4() . $ext;
         $placeholder = "WhatsApp Print Job {$code}\nShop: {$shop['settings']['shopName']}\nSender: {$senderName}\nFile: {$filename}";
         @file_put_contents(resolveUploadFilePath($stored), $placeholder);
+        $waMime = (string) ($msg['document']['mime_type'] ?? $msg['image']['mime_type'] ?? 'application/pdf');
         $job = [
             'id' => $id,
             'shopId' => $shop['id'],
@@ -4066,7 +4496,7 @@ if ($route === '/api/webhook/whatsapp' && $method === 'POST') {
             'customerPhone' => $senderPhone,
             'originalFilename' => $filename,
             'storedFilename' => $stored,
-            'mimeType' => (string) ($msg['document']['mime_type'] ?? $msg['image']['mime_type'] ?? 'application/pdf'),
+            'mimeType' => $waMime,
             'fileExtension' => $ext,
             'fileSizeBytes' => strlen($placeholder),
             'detectedPages' => 1,
@@ -4076,7 +4506,9 @@ if ($route === '/api/webhook/whatsapp' && $method === 'POST') {
             'paymentStatus' => 'pending',
             'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $shop['settings']),
             'printStatus' => 'awaiting_payment',
-            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], (string) ($msg['document']['mime_type'] ?? $msg['image']['mime_type'] ?? 'application/pdf'), $ext),
+            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], $waMime, $ext),
+            'printerProfile' => resolvePrinterProfilePhp($opts, $waMime, $ext),
+            'photoApprovalStatus' => isPhotoPrintApprovalNeededPhp($opts, $shop['settings'], $waMime, $ext) ? 'pending_approval' : 'not_required',
             'createdAt' => gmdate('c'),
             'notes' => 'WhatsApp: ' . ($caption ?: 'Default print'),
             'loyaltyPointsEarned' => computeJobLoyaltyPoints(1, $opts['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']),
@@ -4153,6 +4585,8 @@ if ($route === '/api/whatsapp/simulate' && $method === 'POST') {
         'upiUri' => buildUpiUri($id, $code, (float) $pricing['totalAmount'], $shop['settings']),
         'printStatus' => 'awaiting_payment',
         'assignedPrinter' => pickAssignedPrinter($options, $shop['settings'], (string) ($file['type'] ?: ''), $ext),
+        'printerProfile' => resolvePrinterProfilePhp($options, (string) ($file['type'] ?: ''), $ext),
+        'photoApprovalStatus' => isPhotoPrintApprovalNeededPhp($options, $shop['settings'], (string) ($file['type'] ?: ''), $ext) ? 'pending_approval' : 'not_required',
         'createdAt' => gmdate('c'),
         'notes' => 'WhatsApp caption: "' . $caption . '"',
         'loyaltyPointsEarned' => computeJobLoyaltyPoints($detectedPages, $options['copies'], (float) $pricing['totalAmount'], $shop['settings']['loyalty']),
@@ -4261,6 +4695,9 @@ if ($route === '/api/agent/pending' && $method === 'GET') {
         if (($j['shopId'] ?? '') === $shop['id'] && canDispatchOrPrintJobPhp($j) && ($j['printStatus'] ?? '') === 'queued') {
             $ep = resolveJobNetworkEndpointPhp($j, $shop);
             $state['jobs'][$jIdx]['networkEndpoint'] = $ep;
+            if (empty($state['jobs'][$jIdx]['printerProfile'])) {
+                $state['jobs'][$jIdx]['printerProfile'] = resolvePrinterProfilePhp($j['options'] ?? [], (string) ($j['mimeType'] ?? ''), (string) ($j['fileExtension'] ?? ''));
+            }
             if (($j['dispatchStage'] ?? '') === 'not_sent_pc_offline') {
                 $state['jobs'][$jIdx]['dispatchStage'] = 'waiting_for_pc';
                 $devName = (string) ($shop['agentDeviceName'] ?? 'PC');
@@ -5194,13 +5631,45 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         $state['jobs'][$jobIdx]['paidAt'] = gmdate('c');
         if (!$alreadyPrinted) {
             $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+            if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
+                $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+            }
         }
         applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
-        if (!$alreadyPrinted && !empty($shop['settings']['payment']['autoPrintOnPayment'])) {
+        if (!$alreadyPrinted && (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval')) {
             completeAutoPrintPhp($state, $jobIdx);
         }
+    } elseif ($action === 'approve_photo') {
+        $state['jobs'][$jobIdx]['photoApprovalStatus'] = 'approved';
+        $state['jobs'][$jobIdx]['photoApprovedAt'] = gmdate('c');
+        $noteRaw = substr(trim((string) ($body['note'] ?? '')), 0, 180);
+        if ($noteRaw !== '') {
+            $state['jobs'][$jobIdx]['photoApprovalNote'] = $noteRaw;
+        }
+        if (canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
+            $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'waiting_for_pc';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'Photo Approved by Shop Admin — sending to printer...';
+            completeAutoPrintPhp($state, $jobIdx);
+        } else {
+            $state['jobs'][$jobIdx]['printStatus'] = 'awaiting_payment';
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_payment';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'Photo Approved by Shop Admin · Waiting for customer payment';
+        }
+    } elseif ($action === 'reject_photo') {
+        $noteRaw = substr(trim((string) ($body['note'] ?? '')), 0, 180) ?: 'Photo print rejected by Shop Admin';
+        $state['jobs'][$jobIdx]['photoApprovalStatus'] = 'rejected';
+        $state['jobs'][$jobIdx]['photoApprovalNote'] = $noteRaw;
+        $state['jobs'][$jobIdx]['printStatus'] = 'cancelled';
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $noteRaw;
     } elseif ($action === 'print_now' || $action === 'reprint') {
+        if (in_array((string) ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? ''), ['pending_approval', 'rejected'], true)) {
+            $state['jobs'][$jobIdx]['photoApprovalStatus'] = 'approved';
+            $state['jobs'][$jobIdx]['photoApprovedAt'] = gmdate('c');
+        }
         if (!canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
             $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
             $state['jobs'][$jobIdx]['paymentMethod'] = 'cash_counter';
@@ -5443,14 +5912,27 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
     $colorMode = ($_POST['colorMode'] ?? 'bw') === 'color' ? 'color' : 'bw';
     $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
     $paperSize = in_array((string) ($_POST['paperSize'] ?? 'A4'), $allowedPapers, true) ? (string) $_POST['paperSize'] : 'A4';
+    $paperType = normalizePaperTypePhp($_POST['paperType'] ?? 'normal');
     $sides = ($_POST['sides'] ?? 'single') === 'double' ? 'double' : 'single';
     $copies = max(1, min(200, (int) ($_POST['copies'] ?? 1)));
     $pageRange = substr((string) ($_POST['pageRange'] ?? 'all'), 0, 64);
     $rawOrient = (string) ($_POST['orientation'] ?? 'auto');
     $orientation = in_array($rawOrient, ['portrait', 'landscape'], true) ? $rawOrient : 'auto';
+    $isPhotoSheetFlag = in_array(strtolower((string) ($_POST['isPhotoSheet'] ?? '')), ['true', '1'], true);
+    $parsedPhotoCount = max(0, min(500, (int) ($_POST['photoCount'] ?? 0)));
+    $photoSheetSummary = substr(trim((string) ($_POST['photoSheetSummary'] ?? '')), 0, 180);
 
     $printablePages = parsePageRangeCount($pageRange, $detectedPages);
-    $options = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+    $options = compact('colorMode', 'paperSize', 'paperType', 'sides', 'copies', 'pageRange', 'orientation');
+    if ($isPhotoSheetFlag && $parsedPhotoCount > 0) {
+        $options['isPhotoSheet'] = true;
+        $options['photoCount'] = $parsedPhotoCount;
+        if ($photoSheetSummary !== '') {
+            $options['photoSheetSummary'] = $photoSheetSummary;
+        }
+    }
+    $jMime = (string) ($file['type'] ?: 'application/octet-stream');
+    $printerProfile = resolvePrinterProfilePhp($options, $jMime, $ext);
 
     $id = uuidv4();
     $code = 'PF-' . random_int(1000, 9999);
@@ -5471,7 +5953,7 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
         'customerPhone' => $custPhone,
         'originalFilename' => $originalName,
         'storedFilename' => $storedName,
-        'mimeType' => (string) ($file['type'] ?: 'application/octet-stream'),
+        'mimeType' => $jMime,
         'fileExtension' => $ext,
         'fileSizeBytes' => (int) $file['size'],
         'detectedPages' => $detectedPages,
@@ -5481,6 +5963,9 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
             'unitRate' => 0,
             'multiplier' => 1,
             'duplexDiscount' => 0,
+            'paperType' => $paperType,
+            'paperExtraRate' => 0,
+            'paperSurcharge' => 0,
             'subtotal' => 0,
             'totalAmount' => 0,
             'currency' => 'INR',
@@ -5490,7 +5975,10 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
         'utrNumber' => 'SHOP-FREE',
         'upiUri' => '',
         'printStatus' => 'queued',
-        'assignedPrinter' => pickAssignedPrinter($options, $settings, (string) ($file['type'] ?: ''), $ext),
+        'assignedPrinter' => pickAssignedPrinter($options, $settings, $jMime, $ext),
+        'printerProfile' => $printerProfile,
+        'photoApprovalStatus' => 'approved',
+        'photoApprovedAt' => $now,
         'createdAt' => $now,
         'paidAt' => $now,
         'notes' => $notes,
@@ -5516,16 +6004,17 @@ if ($route === '/api/admin/jobs/free-print' && $method === 'POST') {
 if ($route === '/api/admin/jobs/free-print-batch' && $method === 'POST') {
     $session = requireAdmin();
     $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_POST['shopId'] ?? ''));
-    if (empty($_FILES['files']) || !is_array($_FILES['files']['name'] ?? null)) {
+    if (empty($_FILES['files']) || empty($_FILES['files']['name'] ?? null)) {
         sendJson(['error' => 'Select one or more files to print.'], 400);
     }
     $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
     $settings = $shop['settings'];
-    $names = $_FILES['files']['name'];
-    $tmps = $_FILES['files']['tmp_name'];
-    $sizes = $_FILES['files']['size'];
-    $types = $_FILES['files']['type'];
-    $errs = $_FILES['files']['error'];
+    $rawNames = $_FILES['files']['name'];
+    $names = is_array($rawNames) ? $rawNames : [$rawNames];
+    $tmps = is_array($_FILES['files']['tmp_name'] ?? null) ? $_FILES['files']['tmp_name'] : [$_FILES['files']['tmp_name']];
+    $sizes = is_array($_FILES['files']['size'] ?? null) ? $_FILES['files']['size'] : [$_FILES['files']['size']];
+    $types = is_array($_FILES['files']['type'] ?? null) ? $_FILES['files']['type'] : [$_FILES['files']['type']];
+    $errs = is_array($_FILES['files']['error'] ?? null) ? $_FILES['files']['error'] : [$_FILES['files']['error']];
     $count = count($names);
     $maxBytes = ((int) ($settings['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
     $allowed = array_map('strtolower', (array) ($settings['formats']['allowedExtensions'] ?? []));
@@ -5573,6 +6062,7 @@ if ($route === '/api/admin/jobs/free-print-batch' && $method === 'POST') {
         $paperSize = in_array((string) ($ov['paperSize'] ?? ''), $allowedPapers, true)
             ? (string) $ov['paperSize']
             : (in_array((string) ($_POST['paperSize'] ?? ''), $allowedPapers, true) ? (string) $_POST['paperSize'] : 'A4');
+        $paperType = normalizePaperTypePhp($ov['paperType'] ?? $_POST['paperType'] ?? 'normal');
         $sides = (($ov['sides'] ?? $_POST['sides'] ?? 'single') === 'double') ? 'double' : 'single';
         $copies = max(1, min(200, (int) ($ov['copies'] ?? $_POST['copies'] ?? 1)));
         $pageRange = substr((string) ($ov['pageRange'] ?? $_POST['pageRange'] ?? 'all'), 0, 64);
@@ -5580,7 +6070,16 @@ if ($route === '/api/admin/jobs/free-print-batch' && $method === 'POST') {
             ? (string) ($ov['orientation'] ?? $_POST['orientation'])
             : 'auto';
         $printable = parsePageRangeCount($pageRange, $detected);
-        $opts = compact('colorMode', 'paperSize', 'sides', 'copies', 'pageRange', 'orientation');
+        $opts = compact('colorMode', 'paperSize', 'paperType', 'sides', 'copies', 'pageRange', 'orientation');
+        $ovPhotoCount = max(0, min(500, (int) ($ov['photoCount'] ?? 0)));
+        if (!empty($ov['isPhotoSheet']) && $ovPhotoCount > 0) {
+            $opts['isPhotoSheet'] = true;
+            $opts['photoCount'] = $ovPhotoCount;
+            if (!empty($ov['photoSheetSummary'])) {
+                $opts['photoSheetSummary'] = substr(trim((string) $ov['photoSheetSummary']), 0, 180);
+            }
+        }
+        $printerProfile = resolvePrinterProfilePhp($opts, $mime, $ext);
         $id = uuidv4();
         $code = 'PF-' . random_int(1000, 9999);
         $job = [
@@ -5600,13 +6099,16 @@ if ($route === '/api/admin/jobs/free-print-batch' && $method === 'POST') {
             'detectedPages' => $detected,
             'printablePages' => $printable,
             'options' => $opts,
-            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
+            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'paperType' => $paperType, 'paperExtraRate' => 0, 'paperSurcharge' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
             'paymentStatus' => 'paid',
             'paymentMethod' => 'admin_free',
             'utrNumber' => 'SHOP-FREE',
             'upiUri' => '',
             'printStatus' => 'queued',
             'assignedPrinter' => pickAssignedPrinter($opts, $settings, $mime, $ext),
+            'printerProfile' => $printerProfile,
+            'photoApprovalStatus' => 'approved',
+            'photoApprovedAt' => $now,
             'createdAt' => $now,
             'paidAt' => $now,
             'notes' => $notes,
@@ -5713,6 +6215,10 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'duplexDiscountPercent' => min(50.0, max(0.0, (float) ($bp['duplexDiscountPercent'] ?? $curr['pricing']['duplexDiscountPercent']))),
             'a3Multiplier' => max(1.0, (float) ($bp['a3Multiplier'] ?? $curr['pricing']['a3Multiplier'])),
             'photo4x6Rate' => max(1.0, (float) ($bp['photo4x6Rate'] ?? $curr['pricing']['photo4x6Rate'])),
+            'photoPerUnitRate' => max(0.5, (float) ($bp['photoPerUnitRate'] ?? ($curr['pricing']['photoPerUnitRate'] ?? 5))),
+            'paper80GsmExtra' => max(0.0, (float) ($bp['paper80GsmExtra'] ?? ($curr['pricing']['paper80GsmExtra'] ?? 1))),
+            'paper100GsmExtra' => max(0.0, (float) ($bp['paper100GsmExtra'] ?? ($curr['pricing']['paper100GsmExtra'] ?? 3))),
+            'paperGlossyExtra' => max(0.0, (float) ($bp['paperGlossyExtra'] ?? ($curr['pricing']['paperGlossyExtra'] ?? 15))),
             'minOrderAmount' => max(0.0, (float) ($bp['minOrderAmount'] ?? $curr['pricing']['minOrderAmount'])),
         ],
         'payment' => [
@@ -5721,6 +6227,8 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'upiQrEnabled' => array_key_exists('upiQrEnabled', $bpay) ? (bool) $bpay['upiQrEnabled'] : (array_key_exists('upiQrEnabled', $curr['payment']) ? (bool) $curr['payment']['upiQrEnabled'] : true),
             'commissionPercent' => $nextCommPct,
             'autoPrintOnPayment' => (bool) ($bpay['autoPrintOnPayment'] ?? $curr['payment']['autoPrintOnPayment']),
+            'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $bpay) ? (bool) $bpay['requirePhotoAdminApproval'] : (array_key_exists('requirePhotoAdminApproval', $curr['payment']) ? (bool) $curr['payment']['requirePhotoAdminApproval'] : true),
+            'requireCustomerPhone' => array_key_exists('requireCustomerPhone', $bpay) ? (bool) $bpay['requireCustomerPhone'] : !empty($curr['payment']['requireCustomerPhone']),
             'sandboxInstantPayEnabled' => (bool) ($bpay['sandboxInstantPayEnabled'] ?? $curr['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => $activeGateway,
             'gatewayEnvironment' => ($bpay['gatewayEnvironment'] ?? $curr['payment']['gatewayEnvironment']) === 'production' ? 'production' : 'sandbox',
@@ -5805,10 +6313,10 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
         'delivery' => (static function () use ($body, $curr): array {
             $curDel = is_array($curr['delivery'] ?? null) ? $curr['delivery'] : defaultSettings()['delivery'];
             $bdel = is_array($body['delivery'] ?? null) ? $body['delivery'] : $curDel;
-            $curLoc = is_array($curDel['shopLocation'] ?? null) ? $curDel['shopLocation'] : ['lat' => null, 'lng' => null, 'address' => ''];
+            $curLoc = is_array($curDel['shopLocation'] ?? null) ? $curDel['shopLocation'] : null;
             $bloc = is_array($bdel['shopLocation'] ?? null) ? $bdel['shopLocation'] : null;
-            $latOut = $curLoc['lat'] ?? null;
-            $lngOut = $curLoc['lng'] ?? null;
+            $latOut = ($curLoc !== null && isset($curLoc['lat']) && is_numeric($curLoc['lat'])) ? (float) $curLoc['lat'] : null;
+            $lngOut = ($curLoc !== null && isset($curLoc['lng']) && is_numeric($curLoc['lng'])) ? (float) $curLoc['lng'] : null;
             if ($bloc !== null) {
                 if (isset($bloc['lat'], $bloc['lng']) && is_numeric($bloc['lat']) && is_numeric($bloc['lng'])) {
                     $la = (float) $bloc['lat'];
@@ -5821,19 +6329,25 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
                     $latOut = null;
                     $lngOut = null;
                 }
+            } elseif (array_key_exists('shopLocation', $bdel) && $bdel['shopLocation'] === null) {
+                $latOut = null;
+                $lngOut = null;
             }
+            $addrOut = ($bloc !== null && isset($bloc['address']))
+                ? substr(trim((string) $bloc['address']), 0, 200)
+                : (string) ($curLoc['address'] ?? '');
             return [
                 'enabled' => array_key_exists('enabled', $bdel) ? (bool) $bdel['enabled'] : !empty($curDel['enabled']),
                 'minPages' => max(1, min(5000, (int) ($bdel['minPages'] ?? $curDel['minPages'] ?? 100))),
                 'deliveryCharge' => max(0.0, min(5000.0, round((float) ($bdel['deliveryCharge'] ?? $curDel['deliveryCharge'] ?? 40), 2))),
                 'cashOnDeliveryEnabled' => array_key_exists('cashOnDeliveryEnabled', $bdel) ? (bool) $bdel['cashOnDeliveryEnabled'] : !empty($curDel['cashOnDeliveryEnabled']),
-                'shopLocation' => [
-                    'lat' => $latOut,
-                    'lng' => $lngOut,
-                    'address' => ($bloc !== null && isset($bloc['address']))
-                        ? substr(trim((string) $bloc['address']), 0, 200)
-                        : (string) ($curLoc['address'] ?? ''),
-                ],
+                'shopLocation' => ($latOut !== null && $lngOut !== null)
+                    ? [
+                        'lat' => $latOut,
+                        'lng' => $lngOut,
+                        'address' => $addrOut,
+                    ]
+                    : null,
             ];
         })(),
     ];
@@ -6670,6 +7184,14 @@ if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $
         $att = $reqItem['resultAttachment'];
     }
     if ($att === null) {
+        foreach ((array) ($reqItem['resultAttachments'] ?? []) as $ra) {
+            if (($ra['id'] ?? '') === $m[2]) {
+                $att = $ra;
+                break;
+            }
+        }
+    }
+    if ($att === null) {
         sendJson(['error' => 'Attachment not found.'], 404);
     }
     $fullPath = resolveUploadFilePath((string) $att['storedFilename']);
@@ -6677,8 +7199,9 @@ if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $
         sendJson(['error' => 'File not found on server.'], 404);
     }
     $safeName = str_replace(['"', "\r", "\n"], '', (string) $att['originalFilename']);
+    $forceDownload = ((string) ($_GET['download'] ?? '')) === '1';
     header('Content-Type: ' . ((string) ($att['mimeType'] ?? 'application/octet-stream')));
-    header('Content-Disposition: inline; filename="' . $safeName . '"');
+    header('Content-Disposition: ' . ($forceDownload ? 'attachment' : 'inline') . '; filename="' . $safeName . '"');
     readfile($fullPath);
     exit;
 }
@@ -7015,16 +7538,28 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)/result$#', $route, $m) && 
         sendJson(['error' => 'Failed to save result file.'], 500);
     }
     $now = gmdate('c');
-    $state['serviceRequests'][$rIdx]['resultAttachment'] = [
+    $docLabel = substr(trim((string) ($_POST['documentLabel'] ?? '')), 0, 60) ?: 'Certificate / Output PDF';
+    $newAtt = [
         'id' => uuidv4(),
         'fieldId' => 'result',
-        'fieldLabel' => 'Final Output',
+        'fieldLabel' => $docLabel,
         'originalFilename' => $origName,
         'storedFilename' => $stored,
         'mimeType' => (string) ($file['type'] ?: 'application/pdf'),
         'sizeBytes' => (int) $file['size'],
+        'uploadedAt' => $now,
     ];
-    if (($state['serviceRequests'][$rIdx]['status'] ?? '') !== 'completed') {
+    $existingResults = is_array($state['serviceRequests'][$rIdx]['resultAttachments'] ?? null)
+        ? array_values($state['serviceRequests'][$rIdx]['resultAttachments'])
+        : (is_array($state['serviceRequests'][$rIdx]['resultAttachment'] ?? null)
+            ? [$state['serviceRequests'][$rIdx]['resultAttachment']]
+            : []);
+    array_unshift($existingResults, $newAtt);
+    $state['serviceRequests'][$rIdx]['resultAttachments'] = array_slice($existingResults, 0, 15);
+    $state['serviceRequests'][$rIdx]['resultAttachment'] = $newAtt;
+    if ((string) ($_POST['markCompleted'] ?? 'false') === 'true') {
+        $state['serviceRequests'][$rIdx]['status'] = 'completed';
+    } elseif (($state['serviceRequests'][$rIdx]['status'] ?? '') !== 'completed') {
         $state['serviceRequests'][$rIdx]['status'] = 'ready';
     }
     $state['serviceRequests'][$rIdx]['updatedAt'] = $now;
@@ -7037,11 +7572,13 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)/result$#', $route, $m) && 
         $opts = [
             'colorMode' => (($_POST['colorMode'] ?? 'color') === 'bw') ? 'bw' : 'color',
             'paperSize' => 'A4',
+            'paperType' => 'normal',
             'sides' => 'single',
             'copies' => 1,
             'pageRange' => 'all',
             'orientation' => 'auto',
         ];
+        $jMime = (string) ($file['type'] ?: 'application/pdf');
         $jId = uuidv4();
         $printJob = [
             'id' => $jId,
@@ -7054,19 +7591,22 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)/result$#', $route, $m) && 
             'customerPhone' => $state['serviceRequests'][$rIdx]['customerPhone'],
             'originalFilename' => $origName,
             'storedFilename' => $printStored,
-            'mimeType' => (string) ($file['type'] ?: 'application/pdf'),
+            'mimeType' => $jMime,
             'fileExtension' => $ext,
             'fileSizeBytes' => (int) $file['size'],
             'detectedPages' => $pages,
             'printablePages' => $pages,
             'options' => $opts,
-            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
+            'pricingBreakdown' => ['unitRate' => 0, 'multiplier' => 1, 'duplexDiscount' => 0, 'paperType' => 'normal', 'paperExtraRate' => 0, 'paperSurcharge' => 0, 'subtotal' => 0, 'totalAmount' => 0, 'currency' => 'INR'],
             'paymentStatus' => 'paid',
             'paymentMethod' => 'admin_free',
             'utrNumber' => $state['serviceRequests'][$rIdx]['requestCode'],
             'upiUri' => '',
             'printStatus' => 'queued',
-            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], (string) ($file['type'] ?: 'application/pdf'), $ext),
+            'assignedPrinter' => pickAssignedPrinter($opts, $shop['settings'], $jMime, $ext),
+            'printerProfile' => resolvePrinterProfilePhp($opts, $jMime, $ext),
+            'photoApprovalStatus' => 'approved',
+            'photoApprovedAt' => $now,
             'createdAt' => $now,
             'paidAt' => $now,
             'notes' => 'Service Print ' . $state['serviceRequests'][$rIdx]['requestCode'] . ': ' . $state['serviceRequests'][$rIdx]['serviceTitle'],
@@ -7079,6 +7619,34 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)/result$#', $route, $m) && 
     }
     saveState($pdo, $state);
     sendJson(['request' => $state['serviceRequests'][$rIdx], 'printJob' => $printJob]);
+}
+
+if (preg_match('#^/api/admin/service-requests/([^/]+)/result/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $session = requireAdmin();
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['serviceRequests'][$rIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $existing = is_array($state['serviceRequests'][$rIdx]['resultAttachments'] ?? null)
+        ? array_values($state['serviceRequests'][$rIdx]['resultAttachments'])
+        : (is_array($state['serviceRequests'][$rIdx]['resultAttachment'] ?? null)
+            ? [$state['serviceRequests'][$rIdx]['resultAttachment']]
+            : []);
+    $remaining = array_values(array_filter($existing, static fn($a) => ($a['id'] ?? '') !== $m[2]));
+    $state['serviceRequests'][$rIdx]['resultAttachments'] = $remaining;
+    $state['serviceRequests'][$rIdx]['resultAttachment'] = $remaining[0] ?? null;
+    $state['serviceRequests'][$rIdx]['updatedAt'] = gmdate('c');
+    saveState($pdo, $state);
+    sendJson(['request' => $state['serviceRequests'][$rIdx]]);
 }
 
 if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method === 'DELETE') {
