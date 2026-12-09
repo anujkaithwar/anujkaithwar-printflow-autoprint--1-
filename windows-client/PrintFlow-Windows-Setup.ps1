@@ -48,6 +48,12 @@ function Get-PrintFlowPrinterPayload {
       if ($pt.Name) { $portMap[$pt.Name] = $pt }
     }
   } catch { }
+  $wmiMap = @{}
+  try {
+    foreach ($wp in @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue)) {
+      if ($wp.Name) { $wmiMap[$wp.Name] = $wp }
+    }
+  } catch { }
 
   $list = @(Get-Printer | Select-Object Name, DriverName, PrinterStatus, Default, PortName | ForEach-Object {
     $portName = [string]$_.PortName
@@ -64,14 +70,23 @@ function Get-PrintFlowPrinterPayload {
     elseif ($portName -match '^\\\\') { $conn = "shared" }
     elseif ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax') { $conn = "virtual" }
 
+    $wObj = if ($wmiMap.ContainsKey($_.Name)) { $wmiMap[$_.Name] } else { $null }
+    $wo = if ($wObj) { [bool]$wObj.WorkOffline } else { $false }
+    $ws = if ($wObj -and $wObj.PrinterStatus) { [int]$wObj.PrinterStatus } else { 3 }
+    $st = [string]$_.PrinterStatus
+    $isOffline = $wo -or ($ws -eq 7) -or ($st -match 'Offline|Error|Stopped|Paused|NotAvailable|DoorOpen|NoToner')
+
     @{
       name = $_.Name
       driver = $_.DriverName
-      status = [string]$_.PrinterStatus
+      status = if ($isOffline) { "Offline" } else { $st }
       isDefault = [bool]$_.Default
       connectionType = $conn
       portName = $portName
       ipAddress = $hostAddr
+      workOffline = $isOffline
+      isOnline = (-not $isOffline)
+      isReady = ((-not $isOffline) -and ($conn -ne "virtual"))
     }
   })
   return $list
@@ -136,6 +151,12 @@ function Get-InstalledPrinterTable {
       if ($pt.Name) { $portMap[$pt.Name] = $pt }
     }
   } catch { }
+  $wmiMap = @{}
+  try {
+    foreach ($wp in @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue)) {
+      if ($wp.Name) { $wmiMap[$wp.Name] = $wp }
+    }
+  } catch { }
   return @(Get-Printer | Select-Object Name, DriverName, PrinterStatus, Default, PortName | ForEach-Object {
     $portName = [string]$_.PortName
     $portObj = if ($portName -and $portMap.ContainsKey($portName)) { $portMap[$portName] } else { $null }
@@ -148,14 +169,22 @@ function Get-InstalledPrinterTable {
     elseif ($portName -match '^BTH|Bluetooth') { $conn = "bluetooth" }
     elseif ($portName -match '^\\\\') { $conn = "shared" }
     elseif ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax') { $conn = "virtual" }
+    $wObj = if ($wmiMap.ContainsKey($_.Name)) { $wmiMap[$_.Name] } else { $null }
+    $wo = if ($wObj) { [bool]$wObj.WorkOffline } else { $false }
+    $ws = if ($wObj -and $wObj.PrinterStatus) { [int]$wObj.PrinterStatus } else { 3 }
+    $st = [string]$_.PrinterStatus
+    $isOffline = $wo -or ($ws -eq 7) -or ($st -match 'Offline|Error|Stopped|Paused|NotAvailable|DoorOpen|NoToner')
     @{
       name = $_.Name
       driver = $_.DriverName
-      status = [string]$_.PrinterStatus
+      status = if ($isOffline) { "Offline" } else { $st }
       isDefault = [bool]$_.Default
       connectionType = $conn
       portName = $portName
       ipAddress = $hostAddr
+      workOffline = $isOffline
+      isOnline = (-not $isOffline)
+      isReady = ((-not $isOffline) -and ($conn -ne "virtual"))
     }
   })
 }

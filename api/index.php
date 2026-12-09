@@ -830,6 +830,525 @@ function createDefaultShop(?array $overrides = null): array
     ];
 }
 
+function defaultPlatformIntegrationsPhp(): array
+{
+    return [
+        'payments' => [
+            'stripe' => ['enabled' => false, 'publishableKey' => '', 'secretKey' => '', 'webhookSecret' => ''],
+            'paypal' => ['enabled' => false, 'clientId' => '', 'clientSecret' => '', 'mode' => 'sandbox'],
+            'square' => ['enabled' => false, 'applicationId' => '', 'accessToken' => '', 'locationId' => ''],
+            'fraudGuard' => [
+                'enabled' => true,
+                'maxSingleOrderAmount' => 25000,
+                'blockSuspiciousVelocity' => true,
+                'autoRefundEnabled' => false,
+            ],
+        ],
+        'auth' => [
+            'enableCustomerSso' => false,
+            'requireAdminMfa' => false,
+            'googleOAuth' => ['enabled' => false, 'clientId' => '', 'clientSecret' => ''],
+            'auth0' => ['enabled' => false, 'domain' => '', 'clientId' => '', 'clientSecret' => ''],
+            'okta' => ['enabled' => false, 'issuerUrl' => '', 'clientId' => '', 'clientSecret' => ''],
+            'firebaseAuth' => ['enabled' => false, 'projectId' => '', 'webApiKey' => '', 'authDomain' => ''],
+        ],
+        'messaging' => [
+            'twilio' => ['enabled' => false, 'accountSid' => '', 'authToken' => '', 'fromNumber' => '', 'whatsappFromNumber' => ''],
+            'fcm' => ['enabled' => false, 'vapidKey' => '', 'serverKeyOrJson' => ''],
+            'whatsappCloudOverride' => ['enabled' => false, 'phoneNumberId' => '', 'verifyToken' => '', 'accessToken' => ''],
+            'smtp' => [
+                'enabled' => false,
+                'host' => '',
+                'port' => 587,
+                'secure' => false,
+                'username' => '',
+                'password' => '',
+                'fromEmail' => '',
+                'fromName' => 'PrintFlow',
+            ],
+        ],
+        'crm' => [
+            'hubspot' => ['enabled' => false, 'portalId' => '', 'accessToken' => '', 'syncNewCustomers' => true, 'syncServiceRequests' => true],
+            'zoho' => ['enabled' => false, 'region' => 'in', 'clientId' => '', 'refreshToken' => '', 'syncNewCustomers' => true],
+            'salesforce' => ['enabled' => false, 'instanceUrl' => '', 'clientId' => '', 'accessToken' => ''],
+            'supportWidget' => ['provider' => 'none', 'widgetIdOrLink' => '', 'autoCreateTickets' => false],
+        ],
+        'maps' => [
+            'googleMaps' => [
+                'enabled' => true,
+                'browserApiKey' => '',
+                'serverGeocodingKey' => '',
+                'defaultLat' => 26.8467,
+                'defaultLng' => 80.9462,
+                'maxDeliveryRadiusKm' => 15,
+                'fallbackOnQuotaExceeded' => true,
+            ],
+        ],
+        'analytics' => [
+            'ga4Enabled' => false,
+            'ga4MeasurementId' => '',
+            'firebaseAppId' => '',
+            'sentryDsn' => '',
+            'crashlyticsEnabled' => false,
+            'crashMonitoringEnabled' => true,
+        ],
+        'automation' => [
+            'zapierWebhookUrl' => '',
+            'makeWebhookUrl' => '',
+            'n8nWebhookUrl' => '',
+            'customWebhookUrl' => '',
+            'webhookSecret' => '',
+            'enabledEvents' => [
+                'job_created' => true,
+                'payment_paid' => true,
+                'print_completed' => true,
+                'service_request_submitted' => true,
+                'customer_registered' => true,
+                'crash_reported' => false,
+            ],
+        ],
+        'extras' => [
+            'storageBackup' => ['provider' => 'none', 'endpointOrBucket' => '', 'accessKey' => '', 'secretKey' => '', 'autoArchiveDays' => 30],
+            'accountingGst' => [
+                'enabled' => false,
+                'gstin' => '',
+                'legalName' => '',
+                'hsnSacCode' => '998912',
+                'gstRatePercent' => 18,
+                'tallyOrZohoSyncUrl' => '',
+            ],
+            'system' => [
+                'googleSiteVerification' => '',
+                'facebookDomainVerification' => '',
+                'maintenanceMode' => false,
+                'maintenanceMessage' => '',
+            ],
+        ],
+        'updatedAt' => gmdate('c'),
+    ];
+}
+
+function mergePlatformIntegrationsPhp(?array $raw, ?array $preserveFrom = null): array
+{
+    $def = defaultPlatformIntegrationsPhp();
+    $prev = is_array($preserveFrom) ? $preserveFrom : $def;
+    $r = is_array($raw) ? $raw : [];
+
+    $cleanStr = static function ($v, int $max, string $fallback): string {
+        return is_string($v) ? substr(trim($v), 0, $max) : $fallback;
+    };
+    $cleanNum = static function ($v, float $fallback, float $min, float $max): float {
+        if (!is_numeric($v)) {
+            return $fallback;
+        }
+        return min($max, max($min, (float) $v));
+    };
+    $cleanBool = static function ($v, bool $fallback): bool {
+        return is_bool($v) ? $v : $fallback;
+    };
+
+    $rp = is_array($r['payments'] ?? null) ? $r['payments'] : [];
+    $ra = is_array($r['auth'] ?? null) ? $r['auth'] : [];
+    $rm = is_array($r['messaging'] ?? null) ? $r['messaging'] : [];
+    $rc = is_array($r['crm'] ?? null) ? $r['crm'] : [];
+    $rmap = is_array($r['maps']['googleMaps'] ?? null) ? $r['maps']['googleMaps'] : [];
+    $ran = is_array($r['analytics'] ?? null) ? $r['analytics'] : [];
+    $raut = is_array($r['automation'] ?? null) ? $r['automation'] : [];
+    $rex = is_array($r['extras'] ?? null) ? $r['extras'] : [];
+
+    $prevP = $prev['payments'] ?? $def['payments'];
+    $prevA = $prev['auth'] ?? $def['auth'];
+    $prevM = $prev['messaging'] ?? $def['messaging'];
+    $prevC = $prev['crm'] ?? $def['crm'];
+    $prevMap = $prev['maps']['googleMaps'] ?? $def['maps']['googleMaps'];
+    $prevAn = $prev['analytics'] ?? $def['analytics'];
+    $prevAut = $prev['automation'] ?? $def['automation'];
+    $prevEx = $prev['extras'] ?? $def['extras'];
+
+    $supportProvider = (string) ($rc['supportWidget']['provider'] ?? ($prevC['supportWidget']['provider'] ?? 'none'));
+    if (!in_array($supportProvider, ['none', 'tawk', 'crisp', 'freshdesk', 'whatsapp'], true)) {
+        $supportProvider = 'none';
+    }
+    $storageProvider = (string) ($rex['storageBackup']['provider'] ?? ($prevEx['storageBackup']['provider'] ?? 'none'));
+    if (!in_array($storageProvider, ['none', 's3', 'r2', 'gdrive'], true)) {
+        $storageProvider = 'none';
+    }
+    $zohoRegion = (string) ($rc['zoho']['region'] ?? ($prevC['zoho']['region'] ?? 'in'));
+    if (!in_array($zohoRegion, ['in', 'com', 'eu'], true)) {
+        $zohoRegion = 'in';
+    }
+
+    return [
+        'payments' => [
+            'stripe' => [
+                'enabled' => $cleanBool($rp['stripe']['enabled'] ?? null, (bool) ($prevP['stripe']['enabled'] ?? false)),
+                'publishableKey' => $cleanStr($rp['stripe']['publishableKey'] ?? null, 200, (string) ($prevP['stripe']['publishableKey'] ?? '')),
+                'secretKey' => resolveSecretValue($rp['stripe']['secretKey'] ?? null, (string) ($prevP['stripe']['secretKey'] ?? '')),
+                'webhookSecret' => resolveSecretValue($rp['stripe']['webhookSecret'] ?? null, (string) ($prevP['stripe']['webhookSecret'] ?? '')),
+            ],
+            'paypal' => [
+                'enabled' => $cleanBool($rp['paypal']['enabled'] ?? null, (bool) ($prevP['paypal']['enabled'] ?? false)),
+                'clientId' => $cleanStr($rp['paypal']['clientId'] ?? null, 200, (string) ($prevP['paypal']['clientId'] ?? '')),
+                'clientSecret' => resolveSecretValue($rp['paypal']['clientSecret'] ?? null, (string) ($prevP['paypal']['clientSecret'] ?? '')),
+                'mode' => (($rp['paypal']['mode'] ?? ($prevP['paypal']['mode'] ?? 'sandbox')) === 'live') ? 'live' : 'sandbox',
+            ],
+            'square' => [
+                'enabled' => $cleanBool($rp['square']['enabled'] ?? null, (bool) ($prevP['square']['enabled'] ?? false)),
+                'applicationId' => $cleanStr($rp['square']['applicationId'] ?? null, 200, (string) ($prevP['square']['applicationId'] ?? '')),
+                'accessToken' => resolveSecretValue($rp['square']['accessToken'] ?? null, (string) ($prevP['square']['accessToken'] ?? '')),
+                'locationId' => $cleanStr($rp['square']['locationId'] ?? null, 120, (string) ($prevP['square']['locationId'] ?? '')),
+            ],
+            'fraudGuard' => [
+                'enabled' => $cleanBool($rp['fraudGuard']['enabled'] ?? null, (bool) ($prevP['fraudGuard']['enabled'] ?? true)),
+                'maxSingleOrderAmount' => (int) $cleanNum($rp['fraudGuard']['maxSingleOrderAmount'] ?? null, (float) ($prevP['fraudGuard']['maxSingleOrderAmount'] ?? 25000), 100, 1000000),
+                'blockSuspiciousVelocity' => $cleanBool($rp['fraudGuard']['blockSuspiciousVelocity'] ?? null, (bool) ($prevP['fraudGuard']['blockSuspiciousVelocity'] ?? true)),
+                'autoRefundEnabled' => $cleanBool($rp['fraudGuard']['autoRefundEnabled'] ?? null, (bool) ($prevP['fraudGuard']['autoRefundEnabled'] ?? false)),
+            ],
+        ],
+        'auth' => [
+            'enableCustomerSso' => $cleanBool($ra['enableCustomerSso'] ?? null, (bool) ($prevA['enableCustomerSso'] ?? false)),
+            'requireAdminMfa' => $cleanBool($ra['requireAdminMfa'] ?? null, (bool) ($prevA['requireAdminMfa'] ?? false)),
+            'googleOAuth' => [
+                'enabled' => $cleanBool($ra['googleOAuth']['enabled'] ?? null, (bool) ($prevA['googleOAuth']['enabled'] ?? false)),
+                'clientId' => $cleanStr($ra['googleOAuth']['clientId'] ?? null, 240, (string) ($prevA['googleOAuth']['clientId'] ?? '')),
+                'clientSecret' => resolveSecretValue($ra['googleOAuth']['clientSecret'] ?? null, (string) ($prevA['googleOAuth']['clientSecret'] ?? '')),
+            ],
+            'auth0' => [
+                'enabled' => $cleanBool($ra['auth0']['enabled'] ?? null, (bool) ($prevA['auth0']['enabled'] ?? false)),
+                'domain' => $cleanStr($ra['auth0']['domain'] ?? null, 180, (string) ($prevA['auth0']['domain'] ?? '')),
+                'clientId' => $cleanStr($ra['auth0']['clientId'] ?? null, 200, (string) ($prevA['auth0']['clientId'] ?? '')),
+                'clientSecret' => resolveSecretValue($ra['auth0']['clientSecret'] ?? null, (string) ($prevA['auth0']['clientSecret'] ?? '')),
+            ],
+            'okta' => [
+                'enabled' => $cleanBool($ra['okta']['enabled'] ?? null, (bool) ($prevA['okta']['enabled'] ?? false)),
+                'issuerUrl' => $cleanStr($ra['okta']['issuerUrl'] ?? null, 240, (string) ($prevA['okta']['issuerUrl'] ?? '')),
+                'clientId' => $cleanStr($ra['okta']['clientId'] ?? null, 200, (string) ($prevA['okta']['clientId'] ?? '')),
+                'clientSecret' => resolveSecretValue($ra['okta']['clientSecret'] ?? null, (string) ($prevA['okta']['clientSecret'] ?? '')),
+            ],
+            'firebaseAuth' => [
+                'enabled' => $cleanBool($ra['firebaseAuth']['enabled'] ?? null, (bool) ($prevA['firebaseAuth']['enabled'] ?? false)),
+                'projectId' => $cleanStr($ra['firebaseAuth']['projectId'] ?? null, 140, (string) ($prevA['firebaseAuth']['projectId'] ?? '')),
+                'webApiKey' => $cleanStr($ra['firebaseAuth']['webApiKey'] ?? null, 160, (string) ($prevA['firebaseAuth']['webApiKey'] ?? '')),
+                'authDomain' => $cleanStr($ra['firebaseAuth']['authDomain'] ?? null, 180, (string) ($prevA['firebaseAuth']['authDomain'] ?? '')),
+            ],
+        ],
+        'messaging' => [
+            'twilio' => [
+                'enabled' => $cleanBool($rm['twilio']['enabled'] ?? null, (bool) ($prevM['twilio']['enabled'] ?? false)),
+                'accountSid' => $cleanStr($rm['twilio']['accountSid'] ?? null, 120, (string) ($prevM['twilio']['accountSid'] ?? '')),
+                'authToken' => resolveSecretValue($rm['twilio']['authToken'] ?? null, (string) ($prevM['twilio']['authToken'] ?? '')),
+                'fromNumber' => $cleanStr($rm['twilio']['fromNumber'] ?? null, 30, (string) ($prevM['twilio']['fromNumber'] ?? '')),
+                'whatsappFromNumber' => $cleanStr($rm['twilio']['whatsappFromNumber'] ?? null, 30, (string) ($prevM['twilio']['whatsappFromNumber'] ?? '')),
+            ],
+            'fcm' => [
+                'enabled' => $cleanBool($rm['fcm']['enabled'] ?? null, (bool) ($prevM['fcm']['enabled'] ?? false)),
+                'vapidKey' => $cleanStr($rm['fcm']['vapidKey'] ?? null, 240, (string) ($prevM['fcm']['vapidKey'] ?? '')),
+                'serverKeyOrJson' => resolveSecretValue($rm['fcm']['serverKeyOrJson'] ?? null, (string) ($prevM['fcm']['serverKeyOrJson'] ?? '')),
+            ],
+            'whatsappCloudOverride' => [
+                'enabled' => $cleanBool($rm['whatsappCloudOverride']['enabled'] ?? null, (bool) ($prevM['whatsappCloudOverride']['enabled'] ?? false)),
+                'phoneNumberId' => $cleanStr($rm['whatsappCloudOverride']['phoneNumberId'] ?? null, 120, (string) ($prevM['whatsappCloudOverride']['phoneNumberId'] ?? '')),
+                'verifyToken' => resolveSecretValue($rm['whatsappCloudOverride']['verifyToken'] ?? null, (string) ($prevM['whatsappCloudOverride']['verifyToken'] ?? '')),
+                'accessToken' => resolveSecretValue($rm['whatsappCloudOverride']['accessToken'] ?? null, (string) ($prevM['whatsappCloudOverride']['accessToken'] ?? '')),
+            ],
+            'smtp' => [
+                'enabled' => $cleanBool($rm['smtp']['enabled'] ?? null, (bool) ($prevM['smtp']['enabled'] ?? false)),
+                'host' => $cleanStr($rm['smtp']['host'] ?? null, 180, (string) ($prevM['smtp']['host'] ?? '')),
+                'port' => (int) $cleanNum($rm['smtp']['port'] ?? null, (float) ($prevM['smtp']['port'] ?? 587), 1, 65535),
+                'secure' => $cleanBool($rm['smtp']['secure'] ?? null, (bool) ($prevM['smtp']['secure'] ?? false)),
+                'username' => $cleanStr($rm['smtp']['username'] ?? null, 180, (string) ($prevM['smtp']['username'] ?? '')),
+                'password' => resolveSecretValue($rm['smtp']['password'] ?? null, (string) ($prevM['smtp']['password'] ?? '')),
+                'fromEmail' => $cleanStr($rm['smtp']['fromEmail'] ?? null, 180, (string) ($prevM['smtp']['fromEmail'] ?? '')),
+                'fromName' => $cleanStr($rm['smtp']['fromName'] ?? null, 100, (string) ($prevM['smtp']['fromName'] ?? 'PrintFlow')),
+            ],
+        ],
+        'crm' => [
+            'hubspot' => [
+                'enabled' => $cleanBool($rc['hubspot']['enabled'] ?? null, (bool) ($prevC['hubspot']['enabled'] ?? false)),
+                'portalId' => $cleanStr($rc['hubspot']['portalId'] ?? null, 80, (string) ($prevC['hubspot']['portalId'] ?? '')),
+                'accessToken' => resolveSecretValue($rc['hubspot']['accessToken'] ?? null, (string) ($prevC['hubspot']['accessToken'] ?? '')),
+                'syncNewCustomers' => $cleanBool($rc['hubspot']['syncNewCustomers'] ?? null, (bool) ($prevC['hubspot']['syncNewCustomers'] ?? true)),
+                'syncServiceRequests' => $cleanBool($rc['hubspot']['syncServiceRequests'] ?? null, (bool) ($prevC['hubspot']['syncServiceRequests'] ?? true)),
+            ],
+            'zoho' => [
+                'enabled' => $cleanBool($rc['zoho']['enabled'] ?? null, (bool) ($prevC['zoho']['enabled'] ?? false)),
+                'region' => $zohoRegion,
+                'clientId' => $cleanStr($rc['zoho']['clientId'] ?? null, 180, (string) ($prevC['zoho']['clientId'] ?? '')),
+                'refreshToken' => resolveSecretValue($rc['zoho']['refreshToken'] ?? null, (string) ($prevC['zoho']['refreshToken'] ?? '')),
+                'syncNewCustomers' => $cleanBool($rc['zoho']['syncNewCustomers'] ?? null, (bool) ($prevC['zoho']['syncNewCustomers'] ?? true)),
+            ],
+            'salesforce' => [
+                'enabled' => $cleanBool($rc['salesforce']['enabled'] ?? null, (bool) ($prevC['salesforce']['enabled'] ?? false)),
+                'instanceUrl' => $cleanStr($rc['salesforce']['instanceUrl'] ?? null, 240, (string) ($prevC['salesforce']['instanceUrl'] ?? '')),
+                'clientId' => $cleanStr($rc['salesforce']['clientId'] ?? null, 200, (string) ($prevC['salesforce']['clientId'] ?? '')),
+                'accessToken' => resolveSecretValue($rc['salesforce']['accessToken'] ?? null, (string) ($prevC['salesforce']['accessToken'] ?? '')),
+            ],
+            'supportWidget' => [
+                'provider' => $supportProvider,
+                'widgetIdOrLink' => $cleanStr($rc['supportWidget']['widgetIdOrLink'] ?? null, 240, (string) ($prevC['supportWidget']['widgetIdOrLink'] ?? '')),
+                'autoCreateTickets' => $cleanBool($rc['supportWidget']['autoCreateTickets'] ?? null, (bool) ($prevC['supportWidget']['autoCreateTickets'] ?? false)),
+            ],
+        ],
+        'maps' => [
+            'googleMaps' => [
+                'enabled' => $cleanBool($rmap['enabled'] ?? null, (bool) ($prevMap['enabled'] ?? true)),
+                'browserApiKey' => $cleanStr($rmap['browserApiKey'] ?? null, 180, (string) ($prevMap['browserApiKey'] ?? '')),
+                'serverGeocodingKey' => resolveSecretValue($rmap['serverGeocodingKey'] ?? null, (string) ($prevMap['serverGeocodingKey'] ?? '')),
+                'defaultLat' => $cleanNum($rmap['defaultLat'] ?? null, (float) ($prevMap['defaultLat'] ?? 26.8467), -90, 90),
+                'defaultLng' => $cleanNum($rmap['defaultLng'] ?? null, (float) ($prevMap['defaultLng'] ?? 80.9462), -180, 180),
+                'maxDeliveryRadiusKm' => $cleanNum($rmap['maxDeliveryRadiusKm'] ?? null, (float) ($prevMap['maxDeliveryRadiusKm'] ?? 15), 1, 200),
+                'fallbackOnQuotaExceeded' => $cleanBool($rmap['fallbackOnQuotaExceeded'] ?? null, (bool) ($prevMap['fallbackOnQuotaExceeded'] ?? true)),
+            ],
+        ],
+        'analytics' => [
+            'ga4Enabled' => $cleanBool($ran['ga4Enabled'] ?? null, (bool) ($prevAn['ga4Enabled'] ?? false)),
+            'ga4MeasurementId' => strtoupper($cleanStr($ran['ga4MeasurementId'] ?? null, 40, (string) ($prevAn['ga4MeasurementId'] ?? ''))),
+            'firebaseAppId' => $cleanStr($ran['firebaseAppId'] ?? null, 160, (string) ($prevAn['firebaseAppId'] ?? '')),
+            'sentryDsn' => $cleanStr($ran['sentryDsn'] ?? null, 260, (string) ($prevAn['sentryDsn'] ?? '')),
+            'crashlyticsEnabled' => $cleanBool($ran['crashlyticsEnabled'] ?? null, (bool) ($prevAn['crashlyticsEnabled'] ?? false)),
+            'crashMonitoringEnabled' => $cleanBool($ran['crashMonitoringEnabled'] ?? null, (bool) ($prevAn['crashMonitoringEnabled'] ?? true)),
+        ],
+        'automation' => [
+            'zapierWebhookUrl' => $cleanStr($raut['zapierWebhookUrl'] ?? null, 300, (string) ($prevAut['zapierWebhookUrl'] ?? '')),
+            'makeWebhookUrl' => $cleanStr($raut['makeWebhookUrl'] ?? null, 300, (string) ($prevAut['makeWebhookUrl'] ?? '')),
+            'n8nWebhookUrl' => $cleanStr($raut['n8nWebhookUrl'] ?? null, 300, (string) ($prevAut['n8nWebhookUrl'] ?? '')),
+            'customWebhookUrl' => $cleanStr($raut['customWebhookUrl'] ?? null, 300, (string) ($prevAut['customWebhookUrl'] ?? '')),
+            'webhookSecret' => resolveSecretValue($raut['webhookSecret'] ?? null, (string) ($prevAut['webhookSecret'] ?? '')),
+            'enabledEvents' => [
+                'job_created' => $cleanBool($raut['enabledEvents']['job_created'] ?? null, (bool) ($prevAut['enabledEvents']['job_created'] ?? true)),
+                'payment_paid' => $cleanBool($raut['enabledEvents']['payment_paid'] ?? null, (bool) ($prevAut['enabledEvents']['payment_paid'] ?? true)),
+                'print_completed' => $cleanBool($raut['enabledEvents']['print_completed'] ?? null, (bool) ($prevAut['enabledEvents']['print_completed'] ?? true)),
+                'service_request_submitted' => $cleanBool($raut['enabledEvents']['service_request_submitted'] ?? null, (bool) ($prevAut['enabledEvents']['service_request_submitted'] ?? true)),
+                'customer_registered' => $cleanBool($raut['enabledEvents']['customer_registered'] ?? null, (bool) ($prevAut['enabledEvents']['customer_registered'] ?? true)),
+                'crash_reported' => $cleanBool($raut['enabledEvents']['crash_reported'] ?? null, (bool) ($prevAut['enabledEvents']['crash_reported'] ?? false)),
+            ],
+        ],
+        'extras' => [
+            'storageBackup' => [
+                'provider' => $storageProvider,
+                'endpointOrBucket' => $cleanStr($rex['storageBackup']['endpointOrBucket'] ?? null, 240, (string) ($prevEx['storageBackup']['endpointOrBucket'] ?? '')),
+                'accessKey' => $cleanStr($rex['storageBackup']['accessKey'] ?? null, 180, (string) ($prevEx['storageBackup']['accessKey'] ?? '')),
+                'secretKey' => resolveSecretValue($rex['storageBackup']['secretKey'] ?? null, (string) ($prevEx['storageBackup']['secretKey'] ?? '')),
+                'autoArchiveDays' => (int) $cleanNum($rex['storageBackup']['autoArchiveDays'] ?? null, (float) ($prevEx['storageBackup']['autoArchiveDays'] ?? 30), 1, 3650),
+            ],
+            'accountingGst' => [
+                'enabled' => $cleanBool($rex['accountingGst']['enabled'] ?? null, (bool) ($prevEx['accountingGst']['enabled'] ?? false)),
+                'gstin' => strtoupper($cleanStr($rex['accountingGst']['gstin'] ?? null, 20, (string) ($prevEx['accountingGst']['gstin'] ?? ''))),
+                'legalName' => $cleanStr($rex['accountingGst']['legalName'] ?? null, 140, (string) ($prevEx['accountingGst']['legalName'] ?? '')),
+                'hsnSacCode' => $cleanStr($rex['accountingGst']['hsnSacCode'] ?? null, 20, (string) ($prevEx['accountingGst']['hsnSacCode'] ?? '998912')) ?: '998912',
+                'gstRatePercent' => $cleanNum($rex['accountingGst']['gstRatePercent'] ?? null, (float) ($prevEx['accountingGst']['gstRatePercent'] ?? 18), 0, 28),
+                'tallyOrZohoSyncUrl' => $cleanStr($rex['accountingGst']['tallyOrZohoSyncUrl'] ?? null, 300, (string) ($prevEx['accountingGst']['tallyOrZohoSyncUrl'] ?? '')),
+            ],
+            'system' => [
+                'googleSiteVerification' => $cleanStr($rex['system']['googleSiteVerification'] ?? null, 140, (string) ($prevEx['system']['googleSiteVerification'] ?? '')),
+                'facebookDomainVerification' => $cleanStr($rex['system']['facebookDomainVerification'] ?? null, 140, (string) ($prevEx['system']['facebookDomainVerification'] ?? '')),
+                'maintenanceMode' => $cleanBool($rex['system']['maintenanceMode'] ?? null, (bool) ($prevEx['system']['maintenanceMode'] ?? false)),
+                'maintenanceMessage' => $cleanStr($rex['system']['maintenanceMessage'] ?? null, 280, (string) ($prevEx['system']['maintenanceMessage'] ?? '')),
+            ],
+        ],
+        'updatedAt' => gmdate('c'),
+    ];
+}
+
+function maskPlatformIntegrationsPhp(array $cfg): array
+{
+    $mask = static function (&$obj, string $field, string $flag): void {
+        $val = (string) ($obj[$field] ?? '');
+        $obj[$flag] = $val !== '';
+        $obj[$field] = $val !== '' ? PF_SECRET_MASK : '';
+    };
+    $mask($cfg['payments']['stripe'], 'secretKey', 'secretKeyConfigured');
+    $mask($cfg['payments']['stripe'], 'webhookSecret', 'webhookSecretConfigured');
+    $mask($cfg['payments']['paypal'], 'clientSecret', 'clientSecretConfigured');
+    $mask($cfg['payments']['square'], 'accessToken', 'accessTokenConfigured');
+    $mask($cfg['auth']['googleOAuth'], 'clientSecret', 'clientSecretConfigured');
+    $mask($cfg['auth']['auth0'], 'clientSecret', 'clientSecretConfigured');
+    $mask($cfg['auth']['okta'], 'clientSecret', 'clientSecretConfigured');
+    $mask($cfg['messaging']['twilio'], 'authToken', 'authTokenConfigured');
+    $mask($cfg['messaging']['fcm'], 'serverKeyOrJson', 'serverKeyConfigured');
+    $mask($cfg['messaging']['whatsappCloudOverride'], 'verifyToken', 'verifyTokenConfigured');
+    $mask($cfg['messaging']['whatsappCloudOverride'], 'accessToken', 'accessTokenConfigured');
+    $mask($cfg['messaging']['smtp'], 'password', 'passwordConfigured');
+    $mask($cfg['crm']['hubspot'], 'accessToken', 'accessTokenConfigured');
+    $mask($cfg['crm']['zoho'], 'refreshToken', 'refreshTokenConfigured');
+    $mask($cfg['crm']['salesforce'], 'accessToken', 'accessTokenConfigured');
+    $mask($cfg['maps']['googleMaps'], 'serverGeocodingKey', 'serverGeocodingKeyConfigured');
+    $mask($cfg['automation'], 'webhookSecret', 'webhookSecretConfigured');
+    $mask($cfg['extras']['storageBackup'], 'secretKey', 'secretKeyConfigured');
+    return $cfg;
+}
+
+function buildPublicPlatformIntegrationsPhp(array $cfg): array
+{
+    $ga4Raw = (string) ($cfg['analytics']['ga4MeasurementId'] ?? '');
+    $ga4Clean = preg_match('/^G-[A-Z0-9]{6,14}$/i', $ga4Raw) ? $ga4Raw : '';
+    return [
+        'ga4Enabled' => !empty($cfg['analytics']['ga4Enabled']) && $ga4Clean !== '',
+        'ga4MeasurementId' => $ga4Clean,
+        'crashMonitoringEnabled' => !empty($cfg['analytics']['crashMonitoringEnabled']),
+        'mapsBrowserKey' => !empty($cfg['maps']['googleMaps']['enabled']) ? (string) ($cfg['maps']['googleMaps']['browserApiKey'] ?? '') : '',
+        'defaultLat' => (float) ($cfg['maps']['googleMaps']['defaultLat'] ?? 26.8467),
+        'defaultLng' => (float) ($cfg['maps']['googleMaps']['defaultLng'] ?? 80.9462),
+        'supportWidget' => [
+            'provider' => (string) ($cfg['crm']['supportWidget']['provider'] ?? 'none'),
+            'widgetIdOrLink' => (string) ($cfg['crm']['supportWidget']['widgetIdOrLink'] ?? ''),
+        ],
+        'maintenanceMode' => !empty($cfg['extras']['system']['maintenanceMode']),
+        'maintenanceMessage' => (string) ($cfg['extras']['system']['maintenanceMessage'] ?? ''),
+        'googleSiteVerification' => (string) ($cfg['extras']['system']['googleSiteVerification'] ?? ''),
+        'facebookDomainVerification' => (string) ($cfg['extras']['system']['facebookDomainVerification'] ?? ''),
+        'gstEnabled' => !empty($cfg['extras']['accountingGst']['enabled']),
+        'gstRatePercent' => (float) ($cfg['extras']['accountingGst']['gstRatePercent'] ?? 18),
+        'gstin' => (string) ($cfg['extras']['accountingGst']['gstin'] ?? ''),
+        'authProviders' => [
+            'customerSso' => !empty($cfg['auth']['enableCustomerSso']),
+            'googleEnabled' => !empty($cfg['auth']['googleOAuth']['enabled']) && !empty($cfg['auth']['googleOAuth']['clientId']),
+            'auth0Enabled' => !empty($cfg['auth']['auth0']['enabled']) && !empty($cfg['auth']['auth0']['domain']) && !empty($cfg['auth']['auth0']['clientId']),
+            'oktaEnabled' => !empty($cfg['auth']['okta']['enabled']) && !empty($cfg['auth']['okta']['issuerUrl']) && !empty($cfg['auth']['okta']['clientId']),
+            'firebaseEnabled' => !empty($cfg['auth']['firebaseAuth']['enabled']) && !empty($cfg['auth']['firebaseAuth']['projectId']),
+        ],
+    ];
+}
+
+function isSafeExternalHttpUrlPhp(string $rawUrl): bool
+{
+    $trimmed = trim($rawUrl);
+    if ($trimmed === '') {
+        return false;
+    }
+    $parts = @parse_url($trimmed);
+    if (!is_array($parts)) {
+        return false;
+    }
+    $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+    if ($scheme !== 'https' && $scheme !== 'http') {
+        return false;
+    }
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    if (
+        $host === '' ||
+        $host === 'localhost' ||
+        $host === '0.0.0.0' ||
+        $host === '::1' ||
+        $host === 'metadata.google.internal' ||
+        str_ends_with($host, '.local') ||
+        str_ends_with($host, '.internal') ||
+        str_starts_with($host, '127.') ||
+        str_starts_with($host, '10.') ||
+        str_starts_with($host, '192.168.') ||
+        str_starts_with($host, '169.254.') ||
+        preg_match('/^172\.(1[6-9]|2\d|3[0-1])\./', $host)
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function dispatchAutomationWebhooksPhp(array &$state, string $eventName, array $payload, ?string $targetFilter = null): array
+{
+    $cfg = $state['platformIntegrations'] ?? defaultPlatformIntegrationsPhp();
+    if ($eventName !== 'test_ping' && empty($cfg['automation']['enabledEvents'][$eventName])) {
+        return [];
+    }
+    $targets = [
+        ['name' => 'zapier', 'url' => (string) ($cfg['automation']['zapierWebhookUrl'] ?? '')],
+        ['name' => 'make', 'url' => (string) ($cfg['automation']['makeWebhookUrl'] ?? '')],
+        ['name' => 'n8n', 'url' => (string) ($cfg['automation']['n8nWebhookUrl'] ?? '')],
+        ['name' => 'custom', 'url' => (string) ($cfg['automation']['customWebhookUrl'] ?? '')],
+    ];
+    $results = [];
+    $secret = (string) ($cfg['automation']['webhookSecret'] ?? '');
+    foreach ($targets as $tgt) {
+        if ($tgt['url'] === '' || ($targetFilter !== null && $targetFilter !== '' && $targetFilter !== $tgt['name'])) {
+            continue;
+        }
+        $ts = gmdate('c');
+        $id = uuidv4();
+        $preview = substr((string) preg_replace('/([?&](token|key|secret)=)[^&]+/i', '$1****', $tgt['url']), 0, 90);
+        if (!isSafeExternalHttpUrlPhp($tgt['url'])) {
+            $log = [
+                'id' => $id,
+                'event' => $eventName,
+                'target' => $tgt['name'],
+                'urlPreview' => $preview,
+                'ok' => false,
+                'statusCode' => 0,
+                'message' => 'Blocked unsafe or invalid external URL.',
+                'timestamp' => $ts,
+            ];
+        } else {
+            $bodyStr = json_encode([
+                'event' => $eventName,
+                'app' => 'PrintFlow',
+                'timestamp' => $ts,
+                'data' => $payload,
+            ]);
+            $headers = [
+                'Content-Type' => 'application/json',
+                'X-PrintFlow-Event' => $eventName,
+            ];
+            if ($secret !== '') {
+                $headers['X-PrintFlow-Signature'] = 'sha256=' . hash_hmac('sha256', (string) $bodyStr, $secret);
+            }
+            $resp = httpJsonRequest('POST', $tgt['url'], $headers, (string) $bodyStr);
+            $status = (int) ($resp['status'] ?? 0);
+            $ok = !empty($resp['ok']);
+            $log = [
+                'id' => $id,
+                'event' => $eventName,
+                'target' => $tgt['name'],
+                'urlPreview' => $preview,
+                'ok' => $ok,
+                'statusCode' => $status,
+                'message' => $ok ? "HTTP {$status} Delivered" : ($resp['error'] ?? "HTTP {$status} Failed"),
+                'timestamp' => $ts,
+            ];
+        }
+        array_unshift($state['webhookLogs'], $log);
+        $state['webhookLogs'] = array_slice($state['webhookLogs'], 0, 50);
+        $results[] = $log;
+    }
+
+    if (
+        (($eventName === 'customer_registered' && !empty($cfg['crm']['hubspot']['enabled']) && !empty($cfg['crm']['hubspot']['syncNewCustomers'])) || $targetFilter === 'hubspot') &&
+        !empty($cfg['crm']['hubspot']['accessToken'])
+    ) {
+        $ts = gmdate('c');
+        $hsResp = httpJsonRequest(
+            'POST',
+            'https://api.hubapi.com/crm/v3/objects/contacts',
+            [
+                'Authorization' => 'Bearer ' . (string) $cfg['crm']['hubspot']['accessToken'],
+                'Content-Type' => 'application/json',
+            ],
+            (string) json_encode([
+                'properties' => [
+                    'firstname' => (string) ($payload['customerName'] ?? $payload['name'] ?? 'PrintFlow Customer'),
+                    'phone' => (string) ($payload['customerPhone'] ?? $payload['phone'] ?? ''),
+                    'lifecyclestage' => 'lead',
+                ],
+            ])
+        );
+        $status = (int) ($hsResp['status'] ?? 0);
+        $ok = !empty($hsResp['ok']) || $status === 409;
+        $log = [
+            'id' => uuidv4(),
+            'event' => $eventName,
+            'target' => 'hubspot',
+            'urlPreview' => 'api.hubapi.com/crm/v3/objects/contacts',
+            'ok' => $ok,
+            'statusCode' => $status,
+            'message' => !empty($hsResp['ok']) ? 'HubSpot Contact Synced' : ($status === 409 ? 'HubSpot Contact Already Exists' : "HubSpot HTTP {$status}"),
+            'timestamp' => $ts,
+        ];
+        array_unshift($state['webhookLogs'], $log);
+        $state['webhookLogs'] = array_slice($state['webhookLogs'], 0, 50);
+        $results[] = $log;
+    }
+
+    return $results;
+}
+
 function normalizeState(array $parsed): array
 {
     $shops = is_array($parsed['shops'] ?? null) && count($parsed['shops']) > 0
@@ -865,6 +1384,18 @@ function normalizeState(array $parsed): array
         'adminAuth' => is_array($parsed['adminAuth'] ?? null) ? $parsed['adminAuth'] : null,
         'platformSettings' => array_merge(defaultPlatformSettingsPhp(), is_array($parsed['platformSettings'] ?? null) ? $parsed['platformSettings'] : []),
         'commissionPayouts' => is_array($parsed['commissionPayouts'] ?? null) ? array_values($parsed['commissionPayouts']) : [],
+        'platformIntegrations' => mergePlatformIntegrationsPhp(is_array($parsed['platformIntegrations'] ?? null) ? $parsed['platformIntegrations'] : null),
+        'crashLogs' => is_array($parsed['crashLogs'] ?? null) ? array_slice(array_values($parsed['crashLogs']), 0, 50) : [],
+        'webhookLogs' => is_array($parsed['webhookLogs'] ?? null) ? array_slice(array_values($parsed['webhookLogs']), 0, 50) : [],
+        'formAutomationTemplates' => is_array($parsed['formAutomationTemplates'] ?? null)
+            ? array_values($parsed['formAutomationTemplates'])
+            : defaultFormAutomationTemplatesPhp(),
+        'formAutomationRuns' => is_array($parsed['formAutomationRuns'] ?? null)
+            ? array_slice(array_values($parsed['formAutomationRuns']), 0, 40)
+            : [],
+        'processedMutationIds' => is_array($parsed['processedMutationIds'] ?? null)
+            ? array_slice(array_values($parsed['processedMutationIds']), -300)
+            : [],
     ];
 }
 
@@ -1348,6 +1879,15 @@ function awardLoyaltyPointsForJob(array &$state, array &$job): void
     if (!empty($job['loyaltyAwarded'])) {
         return;
     }
+    dispatchAutomationWebhooksPhp($state, 'print_completed', [
+        'jobId' => $job['id'] ?? '',
+        'code' => $job['code'] ?? '',
+        'shopId' => $job['shopId'] ?? '',
+        'shopName' => $job['shopName'] ?? '',
+        'customerName' => $job['customerName'] ?? '',
+        'printablePages' => $job['printablePages'] ?? 1,
+        'totalAmount' => $job['pricingBreakdown']['totalAmount'] ?? 0,
+    ]);
     $method = (string) ($job['paymentMethod'] ?? '');
     $gross = (float) ($job['pricingBreakdown']['totalAmount'] ?? 0);
     if ($method === 'loyalty_points' || $method === 'admin_free' || $gross <= 0.0) {
@@ -2282,6 +2822,237 @@ function sanitizeConnType(string $raw): string
     return in_array($raw, $allowed, true) ? $raw : 'unknown';
 }
 
+function evaluatePrinterReadinessPhp(array $printer, bool $pcOnline = true, ?bool $liveIpReachable = null): array
+{
+    $statusStr = trim((string) ($printer['status'] ?? 'Ready'));
+    $conn = (string) ($printer['connectionType'] ?? 'unknown');
+    $combo = strtolower(($printer['name'] ?? '') . ' ' . ($printer['driver'] ?? '') . ' ' . ($printer['portName'] ?? ''));
+    $isVirtual = ($conn === 'virtual') || (bool) preg_match('/pdf|xps|onenote|fax|portprompt|nul:|file:/i', $combo);
+    $workOffline = !empty($printer['workOffline']);
+    $badStatus = (bool) preg_match('/offline|error|stopped|paused|dooropen|notoner|outofpaper|paperjam|notavailable|disabled/i', $statusStr);
+
+    $isOnline = !$workOffline && !$badStatus;
+    $src = (string) ($printer['source'] ?? '');
+    if ($src === 'windows_agent') {
+        $isOnline = $isOnline && $pcOnline;
+    } elseif (($src === 'admin_pc_usb' || $src === 'admin_pc_manual') && !$pcOnline && !empty($printer['lastSeenAt'])) {
+        $ts = strtotime((string) $printer['lastSeenAt']);
+        if ($ts !== false && (time() - $ts) > 300) {
+            $isOnline = false;
+        }
+    }
+    if ($liveIpReachable === false) {
+        $isOnline = false;
+    } elseif ($liveIpReachable === true) {
+        $isOnline = !$workOffline && !$badStatus;
+    }
+    $isReady = $isOnline && !$isVirtual;
+    $printer['connectionType'] = $isVirtual ? 'virtual' : $conn;
+    $printer['workOffline'] = $workOffline;
+    $printer['isOnline'] = $isOnline;
+    $printer['isReady'] = $isReady;
+    return $printer;
+}
+
+function defaultFormAutomationTemplatesPhp(): array
+{
+    $now = gmdate('c');
+    return [
+        [
+            'id' => 'auto-edistrict-income',
+            'name' => 'UP e-District — Income Certificate',
+            'nameHi' => 'ई-डिस्ट्रिक्ट — आय प्रमाण पत्र (Income Certificate)',
+            'category' => 'e-District / CSC',
+            'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'one time password', 'verification code', 'ओटीपी'],
+            'serviceSelectKeywords' => ['आय प्रमाण पत्र', 'Income Certificate', 'Aay Praman'],
+            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Income Certificate)',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि मेरी वार्षिक पारिवारिक आय ₹{{incomeAmount}} है तथा आवेदन में दी गई सभी जानकारी सत्य है।',
+            'fieldMappings' => [
+                ['id' => 'fm-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
+                ['id' => 'fm-father', 'portalLabel' => 'Father / Husband Name / पिता/पति का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
+                ['id' => 'fm-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
+                ['id' => 'fm-address', 'portalLabel' => 'Address / पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
+                ['id' => 'fm-income', 'portalLabel' => 'Annual Income / वार्षिक आय', 'portalSelector' => 'input[name*="income" i]', 'sourceType' => 'service_field', 'sourceKey' => 'annual_income', 'language' => 'en'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-edistrict-caste',
+            'name' => 'UP e-District — Caste Certificate',
+            'nameHi' => 'ई-डिस्ट्रिक्ट — जाति प्रमाण पत्र (Caste Certificate)',
+            'category' => 'e-District / CSC',
+            'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'one time password', 'ओटीपी'],
+            'serviceSelectKeywords' => ['जाति प्रमाण पत्र', 'Caste Certificate', 'Jati Praman'],
+            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Caste Certificate)',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरी जाति {{casteName}} है एवं संलग्न दस्तावेज़ पूर्णतः सत्य हैं।',
+            'fieldMappings' => [
+                ['id' => 'fc-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
+                ['id' => 'fc-father', 'portalLabel' => 'Father / Husband Name / पिता/पति का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
+                ['id' => 'fc-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
+                ['id' => 'fc-address', 'portalLabel' => 'Address / पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-edistrict-domicile',
+            'name' => 'UP e-District — Domicile Certificate',
+            'nameHi' => 'ई-डिस्ट्रिक्ट — निवास प्रमाण पत्र (Domicile Certificate)',
+            'category' => 'e-District / CSC',
+            'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
+            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'one time password', 'ओटीपी'],
+            'serviceSelectKeywords' => ['निवास प्रमाण पत्र', 'Domicile Certificate', 'Niwas Praman'],
+            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Domicile)',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, जन्मस्थान/स्थायी पता {{address}} यह घोषणा करता/करती हूँ कि मैं उपरोक्त पते का मूल निवासी हूँ।',
+            'fieldMappings' => [
+                ['id' => 'fd-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
+                ['id' => 'fd-father', 'portalLabel' => 'Father Name / पिता का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
+                ['id' => 'fd-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
+                ['id' => 'fd-address', 'portalLabel' => 'Permanent Address / स्थायी पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+    ];
+}
+
+function maskAutomationTemplatePhp(array $tpl): array
+{
+    $pwd = (string) ($tpl['portalPassword'] ?? '');
+    $tpl['portalPasswordConfigured'] = $pwd !== '';
+    $tpl['portalPassword'] = $pwd !== '' ? PF_SECRET_MASK : '';
+    return $tpl;
+}
+
+function buildAdminOfflineSnapshotPhp(array $state, string $role, string $effectiveScope): array
+{
+    $scopedShops = $effectiveScope === 'all'
+        ? $state['shops']
+        : array_values(array_filter($state['shops'], static fn($s) => ($s['id'] ?? '') === $effectiveScope));
+    $allowedIds = [];
+    foreach ($scopedShops as $s) {
+        $allowedIds[(string) $s['id']] = true;
+    }
+    $scopedJobs = array_slice(array_values(array_filter($state['jobs'] ?? [], static fn($j) => isset($allowedIds[$j['shopId'] ?? '']))), 0, 250);
+    $scopedBatches = array_slice(array_values(array_filter($state['batches'] ?? [], static fn($b) => isset($allowedIds[$b['shopId'] ?? '']))), 0, 120);
+    $scopedServices = array_values(array_filter($state['services'] ?? [], static fn($sv) => isset($allowedIds[$sv['shopId'] ?? ''])));
+    $scopedServiceRequests = array_slice(array_values(array_filter($state['serviceRequests'] ?? [], static fn($sr) => isset($allowedIds[$sr['shopId'] ?? '']))), 0, 180);
+    $scopedAnnouncements = array_values(array_filter($state['announcements'] ?? [], static function ($a) use ($role, $allowedIds) {
+        return ($role === 'super_admin' && ($a['scope'] ?? '') === 'global') || isset($allowedIds[$a['shopId'] ?? '']);
+    }));
+
+    $custMap = [];
+    foreach ($scopedJobs as $j) {
+        $phone = (string) ($j['customerPhone'] ?? '');
+        $sid = (string) ($j['shopId'] ?? '');
+        $k = $sid . ':' . $phone;
+        if (!isset($custMap[$k])) {
+            $reg = $state['customerAccounts'][$phone] ?? null;
+            $custMap[$k] = [
+                'phone' => $phone,
+                'name' => (string) ($j['customerName'] ?: ($reg['name'] ?? 'Customer')),
+                'shopId' => $sid,
+                'shopName' => (string) ($j['shopName'] ?? ''),
+                'registered' => $reg !== null,
+                'loyaltyPoints' => (int) ($state['loyaltyAccounts'][$phone]['points'] ?? 0),
+                'totalJobs' => 1,
+                'paidJobs' => (($j['paymentStatus'] ?? '') === 'paid') ? 1 : 0,
+                'totalSpent' => (($j['paymentStatus'] ?? '') === 'paid') ? (float) ($j['pricingBreakdown']['totalAmount'] ?? 0) : 0,
+                'lastJobAt' => (string) ($j['createdAt'] ?? ''),
+            ];
+        }
+    }
+
+    $snap = [
+        'serverTime' => gmdate('c'),
+        'role' => $role,
+        'shops' => array_map('maskShopForAdmin', $scopedShops),
+        'jobs' => $scopedJobs,
+        'batches' => $scopedBatches,
+        'services' => $scopedServices,
+        'serviceRequests' => $scopedServiceRequests,
+        'announcements' => $scopedAnnouncements,
+        'customers' => array_slice(array_values($custMap), 0, 200),
+    ];
+    if ($role === 'super_admin') {
+        $snap['payouts'] = array_slice($state['commissionPayouts'] ?? [], 0, 100);
+        $snap['platformSettings'] = $state['platformSettings'] ?? [];
+    }
+    return $snap;
+}
+
+function streamOfflineWebDistZipPhp(): void
+{
+    if (!class_exists('ZipArchive')) {
+        sendJson(['error' => 'PHP ZipArchive extension is not enabled.'], 501);
+    }
+    $distDir = BASE_DIR . '/dist';
+    if (!file_exists($distDir . '/index.html')) {
+        sendJson(['error' => 'Frontend dist/ bundle not found.'], 404);
+    }
+    $tmpZip = tempnam(sys_get_temp_dir(), 'pfdist_');
+    $zip = new ZipArchive();
+    if ($zip->open($tmpZip, ZipArchive::OVERWRITE) !== true) {
+        sendJson(['error' => 'Unable to build offline ZIP.'], 500);
+    }
+    $addDist = static function (string $dir, string $rel = '') use ($zip, &$addDist): void {
+        foreach (scandir($dir) ?: [] as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $full = $dir . '/' . $item;
+            $rp = $rel !== '' ? $rel . '/' . $item : $item;
+            if (is_dir($full)) {
+                $addDist($full, $rp);
+            } elseif (is_file($full)) {
+                $zip->addFile($full, $rp);
+            }
+        }
+    };
+    $addDist($distDir);
+    $zip->close();
+    $bytes = (string) file_get_contents($tmpZip);
+    @unlink($tmpZip);
+    header('X-Content-Type-Options: nosniff');
+    header('Content-Type: application/zip');
+    header('Content-Length: ' . strlen($bytes));
+    echo $bytes;
+    exit;
+}
+
 function httpJsonRequest(string $method, string $url, array $headers = [], ?string $body = null): array
 {
     if (function_exists('curl_init')) {
@@ -2450,12 +3221,16 @@ if ($route === '/api/public/config' && $method === 'GET') {
             static fn($sv) => !empty($sv['active']) && ($sv['shopId'] ?? '') === $shop['id']
         )),
         'shops' => $publicShops,
+        'platformPublic' => buildPublicPlatformIntegrationsPhp($state['platformIntegrations'] ?? defaultPlatformIntegrationsPhp()),
     ]);
 }
 
 // 3a. Google Maps Geocoding Proxy
 if ($route === '/api/maps/geocode' && $method === 'GET') {
-    $mapsKey = trim((string) (getenv('GOOGLE_MAPS_API_KEY') ?: getenv('VITE_GOOGLE_MAPS_API_KEY') ?: ($customConfig['google_maps_api_key'] ?? '')));
+    $dbMapsKey = !empty($state['platformIntegrations']['maps']['googleMaps']['enabled'])
+        ? (string) ($state['platformIntegrations']['maps']['googleMaps']['serverGeocodingKey'] ?? '')
+        : '';
+    $mapsKey = trim((string) (getenv('GOOGLE_MAPS_API_KEY') ?: getenv('VITE_GOOGLE_MAPS_API_KEY') ?: ($customConfig['google_maps_api_key'] ?? '') ?: $dbMapsKey));
     $hasLatLng = isset($_GET['lat'], $_GET['lng']) && is_numeric($_GET['lat']) && is_numeric($_GET['lng'])
         && abs((float) $_GET['lat']) <= 90 && abs((float) $_GET['lng']) <= 180;
     $address = substr(trim((string) ($_GET['address'] ?? '')), 0, 220);
@@ -2582,6 +3357,13 @@ if ($route === '/api/customer/register' && $method === 'POST') {
             'updatedAt' => $now,
         ];
     }
+    dispatchAutomationWebhooksPhp($state, 'customer_registered', [
+        'phone' => maskPhone($phoneKey),
+        'customerPhone' => $phoneKey,
+        'customerName' => $name,
+        'shopId' => $boundShopId ?? '',
+        'createdAt' => $now,
+    ]);
     saveState($pdo, $state);
 
     $token = signCustomerTokenPhp($phoneKey);
@@ -2836,6 +3618,14 @@ if ($route === '/api/jobs' && $method === 'POST') {
         }
     }
     $pricing = computePricing($printablePages, $options, $settings);
+    $fraudCfg = $state['platformIntegrations']['payments']['fraudGuard'] ?? [];
+    $maxSingleAmt = (float) ($fraudCfg['maxSingleOrderAmount'] ?? 0);
+    if (!empty($fraudCfg['enabled']) && $maxSingleAmt > 0 && ((float) ($pricing['totalAmount'] ?? 0)) > $maxSingleAmt) {
+        @unlink($destPath);
+        sendJson([
+            'error' => 'Order amount (₹' . ($pricing['totalAmount'] ?? 0) . ') exceeds platform fraud guard limit (₹' . $maxSingleAmt . ').',
+        ], 400);
+    }
     $jobMime = (string) ($file['type'] ?: 'application/octet-stream');
     $needsPhotoApproval = isPhotoPrintApprovalNeededPhp($options, $settings, $jobMime, $ext);
     $printerProfile = resolvePrinterProfilePhp($options, $jobMime, $ext);
@@ -2880,6 +3670,15 @@ if ($route === '/api/jobs' && $method === 'POST') {
 
     array_unshift($state['jobs'], $job);
     linkCustomerPhoneToShopPhp($state, $rawCustomerPhone, (string) $shop['id']);
+    dispatchAutomationWebhooksPhp($state, 'job_created', [
+        'jobId' => $job['id'],
+        'code' => $job['code'],
+        'shopId' => $job['shopId'],
+        'shopName' => $job['shopName'],
+        'customerName' => $job['customerName'],
+        'printablePages' => $job['printablePages'],
+        'totalAmount' => $job['pricingBreakdown']['totalAmount'] ?? 0,
+    ]);
     saveState($pdo, $state);
     sendJson(['job' => sanitizeJobForPublic($job), 'qrDataUrl' => ''], 201);
 }
@@ -4438,7 +5237,8 @@ if ($route === '/api/webhook/whatsapp' && $method === 'GET') {
     $mode = (string) ($_GET['hub_mode'] ?? $_GET['hub.mode'] ?? '');
     $token = (string) ($_GET['hub_verify_token'] ?? $_GET['hub.verify_token'] ?? '');
     $challenge = (string) ($_GET['hub_challenge'] ?? $_GET['hub.challenge'] ?? '');
-    $expected = trim((string) (getenv('WHATSAPP_VERIFY_TOKEN') ?: ''));
+    $waOv = $state['platformIntegrations']['messaging']['whatsappCloudOverride'] ?? [];
+    $expected = trim((string) ((!empty($waOv['enabled']) && !empty($waOv['verifyToken'])) ? $waOv['verifyToken'] : (getenv('WHATSAPP_VERIFY_TOKEN') ?: '')));
     if ($mode === 'subscribe' && $expected !== '' && hash_equals($expected, $token)) {
         http_response_code(200);
         echo $challenge;
@@ -4870,17 +5670,20 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
         $ipArg = trim((string) ($item['ipAddress'] ?? ''));
         $cls = classifyPortConnectionPhp($portName !== '' ? $portName : $ipArg, $driver);
         $expConn = sanitizeConnType((string) ($item['connectionType'] ?? ''));
-        $cleaned[] = [
+        $workOffline = !empty($item['workOffline'] ?? $item['WorkOffline'] ?? false);
+        $rawSt = substr(trim((string) ($item['status'] ?? $item['PrinterStatus'] ?? 'Ready')), 0, 40);
+        $cleaned[] = evaluatePrinterReadinessPhp([
             'name' => $name,
             'driver' => $driver,
-            'status' => substr(trim((string) ($item['status'] ?? $item['PrinterStatus'] ?? 'Ready')), 0, 40),
+            'status' => $workOffline ? 'Offline' : $rawSt,
             'isDefault' => !empty($item['isDefault'] ?? $item['Default'] ?? false),
             'source' => 'windows_agent',
             'connectionType' => $expConn !== 'unknown' ? $expConn : $cls['connectionType'],
             'portName' => $portName !== '' ? $portName : null,
             'ipAddress' => $ipArg !== '' ? substr($ipArg, 0, 45) : $cls['ipAddress'],
             'lastSeenAt' => $now,
-        ];
+            'workOffline' => $workOffline,
+        ], true);
         if (count($cleaned) >= 60) {
             break;
         }
@@ -4897,7 +5700,144 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
         }
     }
     saveState($pdo, $state);
-    sendJson(['ok' => true, 'count' => count($cleaned), 'syncedAt' => $now]);
+    $readyCount = count(array_filter($cleaned, static fn($p) => !empty($p['isReady'])));
+    sendJson(['ok' => true, 'count' => count($cleaned), 'readyCount' => $readyCount, 'syncedAt' => $now]);
+}
+
+if ($route === '/api/agent/offline-bundle' && $method === 'GET') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null) {
+        sendJson(['error' => 'Invalid or missing X-Agent-Key'], 401);
+    }
+    streamOfflineWebDistZipPhp();
+}
+
+if ($route === '/api/agent/offline-snapshot' && $method === 'GET') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null) {
+        sendJson(['error' => 'Invalid or missing X-Agent-Key'], 401);
+    }
+    $isMainShop = ($shop['id'] ?? '') === ($state['shops'][0]['id'] ?? '');
+    $role = $isMainShop ? 'super_admin' : 'shop_owner';
+    sendJson(buildAdminOfflineSnapshotPhp($state, $role, $isMainShop ? 'all' : (string) $shop['id']));
+}
+
+if ($route === '/api/agent/offline-sync' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null) {
+        sendJson(['error' => 'Invalid or missing X-Agent-Key'], 401);
+    }
+    $body = getJsonBody();
+    $muts = is_array($body['mutations'] ?? null) ? $body['mutations'] : [];
+    $isMainShop = ($shop['id'] ?? '') === ($state['shops'][0]['id'] ?? '');
+    $sessionLike = ['role' => $isMainShop ? 'super_admin' : 'shop_owner', 'shopId' => $isMainShop ? null : (string) $shop['id']];
+    sendJson(processOfflineMutationsPhp($pdo, $state, $muts, $sessionLike));
+}
+
+if ($route === '/api/agent/automation/pending' && $method === 'GET') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Form automation agent access restricted to Main Admin primary PC only.'], 403);
+    }
+    $tplMap = [];
+    foreach ($state['formAutomationTemplates'] ?? [] as $t) {
+        $tplMap[(string) ($t['id'] ?? '')] = $t;
+    }
+    $activeRuns = [];
+    foreach ($state['formAutomationRuns'] ?? [] as $run) {
+        $st = (string) ($run['status'] ?? '');
+        if (!in_array($st, ['submitted', 'cancelled', 'error', 'idle'], true)) {
+            $activeRuns[] = [
+                'run' => $run,
+                'template' => $tplMap[(string) ($run['templateId'] ?? '')] ?? null,
+            ];
+        }
+    }
+    $inspectReq = $state['formAutomationInspectRequest'] ?? null;
+    sendJson(['runs' => $activeRuns, 'inspectRequest' => $inspectReq, 'serverTime' => gmdate('c')]);
+}
+
+if ($route === '/api/agent/automation/inspect-result' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Form automation inspect restricted to Main Admin primary PC.'], 403);
+    }
+    $body = getJsonBody();
+    $rawFields = is_array($body['fields'] ?? null) ? array_slice($body['fields'], 0, 80) : [];
+    $fields = [];
+    foreach ($rawFields as $f) {
+        if (!is_array($f) || empty($f['selector'])) {
+            continue;
+        }
+        $fields[] = [
+            'tagName' => substr((string) ($f['tagName'] ?? 'input'), 0, 20),
+            'inputType' => substr((string) ($f['inputType'] ?? 'text'), 0, 30),
+            'label' => substr(trim((string) ($f['label'] ?? 'Field')), 0, 100),
+            'selector' => substr(trim((string) ($f['selector'] ?? '')), 0, 160),
+            'nameAttr' => substr((string) ($f['nameAttr'] ?? ''), 0, 80),
+            'idAttr' => substr((string) ($f['idAttr'] ?? ''), 0, 80),
+            'placeholder' => substr((string) ($f['placeholder'] ?? ''), 0, 100),
+            'suggestedSourceKey' => substr((string) ($f['suggestedSourceKey'] ?? 'custom_field'), 0, 60),
+        ];
+    }
+    $state['formAutomationInspectResult'] = [
+        'requestId' => (string) ($body['requestId'] ?? ('insp-' . time())),
+        'pageTitle' => substr((string) ($body['pageTitle'] ?? 'Portal Form'), 0, 160),
+        'pageUrl' => substr((string) ($body['pageUrl'] ?? ''), 0, 300),
+        'scannedAt' => gmdate('c'),
+        'fields' => $fields,
+        'detectedCaptchaSelector' => substr((string) ($body['detectedCaptchaSelector'] ?? ''), 0, 160) ?: null,
+        'detectedSubmitSelector' => substr((string) ($body['detectedSubmitSelector'] ?? ''), 0, 160) ?: null,
+        'detectedFileSelectors' => is_array($body['detectedFileSelectors'] ?? null) ? array_slice($body['detectedFileSelectors'], 0, 10) : [],
+    ];
+    $state['formAutomationInspectRequest'] = null;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'count' => count($fields)]);
+}
+
+if (preg_match('#^/api/agent/automation/([^/]+)/update$#', $route, $m) && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Form automation update restricted to Main Admin primary PC.'], 403);
+    }
+    $body = getJsonBody();
+    $found = -1;
+    foreach ($state['formAutomationRuns'] ?? [] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $found = $idx;
+            break;
+        }
+    }
+    if ($found < 0) {
+        sendJson(['error' => 'Automation run not found.'], 404);
+    }
+    $allowedSt = ['opening_portal', 'filling_login', 'waiting_captcha', 'waiting_otp', 'selecting_service', 'filling_fields', 'staging_documents', 'awaiting_admin_submit_permission', 'submitted', 'error'];
+    $nextSt = trim((string) ($body['status'] ?? ''));
+    if (in_array($nextSt, $allowedSt, true)) {
+        if ($nextSt === 'submitted' && empty($state['formAutomationRuns'][$found]['adminSubmitApproved'])) {
+            sendJson(['error' => 'Final form submission requires explicit Main Admin permission first.'], 403);
+        }
+        $state['formAutomationRuns'][$found]['status'] = $nextSt;
+    }
+    if (!empty($body['statusMessage']) && is_string($body['statusMessage'])) {
+        $state['formAutomationRuns'][$found]['statusMessage'] = substr(trim($body['statusMessage']), 0, 240);
+    }
+    if (isset($body['captchaPreviewBase64']) && is_string($body['captchaPreviewBase64'])) {
+        $state['formAutomationRuns'][$found]['captchaPreviewBase64'] = substr($body['captchaPreviewBase64'], 0, 350000);
+    }
+    if (!empty($body['stagingFolderPath']) && is_string($body['stagingFolderPath'])) {
+        $state['formAutomationRuns'][$found]['stagingFolderPath'] = substr(trim($body['stagingFolderPath']), 0, 220);
+    }
+    $logMsg = substr(trim((string) ($body['logMessage'] ?? '')), 0, 240);
+    if ($logMsg !== '') {
+        $lvl = in_array((string) ($body['logLevel'] ?? ''), ['ok', 'warn', 'error'], true) ? (string) $body['logLevel'] : 'info';
+        $logs = is_array($state['formAutomationRuns'][$found]['logs'] ?? null) ? $state['formAutomationRuns'][$found]['logs'] : [];
+        $logs[] = ['timestamp' => gmdate('c'), 'level' => $lvl, 'message' => $logMsg];
+        $state['formAutomationRuns'][$found]['logs'] = array_slice($logs, -80);
+    }
+    $state['formAutomationRuns'][$found]['updatedAt'] = gmdate('c');
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'run' => $state['formAutomationRuns'][$found]]);
 }
 
 // 18. Admin & Shop Owner Auth Routes
@@ -6368,24 +7308,42 @@ if ($route === '/api/admin/printers/system' && $method === 'GET') {
     $session = requireAdmin();
     $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
     $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
+    $includeOffline = (string) ($_GET['includeOffline'] ?? '') === '1';
+    $pcOnline = isShopPcAgentOnlinePhp($shop);
     $agentPrinters = is_array($shop['reportedPrinters'] ?? null) ? $shop['reportedPrinters'] : [];
     $regPrinters = is_array($shop['registeredPrinters'] ?? null) ? $shop['registeredPrinters'] : [];
     $combined = [];
     foreach ($agentPrinters as $p) {
         if (!empty($p['name'])) {
-            $combined[strtolower((string) $p['name'])] = $p;
+            $combined[strtolower((string) $p['name'])] = evaluatePrinterReadinessPhp($p, $pcOnline);
         }
     }
     foreach ($regPrinters as $p) {
         if (!empty($p['name'])) {
             $k = strtolower((string) $p['name']);
             if (!isset($combined[$k])) {
-                $combined[$k] = $p;
+                $liveIpOk = null;
+                $ip = (string) ($p['ipAddress'] ?? '');
+                $ct = (string) ($p['connectionType'] ?? '');
+                $src = (string) ($p['source'] ?? '');
+                if ($ip !== '' && ($ct === 'lan' || $ct === 'wifi' || $src === 'admin_pc_network') && !preg_match('/^(127\.|0\.|169\.254\.)/', $ip)) {
+                    $pn = (string) ($p['portName'] ?? '');
+                    $mainPt = (strpos($pn, ':631') !== false) ? 631 : 9100;
+                    $liveIpOk = tcpProbePortPhp($ip, $mainPt, 0.5) || tcpProbePortPhp($ip, 631, 0.5) || tcpProbePortPhp($ip, 80, 0.45);
+                }
+                $combined[$k] = evaluatePrinterReadinessPhp($p, $pcOnline, $liveIpOk);
             }
         }
     }
+    $allDetected = array_values($combined);
+    $readyPrinters = array_values(array_filter($allDetected, static fn($p) => !empty($p['isReady'])));
+    $visible = $includeOffline ? $allDetected : $readyPrinters;
     sendJson([
-        'printers' => array_values($combined),
+        'printers' => $visible,
+        'readyCount' => count($readyPrinters),
+        'totalDetectedCount' => count($allDetected),
+        'filteredOutCount' => max(0, count($allDetected) - count($readyPrinters)),
+        'pcAgentOnline' => $pcOnline,
         'osPlatform' => PHP_OS_FAMILY,
         'osPrinterCount' => 0,
         'agentPrinterCount' => count($agentPrinters),
@@ -6654,15 +7612,132 @@ if ($route === '/api/admin/gateways/test' && $method === 'POST') {
 if ($route === '/api/admin/integration-status' && $method === 'GET') {
     requireAdmin();
     $base = getAppBaseUrl();
+    $waOv = $state['platformIntegrations']['messaging']['whatsappCloudOverride'] ?? [];
     sendJson([
-        'whatsappTokenSet' => trim((string) (getenv('WHATSAPP_ACCESS_TOKEN') ?: '')) !== '',
-        'whatsappVerifySet' => trim((string) (getenv('WHATSAPP_VERIFY_TOKEN') ?: '')) !== '',
-        'whatsappPhoneIdSet' => trim((string) (getenv('WHATSAPP_PHONE_NUMBER_ID') ?: '')) !== '',
+        'whatsappTokenSet' => trim((string) (getenv('WHATSAPP_ACCESS_TOKEN') ?: '')) !== '' || (!empty($waOv['enabled']) && !empty($waOv['accessToken'])),
+        'whatsappVerifySet' => trim((string) (getenv('WHATSAPP_VERIFY_TOKEN') ?: '')) !== '' || (!empty($waOv['enabled']) && !empty($waOv['verifyToken'])),
+        'whatsappPhoneIdSet' => trim((string) (getenv('WHATSAPP_PHONE_NUMBER_ID') ?: '')) !== '' || (!empty($waOv['enabled']) && !empty($waOv['phoneNumberId'])),
         'paymentSecretSet' => trim((string) (getenv('PAYMENT_WEBHOOK_SECRET') ?: '')) !== '',
         'adminEnvOverride' => getEnvPasscode() !== '',
         'webhookUrl' => $base . '/api/webhook/whatsapp',
         'paymentWebhookUrl' => $base . '/api/webhook/payment',
     ]);
+}
+
+// 26b. Crash Telemetry & Main Admin Platform Integrations Hub
+if ($route === '/api/telemetry/crash' && $method === 'POST') {
+    if (empty($state['platformIntegrations']['analytics']['crashMonitoringEnabled'])) {
+        sendJson(['ok' => true, 'ignored' => true]);
+    }
+    $body = getJsonBody();
+    $entry = [
+        'id' => uuidv4(),
+        'message' => substr(trim((string) ($body['message'] ?? 'Unknown error')), 0, 320),
+        'source' => substr(trim((string) ($body['source'] ?? 'window')), 0, 80),
+        'stack' => substr(trim((string) ($body['stack'] ?? '')), 0, 800),
+        'url' => substr(trim((string) ($body['url'] ?? '')), 0, 240),
+        'userAgent' => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 180),
+        'timestamp' => gmdate('c'),
+    ];
+    array_unshift($state['crashLogs'], $entry);
+    $state['crashLogs'] = array_slice($state['crashLogs'], 0, 50);
+    dispatchAutomationWebhooksPhp($state, 'crash_reported', [
+        'id' => $entry['id'],
+        'message' => $entry['message'],
+        'source' => $entry['source'],
+        'url' => $entry['url'],
+    ]);
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'id' => $entry['id']]);
+}
+
+if ($route === '/api/admin/platform-integrations' && $method === 'GET') {
+    requireSuperAdmin();
+    sendJson([
+        'integrations' => maskPlatformIntegrationsPhp($state['platformIntegrations'] ?? defaultPlatformIntegrationsPhp()),
+        'crashLogs' => $state['crashLogs'] ?? [],
+        'webhookLogs' => $state['webhookLogs'] ?? [],
+    ]);
+}
+
+if ($route === '/api/admin/platform-integrations' && $method === 'PUT') {
+    requireSuperAdmin();
+    $body = getJsonBody();
+    $state['platformIntegrations'] = mergePlatformIntegrationsPhp($body, $state['platformIntegrations'] ?? null);
+    saveState($pdo, $state);
+    sendJson([
+        'integrations' => maskPlatformIntegrationsPhp($state['platformIntegrations']),
+        'crashLogs' => $state['crashLogs'] ?? [],
+        'webhookLogs' => $state['webhookLogs'] ?? [],
+    ]);
+}
+
+if ($route === '/api/admin/platform-integrations/test-webhook' && $method === 'POST') {
+    requireSuperAdmin();
+    $body = getJsonBody();
+    $target = strtolower(trim((string) ($body['target'] ?? '')));
+    $results = dispatchAutomationWebhooksPhp(
+        $state,
+        'test_ping',
+        [
+            'test' => true,
+            'triggeredBy' => 'main_admin',
+            'message' => 'Live PrintFlow automation & CRM connection test ping.',
+        ],
+        $target !== '' ? $target : null
+    );
+    if (count($results) === 0) {
+        sendJson(['ok' => false, 'error' => 'No valid webhook URL or CRM token configured for the selected target.'], 400);
+    }
+    saveState($pdo, $state);
+    $allOk = true;
+    $msgs = [];
+    foreach ($results as $r) {
+        if (empty($r['ok'])) {
+            $allOk = false;
+        }
+        $msgs[] = ($r['target'] ?? 'target') . ': ' . ($r['message'] ?? '');
+    }
+    sendJson([
+        'ok' => $allOk,
+        'statusCode' => $results[0]['statusCode'] ?? 0,
+        'message' => implode(' | ', $msgs),
+        'webhookLogs' => $state['webhookLogs'] ?? [],
+    ]);
+}
+
+if ($route === '/api/admin/platform-integrations/crash-logs' && $method === 'DELETE') {
+    requireSuperAdmin();
+    $state['crashLogs'] = [];
+    saveState($pdo, $state);
+    sendJson(['ok' => true]);
+}
+
+if ($route === '/api/admin/platform-integrations/backup' && $method === 'GET') {
+    requireSuperAdmin();
+    $maskedShops = array_map(static function ($s) {
+        unset($s['ownerAuth']);
+        $s['settings'] = maskSettingsForAdmin($s['settings']);
+        return $s;
+    }, $state['shops']);
+    $snapshot = [
+        'exportedAt' => gmdate('c'),
+        'version' => 'printflow-backup-v1',
+        'shops' => $maskedShops,
+        'services' => $state['services'],
+        'serviceRequests' => $state['serviceRequests'],
+        'jobs' => $state['jobs'],
+        'announcements' => $state['announcements'],
+        'loyaltyAccounts' => $state['loyaltyAccounts'],
+        'platformSettings' => $state['platformSettings'],
+        'commissionPayouts' => $state['commissionPayouts'],
+        'platformIntegrations' => maskPlatformIntegrationsPhp($state['platformIntegrations'] ?? defaultPlatformIntegrationsPhp()),
+    ];
+    $stamp = gmdate('Y-m-d');
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: attachment; filename="PrintFlow-Platform-Backup-' . $stamp . '.json"');
+    echo json_encode($snapshot, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    exit;
 }
 
 // 27. Download Windows Client (.ps1 or 1-click pickup .cmd)
@@ -6673,14 +7748,20 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
     $baseUrl = resolveClientServerUrl((string) ($_GET['serverUrl'] ?? ''), getAppBaseUrl());
     $mode = (string) ($_GET['mode'] ?? 'installer');
 
+    if ($mode === 'offline-web-zip') {
+        streamOfflineWebDistZipPhp();
+    }
+
     if ($mode === 'pickup-cmd') {
         $safeServer = str_replace('%', '%%', sanitizePsLiteral($baseUrl));
         $safeKey = str_replace('%', '%%', sanitizePsLiteral((string) $shop['agentKey']));
         $safeName = str_replace('%', '', sanitizePsLiteral((string) $shop['settings']['shopName']));
         $psInline = '$pm=@{}; Get-PrinterPort -EA SilentlyContinue | % { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; '
+            . '$wm=@{}; Get-CimInstance Win32_Printer -EA SilentlyContinue | % { if($_.Name){ $wm[$_.Name]=$_ } }; '
             . '$list=@(Get-Printer | Select Name,DriverName,PrinterStatus,Default,PortName | % { '
             . '$pn=[string]$_.PortName; $ip=if($pn -and $pm.ContainsKey($pn)){[string]$pm[$pn]}else{\'\'}; '
             . 'if(-not $ip -and $pn -match \'(\\d{1,3}(?:\\.\\d{1,3}){3})\'){ $ip=$Matches[1] }; '
+            . '$w=$wm[$_.Name]; $wo=if($w){[bool]$w.WorkOffline}else{$false}; $ws=if($w -and $w.PrinterStatus){[int]$w.PrinterStatus}else{3}; '
             . '$ct=\'unknown\'; '
             . 'if($pn -match \'^USB\\d*|^DOT4|USBPRINT\'){$ct=\'usb\'} '
             . 'elseif($pn -match \'^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|wifi|wlan|ipp\'){$ct=\'wifi\'} '
@@ -6688,10 +7769,12 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
             . 'elseif($pn -match \'^BTH|Bluetooth\'){$ct=\'bluetooth\'} '
             . 'elseif($pn -match \'^\\\\\\\\\'){$ct=\'shared\'} '
             . 'elseif($pn -match \'PORTPROMPT|FILE:|NUL:\' -or $_.DriverName -match \'PDF|XPS|OneNote|Fax\'){$ct=\'virtual\'}; '
-            . '@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip} }); '
+            . '$st=[string]$_.PrinterStatus; $off=($wo -or $ws -eq 7 -or $st -match \'Offline|Error|Stopped|Paused\'); '
+            . '@{name=$_.Name;driver=$_.DriverName;status=if($off){\'Offline\'}else{$st};isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip;workOffline=$off;isOnline=(-not $off);isReady=((-not $off) -and $ct -ne \'virtual\')} }); '
+            . '$rc=($list | Where-Object { $_.isReady }).Count; '
             . '$body=@{pcName=$env:COMPUTERNAME;printers=$list}|ConvertTo-Json -Depth 4; '
             . "Invoke-RestMethod -Uri '{$safeServer}/api/agent/printers' -Headers @{'X-Agent-Key'='{$safeKey}'} -Method Post -ContentType 'application/json' -Body \$body -TimeoutSec 15 | Out-Null; "
-            . "Write-Host ('SUCCESS! Picked up ' + \$list.Count + ' printer(s) (USB/Wi-Fi/LAN) to {$safeName}.') -ForegroundColor Green";
+            . "Write-Host ('SUCCESS! Picked up ' + \$rc + ' Ready printer(s) (of ' + \$list.Count + ' total) to {$safeName}.') -ForegroundColor Green";
         $cmdBody = "@echo off\r\ntitle PrintFlow Printer Pickup - {$safeName}\r\n"
             . "echo Detecting all USB, Wi-Fi, LAN, Bluetooth and Shared printers on this Admin PC...\r\n"
             . 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "' . str_replace('"', '\\"', $psInline) . "\"\r\n"
@@ -7044,6 +8127,16 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
     refreshServiceRequestUpiPhp($reqItem, $shop['settings']);
     array_unshift($state['serviceRequests'], $reqItem);
     linkCustomerPhoneToShopPhp($state, $phoneKey, (string) $shop['id']);
+    dispatchAutomationWebhooksPhp($state, 'service_request_submitted', [
+        'requestId' => $reqItem['id'],
+        'requestCode' => $reqItem['requestCode'],
+        'serviceTitle' => $reqItem['serviceTitle'],
+        'shopId' => $reqItem['shopId'],
+        'shopName' => $reqItem['shopName'],
+        'customerName' => $reqItem['customerName'],
+        'customerPhone' => maskPhone($reqItem['customerPhone']),
+        'quotedAmount' => $reqItem['quotedAmount'],
+    ]);
     saveState($pdo, $state);
     sendJson(['request' => $reqItem], 201);
 }
@@ -7807,6 +8900,593 @@ if (preg_match('#^/api/admin/announcements/([^/]+)$#', $route, $m) && $method ==
         }
     }
     sendJson(['error' => 'Announcement not found.'], 404);
+}
+
+// 31. Offline + Online Bidirectional Sync Engine & Main-Admin Form Automation APIs
+function processOfflineMutationsPhp(?PDO $pdo, array &$state, array $mutations, array $session): array
+{
+    $appliedIds = [];
+    $errors = [];
+    $processed = is_array($state['processedMutationIds'] ?? null) ? $state['processedMutationIds'] : [];
+    $processedSet = array_flip($processed);
+
+    foreach (array_slice($mutations, 0, 100) as $mut) {
+        if (!is_array($mut)) {
+            continue;
+        }
+        $mutId = substr(trim((string) ($mut['mutationId'] ?? '')), 0, 80);
+        if ($mutId === '') {
+            continue;
+        }
+        if (isset($processedSet[$mutId])) {
+            $appliedIds[] = $mutId;
+            continue;
+        }
+        $targetShopId = (string) ($mut['shopId'] ?? ($session['shopId'] ?? ($state['shops'][0]['id'] ?? '')));
+        if (($session['role'] ?? '') === 'shop_owner' && $targetShopId !== ($session['shopId'] ?? '')) {
+            $errors[] = ['mutationId' => $mutId, 'error' => 'Unauthorized shop scope.'];
+            continue;
+        }
+        $shopIdx = -1;
+        foreach ($state['shops'] as $idx => $s) {
+            if (($s['id'] ?? '') === $targetShopId) {
+                $shopIdx = $idx;
+                break;
+            }
+        }
+        if ($shopIdx < 0) {
+            $errors[] = ['mutationId' => $mutId, 'error' => 'Target shop not found.'];
+            continue;
+        }
+
+        $type = (string) ($mut['type'] ?? '');
+        $p = is_array($mut['payload'] ?? null) ? $mut['payload'] : [];
+
+        try {
+            if ($type === 'update_settings') {
+                if (!empty($p['shopName']) && is_string($p['shopName'])) {
+                    $state['shops'][$shopIdx]['settings']['shopName'] = substr(trim($p['shopName']), 0, 80);
+                }
+                if (isset($p['shopTagline']) && is_string($p['shopTagline'])) {
+                    $state['shops'][$shopIdx]['settings']['shopTagline'] = substr(trim($p['shopTagline']), 0, 140);
+                }
+                if (isset($p['shopAddress']) && is_string($p['shopAddress'])) {
+                    $state['shops'][$shopIdx]['settings']['shopAddress'] = substr(trim($p['shopAddress']), 0, 180);
+                }
+                if (is_array($p['pricing'] ?? null)) {
+                    $state['shops'][$shopIdx]['settings']['pricing'] = array_merge($state['shops'][$shopIdx]['settings']['pricing'], $p['pricing']);
+                }
+                if (is_array($p['printers'] ?? null)) {
+                    foreach (['bwPrinterName', 'colorPrinterName', 'photoPrinterName'] as $pk) {
+                        if (isset($p['printers'][$pk]) && is_string($p['printers'][$pk])) {
+                            $state['shops'][$shopIdx]['settings']['printers'][$pk] = substr($p['printers'][$pk], 0, 120);
+                        }
+                    }
+                    if (isset($p['printers']['paperTrayRemaining'])) {
+                        $state['shops'][$shopIdx]['settings']['printers']['paperTrayRemaining'] = max(0, (int) $p['printers']['paperTrayRemaining']);
+                    }
+                }
+            } elseif ($type === 'job_action') {
+                $jobId = (string) ($p['jobId'] ?? '');
+                $jIdx = -1;
+                foreach ($state['jobs'] as $idx => $j) {
+                    if (($j['id'] ?? '') === $jobId) {
+                        $jIdx = $idx;
+                        break;
+                    }
+                }
+                if ($jIdx < 0 || (($session['role'] ?? '') === 'shop_owner' && ($state['jobs'][$jIdx]['shopId'] ?? '') !== ($session['shopId'] ?? ''))) {
+                    throw new RuntimeException('Job not found or access denied.');
+                }
+                $act = (string) ($p['action'] ?? '');
+                if ($act === 'mark_paid') {
+                    $state['jobs'][$jIdx]['paymentStatus'] = 'paid';
+                    $state['jobs'][$jIdx]['paymentMethod'] = 'cash_counter';
+                    $state['jobs'][$jIdx]['paidAt'] = $state['jobs'][$jIdx]['paidAt'] ?? ($mut['createdAt'] ?? gmdate('c'));
+                    applyJobCommissionPhp($state['jobs'][$jIdx], $state['shops'][$shopIdx]);
+                    awardLoyaltyPointsForJob($state, $state['jobs'][$jIdx]);
+                } elseif ($act === 'mark_completed' || ($act === 'set_status' && ($p['status'] ?? '') === 'completed')) {
+                    $state['jobs'][$jIdx]['printStatus'] = 'completed';
+                    $state['jobs'][$jIdx]['printedAt'] = $state['jobs'][$jIdx]['printedAt'] ?? ($mut['createdAt'] ?? gmdate('c'));
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'printed_by_pc';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = substr((string) ($p['message'] ?? 'Printed offline on Counter PC Software'), 0, 220);
+                    awardLoyaltyPointsForJob($state, $state['jobs'][$jIdx]);
+                } elseif ($act === 'cancel') {
+                    $state['jobs'][$jIdx]['printStatus'] = 'cancelled';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'Cancelled offline';
+                }
+            } elseif ($type === 'upsert_service') {
+                $svcId = trim((string) ($p['id'] ?? ''));
+                $title = substr(trim((string) ($p['title'] ?? '')), 0, 80);
+                if ($title === '') {
+                    throw new RuntimeException('Service title required.');
+                }
+                $foundSvc = -1;
+                if ($svcId !== '') {
+                    foreach ($state['services'] as $idx => $sv) {
+                        if (($sv['id'] ?? '') === $svcId && ($sv['shopId'] ?? '') === $targetShopId) {
+                            $foundSvc = $idx;
+                            break;
+                        }
+                    }
+                }
+                if ($foundSvc >= 0) {
+                    $state['services'][$foundSvc]['title'] = $title;
+                    if (isset($p['titleHi']) && is_string($p['titleHi'])) {
+                        $state['services'][$foundSvc]['titleHi'] = substr($p['titleHi'], 0, 80);
+                    }
+                    if (isset($p['description']) && is_string($p['description'])) {
+                        $state['services'][$foundSvc]['description'] = substr($p['description'], 0, 240);
+                    }
+                    if (isset($p['basePrice'])) {
+                        $state['services'][$foundSvc]['basePrice'] = max(0, (float) $p['basePrice']);
+                    }
+                    if (isset($p['serviceFeeFlat'])) {
+                        $state['services'][$foundSvc]['serviceFeeFlat'] = max(0, (float) $p['serviceFeeFlat']);
+                    }
+                    if (isset($p['serviceFeePercent'])) {
+                        $state['services'][$foundSvc]['serviceFeePercent'] = max(0, (float) $p['serviceFeePercent']);
+                    }
+                    if (isset($p['active'])) {
+                        $state['services'][$foundSvc]['active'] = (bool) $p['active'];
+                    }
+                    if (is_array($p['fields'] ?? null)) {
+                        $state['services'][$foundSvc]['fields'] = sanitizeServiceFieldsPhp($p['fields']);
+                    }
+                    $state['services'][$foundSvc]['updatedAt'] = gmdate('c');
+                } else {
+                    $fields = sanitizeServiceFieldsPhp($p['fields'] ?? []);
+                    $state['services'][] = [
+                        'id' => $svcId !== '' ? $svcId : ('svc-' . $targetShopId . '-' . substr(uuidv4(), 0, 8)),
+                        'shopId' => $targetShopId,
+                        'code' => substr(preg_replace('/[^A-Z0-9]/', '', strtoupper((string) ($p['code'] ?? $title))) ?: 'SVC', 0, 10),
+                        'title' => $title,
+                        'category' => substr((string) ($p['category'] ?? 'Custom Service'), 0, 40),
+                        'description' => substr((string) ($p['description'] ?? ''), 0, 240),
+                        'pricingMode' => in_array((string) ($p['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee'], true) ? (string) $p['pricingMode'] : 'quote_later',
+                        'basePrice' => max(0, (float) ($p['basePrice'] ?? 0)),
+                        'serviceFeeFlat' => max(0, (float) ($p['serviceFeeFlat'] ?? 0)),
+                        'serviceFeePercent' => max(0, (float) ($p['serviceFeePercent'] ?? 0)),
+                        'active' => ($p['active'] ?? true) !== false,
+                        'fields' => count($fields) > 0 ? $fields : [['id' => 'notes', 'label' => 'Details', 'type' => 'text', 'required' => false]],
+                        'createdAt' => (string) ($mut['createdAt'] ?? gmdate('c')),
+                        'updatedAt' => gmdate('c'),
+                    ];
+                }
+            } elseif ($type === 'delete_service') {
+                $state['services'] = array_values(array_filter($state['services'], static fn($s) => !((($s['id'] ?? '') === (string) ($p['id'] ?? '')) && (($s['shopId'] ?? '') === $targetShopId))));
+            } elseif ($type === 'upsert_announcement') {
+                $text = substr(trim((string) ($p['text'] ?? '')), 0, 220);
+                if ($text === '') {
+                    throw new RuntimeException('Announcement text required.');
+                }
+                $annScope = (($session['role'] ?? '') === 'super_admin' && ($p['scope'] ?? '') === 'global') ? 'global' : 'shop';
+                array_unshift($state['announcements'], [
+                    'id' => (string) ($p['id'] ?? ('ann-' . substr(uuidv4(), 0, 8))),
+                    'shopId' => $annScope === 'global' ? 'global' : $targetShopId,
+                    'scope' => $annScope,
+                    'text' => $text,
+                    'tone' => in_array((string) ($p['tone'] ?? ''), ['urgent', 'offer'], true) ? (string) $p['tone'] : 'info',
+                    'active' => ($p['active'] ?? true) !== false,
+                    'createdAt' => (string) ($mut['createdAt'] ?? gmdate('c')),
+                ]);
+            } elseif ($type === 'delete_announcement') {
+                $annId = (string) ($p['id'] ?? '');
+                $state['announcements'] = array_values(array_filter($state['announcements'], static function ($a) use ($annId, $session, $targetShopId) {
+                    if (($a['id'] ?? '') !== $annId) {
+                        return true;
+                    }
+                    return !(($session['role'] ?? '') === 'super_admin' || (($a['scope'] ?? '') !== 'global' && ($a['shopId'] ?? '') === $targetShopId));
+                }));
+            } elseif ($type === 'counter_print_job') {
+                $now = (string) ($mut['createdAt'] ?? gmdate('c'));
+                $job = [
+                    'id' => (string) ($p['id'] ?? uuidv4()),
+                    'shopId' => $targetShopId,
+                    'shopName' => (string) ($state['shops'][$shopIdx]['settings']['shopName'] ?? 'PrintFlow Shop'),
+                    'code' => substr((string) ($p['code'] ?? ('OFF-' . random_int(1000, 9999))), 0, 20),
+                    'pin' => (string) ($p['pin'] ?? '0000'),
+                    'source' => 'web_upload',
+                    'customerName' => substr((string) ($p['customerName'] ?? 'Offline Counter Print'), 0, 80),
+                    'customerPhone' => substr((string) ($p['customerPhone'] ?? '0000000000'), 0, 15),
+                    'originalFilename' => substr((string) ($p['originalFilename'] ?? 'Offline-Document.pdf'), 0, 140),
+                    'storedFilename' => (string) ($p['storedFilename'] ?? ''),
+                    'mimeType' => (string) ($p['mimeType'] ?? 'application/pdf'),
+                    'fileExtension' => (string) ($p['fileExtension'] ?? '.pdf'),
+                    'fileSizeBytes' => (int) ($p['fileSizeBytes'] ?? 0),
+                    'detectedPages' => max(1, (int) ($p['detectedPages'] ?? 1)),
+                    'printablePages' => max(1, (int) ($p['printablePages'] ?? 1)),
+                    'options' => [
+                        'colorMode' => ($p['colorMode'] ?? '') === 'color' ? 'color' : 'bw',
+                        'paperSize' => (string) ($p['paperSize'] ?? 'A4'),
+                        'paperType' => (string) ($p['paperType'] ?? 'normal'),
+                        'sides' => ($p['sides'] ?? '') === 'double' ? 'double' : 'single',
+                        'copies' => max(1, (int) ($p['copies'] ?? 1)),
+                        'pageRange' => (string) ($p['pageRange'] ?? 'all'),
+                        'orientation' => 'auto',
+                    ],
+                    'pricingBreakdown' => [
+                        'unitRate' => (float) ($p['unitRate'] ?? 0),
+                        'multiplier' => 1,
+                        'duplexDiscount' => 0,
+                        'subtotal' => (float) ($p['totalAmount'] ?? 0),
+                        'totalAmount' => (float) ($p['totalAmount'] ?? 0),
+                        'currency' => 'INR',
+                    ],
+                    'paymentStatus' => 'paid',
+                    'paymentMethod' => 'admin_free',
+                    'printStatus' => 'completed',
+                    'assignedPrinter' => (string) ($p['assignedPrinter'] ?? $state['shops'][$shopIdx]['settings']['printers']['bwPrinterName'] ?? 'Local Printer'),
+                    'dispatchStage' => 'printed_by_pc',
+                    'dispatchMessage' => 'Printed offline via Counter PC Software & synced',
+                    'upiUri' => '',
+                    'createdAt' => $now,
+                    'paidAt' => $now,
+                    'printedAt' => $now,
+                ];
+                applyJobCommissionPhp($job, $state['shops'][$shopIdx]);
+                array_unshift($state['jobs'], $job);
+            }
+
+            $processedSet[$mutId] = true;
+            $processed[] = $mutId;
+            $appliedIds[] = $mutId;
+        } catch (Throwable $ex) {
+            $errors[] = ['mutationId' => $mutId, 'error' => $ex->getMessage()];
+        }
+    }
+
+    $state['processedMutationIds'] = array_slice($processed, -300);
+    saveState($pdo, $state);
+    $scope = (($session['role'] ?? '') === 'super_admin') ? 'all' : (string) ($session['shopId'] ?? $state['shops'][0]['id']);
+    return [
+        'ok' => count($errors) === 0,
+        'appliedIds' => $appliedIds,
+        'errors' => $errors,
+        'snapshot' => buildAdminOfflineSnapshotPhp($state, (string) ($session['role'] ?? 'shop_owner'), $scope),
+    ];
+}
+
+if ($route === '/api/admin/offline-snapshot' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    sendJson(buildAdminOfflineSnapshotPhp($state, (string) $session['role'], $effectiveScope));
+}
+
+if ($route === '/api/admin/offline-sync' && $method === 'POST') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $muts = is_array($body['mutations'] ?? null) ? $body['mutations'] : [];
+    sendJson(processOfflineMutationsPhp($pdo, $state, $muts, $session));
+}
+
+if ($route === '/api/admin/form-automation' && $method === 'GET') {
+    requireSuperAdmin();
+    $templates = array_map('maskAutomationTemplatePhp', $state['formAutomationTemplates'] ?? defaultFormAutomationTemplatesPhp());
+    $customerHintsMap = [];
+    foreach ($state['customerAccounts'] ?? [] as $acc) {
+        $ph = (string) ($acc['phone'] ?? '');
+        if ($ph === '') continue;
+        $customerHintsMap[$ph] = [
+            'name' => (string) ($acc['name'] ?? ''),
+            'phone' => $ph,
+            'fields' => ['customerName' => (string) ($acc['name'] ?? ''), 'customerPhone' => $ph],
+        ];
+    }
+    foreach ($state['serviceRequests'] ?? [] as $sr) {
+        $ph = (string) ($sr['customerPhone'] ?? '');
+        if ($ph === '') continue;
+        if (!isset($customerHintsMap[$ph])) {
+            $customerHintsMap[$ph] = [
+                'name' => (string) ($sr['customerName'] ?? ''),
+                'phone' => $ph,
+                'fields' => ['customerName' => (string) ($sr['customerName'] ?? ''), 'customerPhone' => $ph],
+            ];
+        }
+        foreach ($sr['formValues'] ?? [] as $fk => $fv) {
+            if (is_string($fv) && trim($fv) !== '' && empty($customerHintsMap[$ph]['fields'][$fk])) {
+                $customerHintsMap[$ph]['fields'][$fk] = trim($fv);
+            }
+        }
+    }
+    sendJson([
+        'templates' => $templates,
+        'runs' => array_slice($state['formAutomationRuns'] ?? [], 0, 30),
+        'serviceRequests' => array_slice($state['serviceRequests'] ?? [], 0, 80),
+        'customerHints' => array_values(array_slice($customerHintsMap, 0, 120)),
+        'primaryShopAgentOnline' => isShopPcAgentOnlinePhp($state['shops'][0]),
+        'primaryShopName' => (string) ($state['shops'][0]['settings']['shopName'] ?? 'Main Shop'),
+        'latestPresetVersion' => 2,
+        'upgradableCount' => 0,
+        'inspectPending' => $state['formAutomationInspectRequest'] ?? null,
+        'inspectResult' => $state['formAutomationInspectResult'] ?? null,
+    ]);
+}
+
+if ($route === '/api/admin/form-automation/upgrade-presets' && $method === 'POST') {
+    requireSuperAdmin();
+    $cur = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
+    $state['formAutomationTemplates'] = $cur;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'addedCount' => 0, 'upgradedCount' => 0, 'templates' => array_map('maskAutomationTemplatePhp', $cur)]);
+}
+
+if ($route === '/api/admin/form-automation/import' && $method === 'POST') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $incoming = is_array($b['templates'] ?? null) ? $b['templates'] : [];
+    if (count($incoming) === 0) {
+        sendJson(['error' => 'Provide a non-empty templates array to import.'], 400);
+    }
+    $list = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
+    $importedCount = 0;
+    $now = gmdate('c');
+    foreach (array_slice($incoming, 0, 30) as $raw) {
+        if (!is_array($raw) || empty($raw['name']) || empty($raw['portalUrl'])) continue;
+        $pUrl = substr(trim((string) $raw['portalUrl']), 0, 300);
+        if (!isSafeExternalHttpUrlPhp($pUrl)) continue;
+        $entry = $raw;
+        $entry['id'] = (string) ($raw['id'] ?? ('auto-' . substr(uuidv4(), 0, 8)));
+        $entry['portalUsername'] = '';
+        $entry['portalPassword'] = '';
+        $entry['updatedAt'] = $now;
+        array_unshift($list, $entry);
+        $importedCount++;
+    }
+    $state['formAutomationTemplates'] = $list;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'importedCount' => $importedCount, 'templates' => array_map('maskAutomationTemplatePhp', $list)]);
+}
+
+if ($route === '/api/admin/form-automation/inspect' && $method === 'POST') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $rawUrl = trim((string) ($b['targetUrl'] ?? ''));
+    $req = ['requestId' => 'insp-' . substr(uuidv4(), 0, 8), 'requestedAt' => gmdate('c')];
+    if ($rawUrl !== '' && isSafeExternalHttpUrlPhp($rawUrl)) {
+        $req['targetUrl'] = $rawUrl;
+    }
+    $state['formAutomationInspectRequest'] = $req;
+    $state['formAutomationInspectResult'] = null;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'inspectPending' => $req]);
+}
+
+if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $name = substr(trim((string) ($b['name'] ?? '')), 0, 100);
+    $portalUrl = substr(trim((string) ($b['portalUrl'] ?? '')), 0, 300);
+    $loginUrl = substr(trim((string) ($b['loginUrl'] ?? $portalUrl)), 0, 300);
+    if ($name === '' || $portalUrl === '') {
+        sendJson(['error' => 'Template name and valid https/http portalUrl are required.'], 400);
+    }
+    if (!isSafeExternalHttpUrlPhp($portalUrl) || !isSafeExternalHttpUrlPhp($loginUrl)) {
+        sendJson(['error' => 'Portal/Login URL must be a valid external http:// or https:// address.'], 400);
+    }
+    $list = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
+    $existingIdx = -1;
+    if (!empty($b['id'])) {
+        foreach ($list as $idx => $t) {
+            if (($t['id'] ?? '') === (string) $b['id']) {
+                $existingIdx = $idx;
+                break;
+            }
+        }
+    }
+    $existing = $existingIdx >= 0 ? $list[$existingIdx] : null;
+    $now = gmdate('c');
+    $mappings = [];
+    if (is_array($b['fieldMappings'] ?? null)) {
+        foreach (array_slice($b['fieldMappings'], 0, 35) as $idx => $m) {
+            if (!is_array($m)) {
+                continue;
+            }
+            $lbl = substr(trim((string) ($m['portalLabel'] ?? '')), 0, 80);
+            $sel = substr(trim((string) ($m['portalSelector'] ?? '')), 0, 140);
+            if ($lbl === '' || $sel === '') {
+                continue;
+            }
+            $mappings[] = [
+                'id' => substr((string) ($m['id'] ?? ('fm-' . ($idx + 1))), 0, 40),
+                'portalLabel' => $lbl,
+                'portalSelector' => $sel,
+                'sourceType' => in_array((string) ($m['sourceType'] ?? ''), ['customer_profile', 'static'], true) ? (string) $m['sourceType'] : 'service_field',
+                'sourceKey' => substr(trim((string) ($m['sourceKey'] ?? '')), 0, 60),
+                'language' => in_array((string) ($m['language'] ?? ''), ['hi', 'en'], true) ? (string) $m['language'] : 'both',
+                'fieldType' => (string) ($m['fieldType'] ?? 'text'),
+                'placeholderHint' => substr(trim((string) ($m['placeholderHint'] ?? '')), 0, 80),
+                'staticValue' => substr(trim((string) ($m['staticValue'] ?? '')), 0, 140),
+            ];
+        }
+    } elseif ($existing !== null) {
+        $mappings = $existing['fieldMappings'] ?? [];
+    }
+
+    $entry = [
+        'id' => $existing ? (string) $existing['id'] : ('auto-' . substr(uuidv4(), 0, 8)),
+        'presetKey' => (string) ($b['presetKey'] ?? ($existing['presetKey'] ?? '')),
+        'version' => (int) ($b['version'] ?? ($existing['version'] ?? 2)),
+        'name' => $name,
+        'nameHi' => !empty($b['nameHi']) ? substr(trim((string) $b['nameHi']), 0, 100) : ($existing['nameHi'] ?? null),
+        'category' => substr(trim((string) ($b['category'] ?? 'Government / CSC Portal')), 0, 60),
+        'portalType' => (string) ($b['portalType'] ?? ($existing['portalType'] ?? 'custom')),
+        'authMode' => in_array((string) ($b['authMode'] ?? ''), ['direct_form', 'otp_only', 'login_captcha_otp'], true) ? (string) $b['authMode'] : ($existing['authMode'] ?? 'login_captcha_otp'),
+        'portalUrl' => $portalUrl,
+        'loginUrl' => $loginUrl,
+        'usernameSelector' => substr(trim((string) ($b['usernameSelector'] ?? 'input[name*="user"], input[id*="user"]')), 0, 160),
+        'passwordSelector' => substr(trim((string) ($b['passwordSelector'] ?? 'input[type="password"]')), 0, 160),
+        'captchaSelector' => substr(trim((string) ($b['captchaSelector'] ?? 'img[src*="captcha" i]')), 0, 160),
+        'loginSubmitSelector' => substr(trim((string) ($b['loginSubmitSelector'] ?? 'button[type="submit"], input[type="submit"]')), 0, 160),
+        'otpPromptKeywords' => is_array($b['otpPromptKeywords'] ?? null)
+            ? array_values(array_filter(array_map(static fn($x) => substr(trim((string) $x), 0, 40), $b['otpPromptKeywords'])))
+            : ($existing['otpPromptKeywords'] ?? ['otp', 'verification code', 'ओटीपी']),
+        'serviceSelectKeywords' => is_array($b['serviceSelectKeywords'] ?? null)
+            ? array_values(array_filter(array_map(static fn($x) => substr(trim((string) $x), 0, 60), $b['serviceSelectKeywords'])))
+            : ($existing['serviceSelectKeywords'] ?? [$name]),
+        'selfDeclarationUploadSelector' => substr(trim((string) ($b['selfDeclarationUploadSelector'] ?? ($existing['selfDeclarationUploadSelector'] ?? 'input[type="file"]'))), 0, 160),
+        'submitButtonSelector' => substr(trim((string) ($b['submitButtonSelector'] ?? 'button[type="submit"], input[type="submit"]')), 0, 160),
+        'portalUsername' => substr(trim((string) ($b['portalUsername'] ?? ($existing['portalUsername'] ?? ''))), 0, 120),
+        'portalPassword' => resolveSecretValue($b['portalPassword'] ?? null, (string) ($existing['portalPassword'] ?? '')),
+        'selfDocTitle' => substr(trim((string) ($b['selfDocTitle'] ?? ($existing['selfDocTitle'] ?? 'स्वप्रमाणित घोषणा पत्र (Self Declaration)'))), 0, 140),
+        'selfDocBodyTemplate' => substr(trim((string) ($b['selfDocBodyTemplate'] ?? ($existing['selfDocBodyTemplate'] ?? ''))), 0, 1200),
+        'fieldMappings' => $mappings,
+        'active' => ($b['active'] ?? true) !== false,
+        'createdAt' => (string) ($existing['createdAt'] ?? $now),
+        'updatedAt' => $now,
+    ];
+    if ($existingIdx >= 0) {
+        $list[$existingIdx] = $entry;
+    } else {
+        array_unshift($list, $entry);
+    }
+    $state['formAutomationTemplates'] = $list;
+    saveState($pdo, $state);
+    sendJson(['template' => maskAutomationTemplatePhp($entry)]);
+}
+
+if (preg_match('#^/api/admin/form-automation/templates/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    requireSuperAdmin();
+    $list = $state['formAutomationTemplates'] ?? [];
+    $filtered = array_values(array_filter($list, static fn($t) => ($t['id'] ?? '') !== $m[1]));
+    if (count($filtered) === count($list)) {
+        sendJson(['error' => 'Automation template not found.'], 404);
+    }
+    $state['formAutomationTemplates'] = $filtered;
+    saveState($pdo, $state);
+    sendJson(['ok' => true]);
+}
+
+if ($route === '/api/admin/form-automation/runs' && $method === 'POST') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $tpl = null;
+    foreach ($state['formAutomationTemplates'] ?? defaultFormAutomationTemplatesPhp() as $t) {
+        if (($t['id'] ?? '') === (string) ($b['templateId'] ?? '')) {
+            $tpl = $t;
+            break;
+        }
+    }
+    if ($tpl === null) {
+        sendJson(['error' => 'Select a valid portal automation template.'], 400);
+    }
+    if (!isSafeExternalHttpUrlPhp((string) $tpl['portalUrl'])) {
+        sendJson(['error' => 'Template portal URL is invalid.'], 400);
+    }
+    $sr = null;
+    if (!empty($b['serviceRequestId'])) {
+        foreach ($state['serviceRequests'] ?? [] as $r) {
+            if (($r['id'] ?? '') === (string) $b['serviceRequestId']) {
+                $sr = $r;
+                break;
+            }
+        }
+    }
+    $preparedData = [];
+    if (is_array($b['preparedData'] ?? null)) {
+        foreach (array_slice($b['preparedData'], 0, 40, true) as $k => $v) {
+            $preparedData[substr((string) $k, 0, 60)] = substr(trim((string) $v), 0, 500);
+        }
+    }
+    if ($sr !== null) {
+        if (empty($preparedData['customerName'])) {
+            $preparedData['customerName'] = (string) ($sr['customerName'] ?? '');
+        }
+        if (empty($preparedData['customerPhone'])) {
+            $preparedData['customerPhone'] = (string) ($sr['customerPhone'] ?? '');
+        }
+        foreach (($sr['formValues'] ?? []) as $fk => $fv) {
+            if (empty($preparedData[$fk]) && is_string($fv)) {
+                $preparedData[$fk] = substr($fv, 0, 500);
+            }
+        }
+    }
+    $now = gmdate('c');
+    $run = [
+        'id' => 'arun-' . substr(uuidv4(), 0, 8),
+        'runCode' => 'FA-' . random_int(1000, 9999),
+        'templateId' => (string) $tpl['id'],
+        'templateName' => (string) $tpl['name'],
+        'portalUrl' => (string) $tpl['portalUrl'],
+        'customerName' => substr(trim((string) ($b['customerName'] ?? $preparedData['customerName'] ?? 'Customer')), 0, 80),
+        'customerPhone' => substr(trim((string) ($b['customerPhone'] ?? $preparedData['customerPhone'] ?? '')), 0, 15),
+        'languageMode' => in_array((string) ($b['languageMode'] ?? ''), ['hi', 'en'], true) ? (string) $b['languageMode'] : 'both',
+        'status' => 'queued_for_pc',
+        'statusMessage' => 'Queued for Main Admin Windows PC Software — waiting to open portal browser...',
+        'preparedData' => $preparedData,
+        'adminSubmitApproved' => false,
+        'createdAt' => $now,
+        'updatedAt' => $now,
+        'logs' => [
+            ['timestamp' => $now, 'level' => 'info', 'message' => 'Automation run created by Main Admin for ' . $tpl['name']],
+        ],
+    ];
+    if ($sr !== null) {
+        $run['serviceRequestId'] = $sr['id'];
+        $run['requestCode'] = $sr['requestCode'];
+    }
+    if (!empty($b['generatedDocName']) && is_string($b['generatedDocName'])) {
+        $run['generatedDocName'] = substr(trim($b['generatedDocName']), 0, 120);
+    }
+    if (!empty($b['generatedDocBase64']) && is_string($b['generatedDocBase64']) && strlen($b['generatedDocBase64']) < 2500000) {
+        $run['generatedDocBase64'] = $b['generatedDocBase64'];
+    }
+    $runs = is_array($state['formAutomationRuns'] ?? null) ? $state['formAutomationRuns'] : [];
+    array_unshift($runs, $run);
+    $state['formAutomationRuns'] = array_slice($runs, 0, 40);
+    saveState($pdo, $state);
+    sendJson(['run' => $run], 201);
+}
+
+if (preg_match('#^/api/admin/form-automation/runs/([^/]+)/action$#', $route, $m) && $method === 'POST') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $action = trim((string) ($b['action'] ?? ''));
+    $found = -1;
+    foreach ($state['formAutomationRuns'] ?? [] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $found = $idx;
+            break;
+        }
+    }
+    if ($found < 0) {
+        sendJson(['error' => 'Automation run not found.'], 404);
+    }
+    $now = gmdate('c');
+    $logs = is_array($state['formAutomationRuns'][$found]['logs'] ?? null) ? $state['formAutomationRuns'][$found]['logs'] : [];
+    if ($action === 'submit_captcha') {
+        $code = substr(trim((string) ($b['captchaInput'] ?? '')), 0, 40);
+        if ($code === '') {
+            sendJson(['error' => 'Enter the CAPTCHA characters shown on screen.'], 400);
+        }
+        $state['formAutomationRuns'][$found]['captchaInput'] = $code;
+        $state['formAutomationRuns'][$found]['status'] = 'filling_login';
+        $state['formAutomationRuns'][$found]['statusMessage'] = 'Main Admin entered CAPTCHA — submitting login & checking for OTP...';
+        $logs[] = ['timestamp' => $now, 'level' => 'ok', 'message' => 'Main Admin submitted CAPTCHA text.'];
+    } elseif ($action === 'submit_otp') {
+        $otp = substr(trim((string) ($b['otpInput'] ?? '')), 0, 20);
+        if ($otp === '') {
+            sendJson(['error' => 'Enter the OTP received on Admin phone/email.'], 400);
+        }
+        $state['formAutomationRuns'][$found]['otpInput'] = $otp;
+        $state['formAutomationRuns'][$found]['status'] = 'selecting_service';
+        $state['formAutomationRuns'][$found]['statusMessage'] = 'Main Admin entered OTP — verifying & locating target service...';
+        $logs[] = ['timestamp' => $now, 'level' => 'ok', 'message' => 'Main Admin submitted OTP code.'];
+    } elseif ($action === 'approve_submit') {
+        $state['formAutomationRuns'][$found]['adminSubmitApproved'] = true;
+        $state['formAutomationRuns'][$found]['statusMessage'] = 'Main Admin GRANTED final permission — triggering final portal submit...';
+        $logs[] = ['timestamp' => $now, 'level' => 'ok', 'message' => 'Main Admin approved final form submission.'];
+    } elseif ($action === 'cancel') {
+        $state['formAutomationRuns'][$found]['status'] = 'cancelled';
+        $state['formAutomationRuns'][$found]['statusMessage'] = 'Cancelled by Main Admin.';
+        $logs[] = ['timestamp' => $now, 'level' => 'warn', 'message' => 'Automation cancelled by Main Admin.'];
+    } else {
+        sendJson(['error' => 'Unknown automation action.'], 400);
+    }
+    $state['formAutomationRuns'][$found]['logs'] = array_slice($logs, -80);
+    $state['formAutomationRuns'][$found]['updatedAt'] = $now;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'run' => $state['formAutomationRuns'][$found]]);
 }
 
 sendJson(['error' => 'API route not found: ' . $route], 404);

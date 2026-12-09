@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Headphones,
   Languages,
   LifeBuoy,
   Loader2,
@@ -261,6 +262,90 @@ export default function App() {
     };
   }, [loadConfigAndQueue, selectedShop, activeTab]);
 
+  // Platform runtime integrations: GA4, Verification Meta Tags, and Crash Monitor
+  useEffect(() => {
+    const pub = config?.platformPublic;
+    if (!pub) return;
+
+    // 1. Safe Site Verification Meta Tags
+    const upsertMeta = (name: string, content: string) => {
+      const clean = content.trim();
+      let tag = document.querySelector(`meta[name="${name}"]`) as HTMLMetaElement | null;
+      if (!clean) {
+        if (tag && tag.dataset.pfManaged === 'true') tag.remove();
+        return;
+      }
+      if (!tag) {
+        tag = document.createElement('meta');
+        tag.name = name;
+        tag.dataset.pfManaged = 'true';
+        document.head.appendChild(tag);
+      }
+      tag.content = clean;
+    };
+    upsertMeta('google-site-verification', pub.googleSiteVerification || '');
+    upsertMeta('facebook-domain-verification', pub.facebookDomainVerification || '');
+
+    // 2. Google Analytics 4 (GA4)
+    if (pub.ga4Enabled && /^G-[A-Z0-9]{6,14}$/i.test(pub.ga4MeasurementId || '')) {
+      const gid = pub.ga4MeasurementId;
+      const existingScript = document.querySelector(`script[data-pf-ga4="${gid}"]`);
+      if (!existingScript) {
+        const s = document.createElement('script');
+        s.async = true;
+        s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gid)}`;
+        s.dataset.pfGa4 = gid;
+        document.head.appendChild(s);
+
+        const win = window as unknown as { dataLayer?: unknown[]; gtag?: (...args: unknown[]) => void };
+        win.dataLayer = win.dataLayer || [];
+        win.gtag = function gtag(...args: unknown[]) {
+          win.dataLayer?.push(args);
+        };
+        win.gtag('js', new Date());
+        win.gtag('config', gid);
+      }
+    }
+
+    // 3. Frontend Crash Telemetry Reporter
+    if (!pub.crashMonitoringEnabled) return;
+    let lastReportAt = 0;
+    const sendCrash = (message: string, source: string, stack?: string) => {
+      const now = Date.now();
+      if (now - lastReportAt < 4000) return;
+      lastReportAt = now;
+      void fetch(apiUrl('/api/telemetry/crash'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: message.slice(0, 320),
+          source,
+          stack: stack ? stack.slice(0, 800) : '',
+          url: window.location.href.slice(0, 240),
+        }),
+      }).catch(() => {
+        // ignore telemetry transport failure
+      });
+    };
+
+    const onWinError = (evt: ErrorEvent) => {
+      sendCrash(evt.message || 'Uncaught window error', evt.filename || 'window', evt.error?.stack);
+    };
+    const onRejection = (evt: PromiseRejectionEvent) => {
+      const reason = evt.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled rejection');
+      const stack = reason instanceof Error ? reason.stack : undefined;
+      sendCrash(msg, 'unhandledrejection', stack);
+    };
+
+    window.addEventListener('error', onWinError);
+    window.addEventListener('unhandledrejection', onRejection);
+    return () => {
+      window.removeEventListener('error', onWinError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    };
+  }, [config?.platformPublic]);
+
   function handleShopSwitch(slug: string) {
     setSelectedShop(slug);
     void loadConfigAndQueue(slug);
@@ -363,6 +448,21 @@ export default function App() {
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Platform Maintenance Notice Banner */}
+      {config?.platformPublic?.maintenanceMode && activeTab !== 'admin' && (
+        <div className="border-b border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-950 no-print">
+          <div className="mx-auto max-w-7xl flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-blue-700 shrink-0" />
+            <span>
+              {config.platformPublic.maintenanceMessage ||
+                (lang === 'hi'
+                  ? 'सिस्टम रखरखाव सूचना: कुछ सेवाएं अस्थायी रूप से अपडेट हो रही हैं।'
+                  : 'Maintenance notice: Platform updates are in progress.')}
+            </span>
           </div>
         </div>
       )}
@@ -531,6 +631,31 @@ export default function App() {
           })}
         </nav>
       )}
+
+      {(() => {
+        const sw = config?.platformPublic?.supportWidget;
+        if (!sw || sw.provider === 'none' || !sw.widgetIdOrLink || activeTab === 'admin') return null;
+        const raw = sw.widgetIdOrLink.trim();
+        let safeHref = '';
+        if (/^https?:\/\//i.test(raw)) {
+          safeHref = raw;
+        } else if (sw.provider === 'whatsapp') {
+          const digits = raw.replace(/\D/g, '');
+          if (digits.length >= 10) safeHref = `https://wa.me/${digits}`;
+        }
+        if (!safeHref) return null;
+        return (
+          <a
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="fixed bottom-4 right-4 z-30 inline-flex items-center gap-2 rounded-full bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg hover:bg-slate-800 no-print"
+          >
+            <Headphones className="w-4 h-4 text-emerald-400" />
+            <span>{lang === 'hi' ? 'लाइव सहायता' : 'Live Help'}</span>
+          </a>
+        );
+      })()}
 
       <OfflineIndicator lang={lang} />
     </div>

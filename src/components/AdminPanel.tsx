@@ -10,6 +10,8 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Cloud,
+  CloudOff,
   Copy,
   CreditCard,
   Crop,
@@ -82,11 +84,24 @@ import {
 } from '../utils/jobFilters';
 import { apiUrl, getAppBasePath } from '../utils/api';
 import { generateQrDataUrl } from '../utils/qrHelper';
+import { AdminFormAutomation } from './AdminFormAutomation';
+import { AdminIntegrationsHub } from './AdminIntegrationsHub';
 import { AdminServicesAndNotices } from './AdminServicesAndNotices';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
 import { PrintPreviewModal, type PreviewFileTarget } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
+import {
+  cacheOfflineAdminRole,
+  detectLocalPcRuntimePrinters,
+  fetchOfflineSnapshot,
+  flushOfflineOutbox,
+  getOfflineOutbox,
+  loadCachedOfflineAdminRole,
+  loadOfflineSnapshot,
+  queueOfflineMutation,
+  sendOfflineDirectPrintToLocalPc,
+} from '../utils/offlineSyncEngine';
 
 const AdminStatsView = lazy(() =>
   import('./AdminStats').then((mod) => ({ default: mod.AdminStats }))
@@ -155,7 +170,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const t = copy[lang];
   const printFrameRef = useRef<HTMLIFrameElement | null>(null);
 
-  const [token, setToken] = useState<string>('');
+  const [token, setTokenState] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return window.localStorage.getItem('pf_admin_token_v1') || '';
+  });
+  const setToken = useCallback((next: string) => {
+    setTokenState(next);
+    if (typeof window !== 'undefined') {
+      if (next) {
+        window.localStorage.setItem('pf_admin_token_v1', next);
+      } else {
+        window.localStorage.removeItem('pf_admin_token_v1');
+      }
+    }
+  }, []);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authRole, setAuthRole] = useState<AdminRole>('super_admin');
   const [scopedShopId, setScopedShopId] = useState<string | null>(null);
@@ -168,6 +196,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
+  const [isOfflineMode, setIsOfflineMode] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false
+  );
+  const [offlineOutboxCount, setOfflineOutboxCount] = useState<number>(() =>
+    getOfflineOutbox().length
+  );
+  const [syncingOffline, setSyncingOffline] = useState(false);
+  const [offlineSyncMsg, setOfflineSyncMsg] = useState('');
+  const lastOfflineSnapAtRef = useRef<number>(0);
+
   const [activeSubTab, setActiveSubTab] = useState<
     | 'queue'
     | 'portal'
@@ -178,6 +216,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     | 'shops'
     | 'settings'
     | 'clients'
+    | 'automation'
     | 'integrations'
   >('queue');
 
@@ -271,11 +310,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [testingGateway, setTestingGateway] = useState(false);
   const [gatewayTestResult, setGatewayTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [systemPrinters, setSystemPrinters] = useState<SystemPrinterInfo[]>([]);
+  const [showOfflinePrinters, setShowOfflinePrinters] = useState(false);
   const [systemPrinterMeta, setSystemPrinterMeta] = useState<{
     osPlatform: string;
     osPrinterCount: number;
     agentPrinterCount: number;
     registeredPrinterCount?: number;
+    readyCount?: number;
+    totalDetectedCount?: number;
+    filteredOutCount?: number;
+    pcAgentOnline?: boolean;
     agentSyncedAt: string | null;
   } | null>(null);
   const [scanningPrinters, setScanningPrinters] = useState(false);
@@ -463,12 +507,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return withProto.replace(/\/admin\/?$/i, '').replace(/\/+$/, '');
   })();
 
+  const hydrateFromOfflineSnapshot = useCallback(
+    (forceSyncSettings = false) => {
+      const snap = loadOfflineSnapshot();
+      const cachedAuth = loadCachedOfflineAdminRole();
+      if (!snap) return false;
+      const roleVal: AdminRole =
+        cachedAuth?.role === 'shop_owner' ? 'shop_owner' : 'super_admin';
+      const scopedId = roleVal === 'shop_owner' ? cachedAuth?.shopId || snap.shops[0]?.id || null : null;
+      const visibleShops =
+        roleVal === 'shop_owner' && scopedId
+          ? snap.shops.filter((s) => s.id === scopedId)
+          : snap.shops;
+      setAuthRole(roleVal);
+      setScopedShopId(scopedId);
+      setShops(visibleShops);
+      setJobs(
+        roleVal === 'shop_owner' && scopedId
+          ? snap.jobs.filter((j) => j.shopId === scopedId)
+          : snap.jobs
+      );
+      setCustomers(snap.customers || []);
+      const targetEditId =
+        roleVal === 'shop_owner' && scopedId
+          ? scopedId
+          : editingShopId && visibleShops.some((s) => s.id === editingShopId)
+          ? editingShopId
+          : visibleShops[0]?.id || '';
+      if (targetEditId) {
+        setEditingShopId((prev) => prev || targetEditId);
+        const editTarget = visibleShops.find((s) => s.id === targetEditId);
+        if (editTarget && (forceSyncSettings || !settingsDirtyRef.current)) {
+          settingsLoadedShopIdRef.current = targetEditId;
+          setSettings(editTarget.settings, false);
+        }
+      }
+      setOfflineOutboxCount(getOfflineOutbox().length);
+      return true;
+    },
+    [editingShopId, setSettings]
+  );
+
   const fetchAuthStatus = useCallback(async (currentToken: string) => {
     try {
       const res = await fetch(apiUrl('/api/auth/status'), {
         headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
       });
       if (res.ok) {
+        setIsOfflineMode(false);
         const data = (await res.json()) as AuthStatus;
         setAuthStatus(data);
         if (Array.isArray(data.shops) && data.shops.length > 0) {
@@ -479,6 +565,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         if (data.authenticated && data.role) {
           setAuthRole(data.role);
           setScopedShopId(data.role === 'shop_owner' ? data.shopId || null : null);
+          cacheOfflineAdminRole({
+            role: data.role,
+            shopId: data.shopId || null,
+            shopName: data.shopName || null,
+          });
         }
         if (!data.authenticated && currentToken) {
           setToken('');
@@ -487,9 +578,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }
       }
     } catch {
-      // Ignore transient error
+      setIsOfflineMode(true);
+      const cachedAuth = loadCachedOfflineAdminRole();
+      const snap = loadOfflineSnapshot();
+      if (snap && cachedAuth && currentToken) {
+        const offRole: AdminRole =
+          cachedAuth.role === 'shop_owner' ? 'shop_owner' : 'super_admin';
+        setAuthRole(offRole);
+        setScopedShopId(offRole === 'shop_owner' ? cachedAuth.shopId || snap.shops[0]?.id || null : null);
+        setAuthStatus({
+          configured: true,
+          envControlled: false,
+          authenticated: true,
+          role: offRole,
+          shopId: cachedAuth.shopId || null,
+          shopName: cachedAuth.shopName || null,
+          shops: snap.shops.map((s) => ({
+            id: s.id,
+            slug: s.slug,
+            shopName: s.settings.shopName,
+            ownerPasswordConfigured: Boolean(s.ownerPasswordConfigured),
+          })),
+        });
+        hydrateFromOfflineSnapshot(true);
+      } else {
+        setAuthStatus((prev) =>
+          prev || {
+            configured: true,
+            envControlled: false,
+            authenticated: Boolean(snap && cachedAuth && currentToken),
+          }
+        );
+      }
     }
-  }, []);
+  }, [hydrateFromOfflineSnapshot, setToken]);
 
   const fetchAdminData = useCallback(
     async (activeToken: string, queueFilterShopId?: string, forceSyncSettings = false) => {
@@ -515,6 +637,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           return;
         }
         if (jobsRes.ok) {
+          setIsOfflineMode(false);
           const data = await jobsRes.json();
           const loadedJobs = (data.jobs || []) as PrintJob[];
           const loadedShops = (data.shops || []) as ShopConfig[];
@@ -525,14 +648,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               : null;
           setAuthRole(serverRole);
           setScopedShopId(serverScopedId);
+          cacheOfflineAdminRole({
+            role: serverRole,
+            shopId: serverScopedId,
+            shopName: loadedShops[0]?.settings?.shopName || null,
+          });
           if (serverRole === 'shop_owner' && serverScopedId) {
             setSelectedShopId(serverScopedId);
             setPortalShopId(serverScopedId);
-            setActiveSubTab((prev) => (prev === 'shops' ? 'queue' : prev));
+            setActiveSubTab((prev) => (prev === 'shops' || prev === 'automation' ? 'queue' : prev));
           }
           setJobs(loadedJobs);
           setShops(loadedShops);
           setStats(data.stats || null);
+
+          if (Date.now() - lastOfflineSnapAtRef.current > 25_000) {
+            lastOfflineSnapAtRef.current = Date.now();
+            void fetchOfflineSnapshot(
+              apiUrl,
+              { Authorization: `Bearer ${activeToken}` },
+              serverScopedId || scope
+            ).catch(() => {});
+          }
 
           const paidChronological = loadedJobs
             .filter((j) => j.paymentStatus === 'paid')
@@ -594,10 +731,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           setIntegrations(iData);
         }
       } catch {
-        // Ignore transient network error
+        setIsOfflineMode(true);
+        hydrateFromOfflineSnapshot(forceSyncSettings);
       }
     },
-    [authRole, scopedShopId, selectedShopId, editingShopId, playPaymentChime, setSettings]
+    [authRole, scopedShopId, selectedShopId, editingShopId, playPaymentChime, setSettings, hydrateFromOfflineSnapshot, setToken]
   );
 
   const fetchCustomers = useCallback(
@@ -669,12 +807,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   );
 
   const fetchSystemPrinters = useCallback(
-    async (activeToken: string, targetShopId: string) => {
+    async (activeToken: string, targetShopId: string, includeOffline = showOfflinePrinters) => {
       if (!activeToken || !targetShopId) return;
       setScanningPrinters(true);
       try {
         const res = await fetch(
-          apiUrl(`/api/admin/printers/system?shopId=${encodeURIComponent(targetShopId)}`),
+          apiUrl(
+            `/api/admin/printers/system?shopId=${encodeURIComponent(targetShopId)}&includeOffline=${
+              includeOffline ? '1' : '0'
+            }`
+          ),
           { headers: { Authorization: `Bearer ${activeToken}` } }
         );
         if (res.ok) {
@@ -683,6 +825,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             osPlatform?: string;
             osPrinterCount?: number;
             agentPrinterCount?: number;
+            registeredPrinterCount?: number;
+            readyCount?: number;
+            totalDetectedCount?: number;
+            filteredOutCount?: number;
+            pcAgentOnline?: boolean;
             agentSyncedAt?: string | null;
           };
           setSystemPrinters(Array.isArray(data.printers) ? data.printers : []);
@@ -690,22 +837,93 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             osPlatform: data.osPlatform || 'linux',
             osPrinterCount: data.osPrinterCount || 0,
             agentPrinterCount: data.agentPrinterCount || 0,
-            registeredPrinterCount: (data as { registeredPrinterCount?: number }).registeredPrinterCount || 0,
+            registeredPrinterCount: data.registeredPrinterCount || 0,
+            readyCount: data.readyCount ?? (Array.isArray(data.printers) ? data.printers.length : 0),
+            totalDetectedCount: data.totalDetectedCount ?? (Array.isArray(data.printers) ? data.printers.length : 0),
+            filteredOutCount: data.filteredOutCount ?? 0,
+            pcAgentOnline: Boolean(data.pcAgentOnline),
             agentSyncedAt: data.agentSyncedAt || null,
           });
+          return;
         }
       } catch {
-        // Ignore transient network errors
+        // Offline / PC local runtime fallback
       } finally {
         setScanningPrinters(false);
       }
+
+      const localPrinters = await detectLocalPcRuntimePrinters();
+      if (localPrinters) {
+        const list = includeOffline
+          ? localPrinters
+          : localPrinters.filter((p) => p.isReady !== false && p.connectionType !== 'virtual');
+        setSystemPrinters(list);
+        setSystemPrinterMeta({
+          osPlatform: 'windows-local-pc',
+          osPrinterCount: list.length,
+          agentPrinterCount: localPrinters.length,
+          readyCount: localPrinters.filter((p) => p.isReady !== false).length,
+          totalDetectedCount: localPrinters.length,
+          filteredOutCount: Math.max(0, localPrinters.length - list.length),
+          pcAgentOnline: true,
+          agentSyncedAt: new Date().toISOString(),
+        });
+      }
     },
-    []
+    [showOfflinePrinters]
+  );
+
+  const handleSyncOfflineNow = useCallback(
+    async (activeToken: string) => {
+      if (!activeToken) return;
+      setSyncingOffline(true);
+      setOfflineSyncMsg('');
+      try {
+        const res = await flushOfflineOutbox(apiUrl, { Authorization: `Bearer ${activeToken}` });
+        setOfflineOutboxCount(res.remainingCount);
+        setIsOfflineMode(false);
+        if (res.syncedCount > 0) {
+          setOfflineSyncMsg(
+            lang === 'hi'
+              ? `${res.syncedCount} ऑफलाइन बदलाव सफलतापूर्वक ऑनलाइन सिंक हो गए!`
+              : `Synced ${res.syncedCount} offline change(s) to the live server!`
+          );
+          onSettingsUpdated();
+        }
+        await fetchAdminData(activeToken, selectedShopId, true);
+      } catch {
+        setIsOfflineMode(true);
+        setOfflineSyncMsg(
+          lang === 'hi'
+            ? 'अभी इंटरनेट उपलब्ध नहीं है — ऑनलाइन आते ही बदलाव अपने आप सिंक होंगे।'
+            : 'Still offline — queued changes will auto-sync when internet returns.'
+        );
+      } finally {
+        setSyncingOffline(false);
+      }
+    },
+    [fetchAdminData, lang, onSettingsUpdated, selectedShopId]
   );
 
   useEffect(() => {
     void fetchAuthStatus(token);
   }, [fetchAuthStatus, token]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOfflineMode(false);
+      if (token) {
+        void handleSyncOfflineNow(token);
+      }
+    };
+    const onOffline = () => setIsOfflineMode(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [token, handleSyncOfflineNow]);
 
   useEffect(() => {
     if (token && authStatus?.authenticated) {
@@ -794,9 +1012,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   useEffect(() => {
     if (token && authStatus?.authenticated && activeSubTab === 'settings' && editingShopId) {
-      void fetchSystemPrinters(token, editingShopId);
+      void fetchSystemPrinters(token, editingShopId, showOfflinePrinters);
     }
-  }, [token, authStatus?.authenticated, activeSubTab, editingShopId, liveEventCounter, fetchSystemPrinters]);
+  }, [token, authStatus?.authenticated, activeSubTab, editingShopId, liveEventCounter, showOfflinePrinters, fetchSystemPrinters]);
 
   // Generate QR codes for shops when viewing Multi-Shop or Clients tab
   useEffect(() => {
@@ -876,6 +1094,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         shopName: data.shopName || null,
         shops: prev?.shops,
       }));
+      cacheOfflineAdminRole({
+        role: nextRole,
+        shopId: nextShopScope,
+        shopName: data.shopName || null,
+      });
+      void fetchOfflineSnapshot(
+        apiUrl,
+        { Authorization: `Bearer ${data.token}` },
+        nextShopScope || 'all'
+      ).catch(() => {});
       await fetchAdminData(data.token, nextShopScope || 'all', true);
     } catch {
       setAuthError('Unable to reach server.');
@@ -1187,6 +1415,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }
       }
       await fetchAdminData(token, selectedShopId);
+    } catch {
+      const targetJob = jobs.find((j) => j.id === jobId);
+      const shopScope = targetJob?.shopId || editingShopId || shops[0]?.id || 'main-shop';
+      queueOfflineMutation('job_action', shopScope, {
+        jobId,
+        action,
+        ...(extra || {}),
+      });
+      setOfflineOutboxCount(getOfflineOutbox().length);
+      hydrateFromOfflineSnapshot(false);
     } finally {
       setUpdatingJobId((prev) => (prev === jobId ? null : prev));
     }
@@ -1232,7 +1470,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setSaveError(data.error || 'Could not save settings. Please try again.');
       }
     } catch {
-      setSaveError('Network error while saving settings.');
+      queueOfflineMutation('update_settings', editingShopId, { ...settings, shopId: editingShopId });
+      setOfflineOutboxCount(getOfflineOutbox().length);
+      setIsOfflineMode(true);
+      settingsDirtyRef.current = false;
+      setHasUnsavedSettings(false);
+      setSaveNotice(
+        lang === 'hi'
+          ? 'ऑफलाइन सेव हो गया — इंटरनेट जुड़ते ही वेबसाइट पर अपने आप सिंक होगा।'
+          : 'Saved offline locally — changes will sync to the live website when internet returns.'
+      );
+      hydrateFromOfflineSnapshot(false);
     } finally {
       setSavingSettings(false);
     }
@@ -1346,6 +1594,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  }
+
+  async function encodeFileBase64(file: File): Promise<string> {
+    const dataUrl = await readFileAsDataUrl(file);
+    const commaIdx = dataUrl.indexOf(',');
+    return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
   }
 
   function triggerBrowserPrint(jobId: string) {
@@ -1532,11 +1786,70 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         triggerBrowserPrint(created.id);
       }
     } catch {
-      setPortalError(
-        lang === 'hi'
-          ? 'फ्री प्रिंट पोर्टल से जॉब भेजने में त्रुटि आई।'
-          : 'Network error while dispatching free print job.'
-      );
+      // Complete Offline Direct Printing via Local PC Software Runtime (port 4310) + outbox sync
+      const targetShop = shops.find((s) => s.id === targetShopId) || shops[0];
+      const assignedPrinter =
+        portalColorMode === 'color'
+          ? portalPaperType === 'glossy' || portalPaperSize === 'Photo_4x6'
+            ? targetShop?.settings.printers.photoPrinterName ||
+              targetShop?.settings.printers.colorPrinterName ||
+              ''
+            : targetShop?.settings.printers.colorPrinterName || ''
+          : targetShop?.settings.printers.bwPrinterName || '';
+      const profile =
+        portalColorMode !== 'color'
+          ? 'standard_bw'
+          : portalPaperType === 'glossy' || portalPaperSize === 'Photo_4x6'
+          ? 'high_photo_glossy'
+          : 'standard_color';
+      try {
+        const b64 = await encodeFileBase64(portalFile);
+        const directRes = await sendOfflineDirectPrintToLocalPc({
+          printerName: assignedPrinter,
+          printerProfile: profile,
+          copies: Math.max(1, portalCopies || 1),
+          duplex: portalSides === 'double',
+          paperSize: portalPaperSize,
+          filename: portalFile.name,
+          fileBase64: b64,
+        });
+        queueOfflineMutation('counter_print_job', targetShopId || targetShop?.id || 'main-shop', {
+          code: `OFF-${Date.now().toString().slice(-4)}`,
+          customerName: portalCustomerName.trim() || 'Offline Counter Print',
+          originalFilename: portalFile.name,
+          detectedPages: portalDetectedPages,
+          printablePages: portalDetectedPages,
+          colorMode: portalColorMode,
+          paperSize: portalPaperSize,
+          paperType: portalPaperType,
+          sides: portalSides,
+          copies: Math.max(1, portalCopies || 1),
+          assignedPrinter: assignedPrinter || 'Local PC Printer',
+          totalAmount: 0,
+        });
+        setOfflineOutboxCount(getOfflineOutbox().length);
+        setIsOfflineMode(true);
+        hydrateFromOfflineSnapshot(false);
+        if (directRes.ok) {
+          setPortalFile(null);
+          setPortalPreviewUrl('');
+          setPortalDetectedPages(1);
+          setPortalError('');
+          setOfflineSyncMsg(
+            lang === 'hi'
+              ? `ऑफलाइन प्रिंट भेजा गया: ${directRes.message} (ऑनलाइन होते ही क्लाउड पर सिंक होगा)`
+              : `Printed offline: ${directRes.message} (will sync when online)`
+          );
+        } else {
+          window.print();
+        }
+      } catch {
+        setPortalError(
+          lang === 'hi'
+            ? 'फ्री प्रिंट पोर्टल से जॉब भेजने में त्रुटि आई।'
+            : 'Network error while dispatching free print job.'
+        );
+      }
     } finally {
       setPortalSubmitting(false);
     }
@@ -2339,7 +2652,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const editingShop = shops.find((s) => s.id === editingShopId) || shops[0] || null;
   const subTabsList = (
     isSuperAdmin
-      ? (['queue', 'portal', 'services', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
+      ? (['queue', 'portal', 'services', 'automation', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
       : (['queue', 'portal', 'services', 'stats', 'customers', 'commission', 'settings', 'clients', 'integrations'] as const)
   );
 
@@ -2445,6 +2758,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Online/Offline Runtime & Two-Way Sync Strip */}
+      {(isOfflineMode || offlineOutboxCount > 0 || offlineSyncMsg) && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            isOfflineMode
+              ? 'border-amber-300 bg-amber-50 text-amber-950'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {isOfflineMode ? (
+              <CloudOff className="w-4 h-4 text-amber-700 shrink-0" />
+            ) : (
+              <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
+            )}
+            <span className="font-semibold">
+              {isOfflineMode
+                ? lang === 'hi'
+                  ? 'ऑफलाइन मोड सक्रिय — स्थानीय प्रिंटर व सभी एडमिन कार्य उपलब्ध (ऑनलाइन होते ही ऑटो-सिंक)'
+                  : 'Offline Mode Active — Local PC printing & settings cached for auto-sync'
+                : offlineSyncMsg ||
+                  (lang === 'hi'
+                    ? `${offlineOutboxCount} ऑफलाइन बदलाव ऑनलाइन सिंक के लिए तैयार हैं`
+                    : `${offlineOutboxCount} offline change(s) ready to sync`)}
+            </span>
+          </div>
+          {offlineOutboxCount > 0 && (
+            <button
+              type="button"
+              disabled={syncingOffline}
+              onClick={() => void handleSyncOfflineNow(token)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+            >
+              {syncingOffline ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {lang === 'hi' ? `अभी सिंक करें (${offlineOutboxCount})` : `Sync Now (${offlineOutboxCount})`}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Auto-Print Yes / No Confirmation Modal */}
       {pendingAutoPrintConfirm && (
@@ -6290,19 +6649,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       : 'Pick up USB, Wi-Fi, LAN, or shared printers directly from your shop Admin PC.'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={scanningPrinters}
-                  onClick={() => token && editingShopId && void fetchSystemPrinters(token, editingShopId)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
-                >
-                  {scanningPrinters ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                  <span>{lang === 'hi' ? 'प्रिंटर रीफ्रेश करें' : 'Refresh Printers'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showOfflinePrinters}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setShowOfflinePrinters(checked);
+                        if (token && editingShopId) {
+                          void fetchSystemPrinters(token, editingShopId, checked);
+                        }
+                      }}
+                      className="rounded border-slate-300"
+                    />
+                    <span>{lang === 'hi' ? 'ऑफ़लाइन / वर्चुअल भी दिखाएं' : 'Show Offline / Virtual'}</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={scanningPrinters}
+                    onClick={() =>
+                      token && editingShopId && void fetchSystemPrinters(token, editingShopId, showOfflinePrinters)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
+                  >
+                    {scanningPrinters ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{lang === 'hi' ? 'प्रिंटर रीफ्रेश करें' : 'Refresh Printers'}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Admin PC Pickup Action Strip */}
@@ -6568,16 +6946,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {/* System & Admin PC Picked-Up Printers List */}
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-slate-700">
-                    {systemPrinters.length > 0
-                      ? `${systemPrinters.length} Printer(s) Ready for Selection`
-                      : 'No OS / Admin PC printers picked up yet'}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-700">
+                      {systemPrinters.length > 0
+                        ? `${systemPrinters.length} Active Ready Printer(s)`
+                        : lang === 'hi'
+                        ? 'कोई सक्रिय रेडी प्रिंटर अभी कनेक्टेड नहीं है'
+                        : 'No active ready printer currently connected'}
+                    </span>
+                    {!showOfflinePrinters && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                        {lang === 'hi' ? 'केवल लाइव कनेक्टेड रेडी प्रिंटर' : 'Live Connected Ready Only'}
+                      </span>
+                    )}
+                    {Boolean(systemPrinterMeta?.filteredOutCount && systemPrinterMeta.filteredOutCount > 0) && (
+                      <span className="text-[11px] text-amber-700 font-medium">
+                        ({systemPrinterMeta?.filteredOutCount}{' '}
+                        {lang === 'hi' ? 'ऑफ़लाइन/वर्चुअल छिपाए गए' : 'offline/virtual hidden'})
+                      </span>
+                    )}
+                  </div>
                   {systemPrinterMeta && (
                     <span className="text-[11px] font-mono text-slate-500">
-                      OS ({systemPrinterMeta.osPlatform}): {systemPrinterMeta.osPrinterCount} · Admin PC:{' '}
-                      {systemPrinterMeta.registeredPrinterCount || 0} · Agent:{' '}
-                      {systemPrinterMeta.agentPrinterCount}
+                      OS ({systemPrinterMeta.osPlatform}): {systemPrinterMeta.osPrinterCount} · PC Agent:{' '}
+                      {systemPrinterMeta.pcAgentOnline ? 'Online' : 'Offline'} ({systemPrinterMeta.agentPrinterCount})
                     </span>
                   )}
                 </div>
@@ -7551,6 +7943,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               );
             })()}
+
+            {isSuperAdmin && (
+              <div className="lg:col-span-2 rounded-2xl border border-blue-200 bg-blue-50/50 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h2 className="text-sm font-bold text-slate-900">
+                    {lang === 'hi'
+                      ? '10. मेन एडमिन ऑल-इन-वन इंटीग्रेशन हब (Stripe, PayPal, Auth0/Okta/SSO, Twilio/SMTP, HubSpot/Zoho/Salesforce, Maps, GA4/Crashlytics, Zapier/Make/n8n, GST व बैकअप)'
+                      : '10. Main Admin Platform Integrations Hub (Payment Gateways, OAuth/SSO, Messaging/SMTP, CRM, Maps, Analytics/Crash Logs, Zapier/Make/n8n & GST/Backup)'}
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    {lang === 'hi'
+                      ? 'भविष्य में बिना कोड अपडेट किए सभी थर्ड-पार्टी API, वेबहुक और क्लाउड बैकअप एक ही जगह से प्रबंधित करें।'
+                      : 'Configure all future-proof third-party APIs, automated CRM/webhook workflows, fraud guardrails, and JSON backups in one place.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('integrations')}
+                  className="min-h-[42px] shrink-0 inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{lang === 'hi' ? 'इंटीग्रेशन हब खोलें' : 'Open Integrations Hub'}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-3">
@@ -7763,8 +8180,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'सॉफ्टवेयर खुलते ही आपके USB / Wi-Fi / LAN प्रिंटर सिंक होकर लाइव ऑटो-प्रिंट शुरू हो जाएगा और ऐप में "Website URL" बटन से URL कभी भी बदला जा सकता है।'
-                    : 'It launches the desktop app, syncs all local printers, creates Desktop shortcuts, and lets you switch Website URL anytime via the top toolbar.'}
+                    ? 'यह .exe सॉफ्टवेयर पूरा ऑनलाइन + ऑफलाइन एडमिन पैनल (पोर्ट 4310), लाइव USB/Wi-Fi/LAN रेडी प्रिंटर, टू-वे सिंक व मेन एडमिन के लिए फॉर्म ऑटोमेशन चलाता है।'
+                    : 'This .exe installs a complete Online + Offline Admin Portal (localhost:4310) with ready-only printer sync, two-way cloud sync, and Main Admin Form Automation.'}
                 </li>
               </ol>
 
@@ -7944,9 +8361,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* Tab 5: WhatsApp Cloud API, Webhooks & PHP Hosting Installer */}
+      {/* Tab 4c: Main Admin Only — Guided Online Form Automation Assistant */}
+      {activeSubTab === 'automation' && isSuperAdmin && (
+        <AdminFormAutomation
+          lang={lang}
+          apiUrl={apiUrl}
+          authHeaders={{ Authorization: `Bearer ${token}` }}
+          onError={(msg) => setSaveError(msg)}
+          onSuccess={(msg) => setSaveNotice(msg)}
+        />
+      )}
+
+      {/* Tab 5: WhatsApp Cloud API, Webhooks, Main Admin Integrations Hub & PHP Hosting Installer */}
       {activeSubTab === 'integrations' && integrations && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {isSuperAdmin && (
+            <AdminIntegrationsHub
+              token={token}
+              lang={lang}
+              onPublicUpdated={onSettingsUpdated}
+            />
+          )}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-5 h-5 text-blue-600" />

@@ -22,21 +22,34 @@ import type {
   ColorMode,
   CommissionOverviewResponse,
   CommissionPayoutRecord,
+  CrashTelemetryEvent,
   CustomerProfile,
   DeliveryAddress,
   DeliveryHistoryEvent,
   DeliverySettings,
   DeliveryStatus,
   DigitalServiceItem,
+  FormAutomationAttachment,
+  FormAutomationFieldMapping,
+  FormAutomationInspectResult,
+  FormAutomationLogEntry,
+  FormAutomationRun,
+  FormAutomationRunStatus,
+  FormAutomationScannedField,
+  FormAutomationTemplate,
   FulfillmentMode,
   GatewayEnvironment,
   JobSource,
   LoyaltyAccount,
   LoyaltyEarnMode,
+  OfflineSyncMutation,
+  OfflineSyncSnapshot,
   PaperSize,
   PaperType,
   PaymentGatewayProvider,
   PlatformCommissionSettings,
+  PlatformIntegrationsConfig,
+  PlatformPublicIntegrations,
   PricingBreakdown,
   PrintBatch,
   PrinterConnectionType,
@@ -57,8 +70,13 @@ import type {
   ShopCommissionLedger,
   ShopConfig,
   SystemPrinterInfo,
+  WebhookDeliveryLog,
   WhatsAppMessageLog,
 } from './src/types.ts';
+import {
+  buildBuiltinFormAutomationPresets,
+  LATEST_PRESET_PACK_VERSION,
+} from './src/data/formAutomationPresets.ts';
 
 const execFileAsync = promisify(execFile);
 const SECRET_MASK = '••••••••';
@@ -136,7 +154,22 @@ interface StoreSchema {
   adminAuth: AdminAuthRecord | null;
   platformSettings: PlatformCommissionSettings;
   commissionPayouts: CommissionPayoutRecord[];
+  platformIntegrations: PlatformIntegrationsConfig;
+  crashLogs: CrashTelemetryEvent[];
+  webhookLogs: WebhookDeliveryLog[];
+  formAutomationTemplates: FormAutomationTemplate[];
+  formAutomationRuns: FormAutomationRun[];
+  processedMutationIds: string[];
 }
+
+interface AutomationInspectPendingRequest {
+  requestId: string;
+  targetUrl?: string;
+  requestedAt: string;
+}
+
+let pendingAutomationInspectRequest: AutomationInspectPendingRequest | null = null;
+let latestAutomationInspectResult: FormAutomationInspectResult | null = null;
 
 function createDefaultDigitalServicesForShop(shopId: string): DigitalServiceItem[] {
   const now = new Date().toISOString();
@@ -688,6 +721,665 @@ function resolveSecretUpdate(incoming: unknown, current: string): string {
   return trimmed.slice(0, 200);
 }
 
+function createDefaultPlatformIntegrations(): PlatformIntegrationsConfig {
+  return {
+    payments: {
+      stripe: { enabled: false, publishableKey: '', secretKey: '', webhookSecret: '' },
+      paypal: { enabled: false, clientId: '', clientSecret: '', mode: 'sandbox' },
+      square: { enabled: false, applicationId: '', accessToken: '', locationId: '' },
+      fraudGuard: {
+        enabled: true,
+        maxSingleOrderAmount: 25000,
+        blockSuspiciousVelocity: true,
+        autoRefundEnabled: false,
+      },
+    },
+    auth: {
+      enableCustomerSso: false,
+      requireAdminMfa: false,
+      googleOAuth: { enabled: false, clientId: '', clientSecret: '' },
+      auth0: { enabled: false, domain: '', clientId: '', clientSecret: '' },
+      okta: { enabled: false, issuerUrl: '', clientId: '', clientSecret: '' },
+      firebaseAuth: { enabled: false, projectId: '', webApiKey: '', authDomain: '' },
+    },
+    messaging: {
+      twilio: { enabled: false, accountSid: '', authToken: '', fromNumber: '', whatsappFromNumber: '' },
+      fcm: { enabled: false, vapidKey: '', serverKeyOrJson: '' },
+      whatsappCloudOverride: { enabled: false, phoneNumberId: '', verifyToken: '', accessToken: '' },
+      smtp: {
+        enabled: false,
+        host: '',
+        port: 587,
+        secure: false,
+        username: '',
+        password: '',
+        fromEmail: '',
+        fromName: 'PrintFlow',
+      },
+    },
+    crm: {
+      hubspot: { enabled: false, portalId: '', accessToken: '', syncNewCustomers: true, syncServiceRequests: true },
+      zoho: { enabled: false, region: 'in', clientId: '', refreshToken: '', syncNewCustomers: true },
+      salesforce: { enabled: false, instanceUrl: '', clientId: '', accessToken: '' },
+      supportWidget: { provider: 'none', widgetIdOrLink: '', autoCreateTickets: false },
+    },
+    maps: {
+      googleMaps: {
+        enabled: true,
+        browserApiKey: '',
+        serverGeocodingKey: '',
+        defaultLat: 26.8467,
+        defaultLng: 80.9462,
+        maxDeliveryRadiusKm: 15,
+        fallbackOnQuotaExceeded: true,
+      },
+    },
+    analytics: {
+      ga4Enabled: false,
+      ga4MeasurementId: '',
+      firebaseAppId: '',
+      sentryDsn: '',
+      crashlyticsEnabled: false,
+      crashMonitoringEnabled: true,
+    },
+    automation: {
+      zapierWebhookUrl: '',
+      makeWebhookUrl: '',
+      n8nWebhookUrl: '',
+      customWebhookUrl: '',
+      webhookSecret: '',
+      enabledEvents: {
+        job_created: true,
+        payment_paid: true,
+        print_completed: true,
+        service_request_submitted: true,
+        customer_registered: true,
+        crash_reported: false,
+      },
+    },
+    extras: {
+      storageBackup: { provider: 'none', endpointOrBucket: '', accessKey: '', secretKey: '', autoArchiveDays: 30 },
+      accountingGst: {
+        enabled: false,
+        gstin: '',
+        legalName: '',
+        hsnSacCode: '998912',
+        gstRatePercent: 18,
+        tallyOrZohoSyncUrl: '',
+      },
+      system: {
+        googleSiteVerification: '',
+        facebookDomainVerification: '',
+        maintenanceMode: false,
+        maintenanceMessage: '',
+      },
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function mergePlatformIntegrations(
+  raw?: Partial<PlatformIntegrationsConfig> | null,
+  preserveFrom?: PlatformIntegrationsConfig | null
+): PlatformIntegrationsConfig {
+  const def = createDefaultPlatformIntegrations();
+  const prev = preserveFrom || def;
+  const r = raw || {};
+  const cleanStr = (v: unknown, max = 240, fallback = ''): string =>
+    typeof v === 'string' ? v.trim().slice(0, max) : fallback;
+  const cleanNum = (v: unknown, fallback: number, min: number, max: number): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  const cleanBool = (v: unknown, fallback: boolean): boolean =>
+    typeof v === 'boolean' ? v : fallback;
+
+  const rp = r.payments || ({} as Partial<PlatformIntegrationsConfig['payments']>);
+  const ra = r.auth || ({} as Partial<PlatformIntegrationsConfig['auth']>);
+  const rm = r.messaging || ({} as Partial<PlatformIntegrationsConfig['messaging']>);
+  const rc = r.crm || ({} as Partial<PlatformIntegrationsConfig['crm']>);
+  const rmap = r.maps?.googleMaps || ({} as Partial<PlatformIntegrationsConfig['maps']['googleMaps']>);
+  const ran = r.analytics || ({} as Partial<PlatformIntegrationsConfig['analytics']>);
+  const raut = r.automation || ({} as Partial<PlatformIntegrationsConfig['automation']>);
+  const rex = r.extras || ({} as Partial<PlatformIntegrationsConfig['extras']>);
+
+  return {
+    payments: {
+      stripe: {
+        enabled: cleanBool(rp.stripe?.enabled, prev.payments.stripe.enabled),
+        publishableKey: cleanStr(rp.stripe?.publishableKey, 200, prev.payments.stripe.publishableKey),
+        secretKey: resolveSecretUpdate(rp.stripe?.secretKey, prev.payments.stripe.secretKey),
+        webhookSecret: resolveSecretUpdate(rp.stripe?.webhookSecret, prev.payments.stripe.webhookSecret),
+      },
+      paypal: {
+        enabled: cleanBool(rp.paypal?.enabled, prev.payments.paypal.enabled),
+        clientId: cleanStr(rp.paypal?.clientId, 200, prev.payments.paypal.clientId),
+        clientSecret: resolveSecretUpdate(rp.paypal?.clientSecret, prev.payments.paypal.clientSecret),
+        mode: rp.paypal?.mode === 'live' ? 'live' : 'sandbox',
+      },
+      square: {
+        enabled: cleanBool(rp.square?.enabled, prev.payments.square.enabled),
+        applicationId: cleanStr(rp.square?.applicationId, 200, prev.payments.square.applicationId),
+        accessToken: resolveSecretUpdate(rp.square?.accessToken, prev.payments.square.accessToken),
+        locationId: cleanStr(rp.square?.locationId, 120, prev.payments.square.locationId),
+      },
+      fraudGuard: {
+        enabled: cleanBool(rp.fraudGuard?.enabled, prev.payments.fraudGuard.enabled),
+        maxSingleOrderAmount: cleanNum(rp.fraudGuard?.maxSingleOrderAmount, prev.payments.fraudGuard.maxSingleOrderAmount, 100, 1000000),
+        blockSuspiciousVelocity: cleanBool(rp.fraudGuard?.blockSuspiciousVelocity, prev.payments.fraudGuard.blockSuspiciousVelocity),
+        autoRefundEnabled: cleanBool(rp.fraudGuard?.autoRefundEnabled, prev.payments.fraudGuard.autoRefundEnabled),
+      },
+    },
+    auth: {
+      enableCustomerSso: cleanBool(ra.enableCustomerSso, prev.auth.enableCustomerSso),
+      requireAdminMfa: cleanBool(ra.requireAdminMfa, prev.auth.requireAdminMfa),
+      googleOAuth: {
+        enabled: cleanBool(ra.googleOAuth?.enabled, prev.auth.googleOAuth.enabled),
+        clientId: cleanStr(ra.googleOAuth?.clientId, 240, prev.auth.googleOAuth.clientId),
+        clientSecret: resolveSecretUpdate(ra.googleOAuth?.clientSecret, prev.auth.googleOAuth.clientSecret),
+      },
+      auth0: {
+        enabled: cleanBool(ra.auth0?.enabled, prev.auth.auth0.enabled),
+        domain: cleanStr(ra.auth0?.domain, 180, prev.auth.auth0.domain),
+        clientId: cleanStr(ra.auth0?.clientId, 200, prev.auth.auth0.clientId),
+        clientSecret: resolveSecretUpdate(ra.auth0?.clientSecret, prev.auth.auth0.clientSecret),
+      },
+      okta: {
+        enabled: cleanBool(ra.okta?.enabled, prev.auth.okta.enabled),
+        issuerUrl: cleanStr(ra.okta?.issuerUrl, 240, prev.auth.okta.issuerUrl),
+        clientId: cleanStr(ra.okta?.clientId, 200, prev.auth.okta.clientId),
+        clientSecret: resolveSecretUpdate(ra.okta?.clientSecret, prev.auth.okta.clientSecret),
+      },
+      firebaseAuth: {
+        enabled: cleanBool(ra.firebaseAuth?.enabled, prev.auth.firebaseAuth.enabled),
+        projectId: cleanStr(ra.firebaseAuth?.projectId, 140, prev.auth.firebaseAuth.projectId),
+        webApiKey: cleanStr(ra.firebaseAuth?.webApiKey, 160, prev.auth.firebaseAuth.webApiKey),
+        authDomain: cleanStr(ra.firebaseAuth?.authDomain, 180, prev.auth.firebaseAuth.authDomain),
+      },
+    },
+    messaging: {
+      twilio: {
+        enabled: cleanBool(rm.twilio?.enabled, prev.messaging.twilio.enabled),
+        accountSid: cleanStr(rm.twilio?.accountSid, 120, prev.messaging.twilio.accountSid),
+        authToken: resolveSecretUpdate(rm.twilio?.authToken, prev.messaging.twilio.authToken),
+        fromNumber: cleanStr(rm.twilio?.fromNumber, 30, prev.messaging.twilio.fromNumber),
+        whatsappFromNumber: cleanStr(rm.twilio?.whatsappFromNumber, 30, prev.messaging.twilio.whatsappFromNumber),
+      },
+      fcm: {
+        enabled: cleanBool(rm.fcm?.enabled, prev.messaging.fcm.enabled),
+        vapidKey: cleanStr(rm.fcm?.vapidKey, 240, prev.messaging.fcm.vapidKey),
+        serverKeyOrJson: resolveSecretUpdate(rm.fcm?.serverKeyOrJson, prev.messaging.fcm.serverKeyOrJson),
+      },
+      whatsappCloudOverride: {
+        enabled: cleanBool(rm.whatsappCloudOverride?.enabled, prev.messaging.whatsappCloudOverride.enabled),
+        phoneNumberId: cleanStr(rm.whatsappCloudOverride?.phoneNumberId, 120, prev.messaging.whatsappCloudOverride.phoneNumberId),
+        verifyToken: resolveSecretUpdate(rm.whatsappCloudOverride?.verifyToken, prev.messaging.whatsappCloudOverride.verifyToken),
+        accessToken: resolveSecretUpdate(rm.whatsappCloudOverride?.accessToken, prev.messaging.whatsappCloudOverride.accessToken),
+      },
+      smtp: {
+        enabled: cleanBool(rm.smtp?.enabled, prev.messaging.smtp.enabled),
+        host: cleanStr(rm.smtp?.host, 180, prev.messaging.smtp.host),
+        port: cleanNum(rm.smtp?.port, prev.messaging.smtp.port, 1, 65535),
+        secure: cleanBool(rm.smtp?.secure, prev.messaging.smtp.secure),
+        username: cleanStr(rm.smtp?.username, 180, prev.messaging.smtp.username),
+        password: resolveSecretUpdate(rm.smtp?.password, prev.messaging.smtp.password),
+        fromEmail: cleanStr(rm.smtp?.fromEmail, 180, prev.messaging.smtp.fromEmail),
+        fromName: cleanStr(rm.smtp?.fromName, 100, prev.messaging.smtp.fromName),
+      },
+    },
+    crm: {
+      hubspot: {
+        enabled: cleanBool(rc.hubspot?.enabled, prev.crm.hubspot.enabled),
+        portalId: cleanStr(rc.hubspot?.portalId, 80, prev.crm.hubspot.portalId),
+        accessToken: resolveSecretUpdate(rc.hubspot?.accessToken, prev.crm.hubspot.accessToken),
+        syncNewCustomers: cleanBool(rc.hubspot?.syncNewCustomers, prev.crm.hubspot.syncNewCustomers),
+        syncServiceRequests: cleanBool(rc.hubspot?.syncServiceRequests, prev.crm.hubspot.syncServiceRequests),
+      },
+      zoho: {
+        enabled: cleanBool(rc.zoho?.enabled, prev.crm.zoho.enabled),
+        region: rc.zoho?.region === 'com' || rc.zoho?.region === 'eu' ? rc.zoho.region : 'in',
+        clientId: cleanStr(rc.zoho?.clientId, 180, prev.crm.zoho.clientId),
+        refreshToken: resolveSecretUpdate(rc.zoho?.refreshToken, prev.crm.zoho.refreshToken),
+        syncNewCustomers: cleanBool(rc.zoho?.syncNewCustomers, prev.crm.zoho.syncNewCustomers),
+      },
+      salesforce: {
+        enabled: cleanBool(rc.salesforce?.enabled, prev.crm.salesforce.enabled),
+        instanceUrl: cleanStr(rc.salesforce?.instanceUrl, 240, prev.crm.salesforce.instanceUrl),
+        clientId: cleanStr(rc.salesforce?.clientId, 200, prev.crm.salesforce.clientId),
+        accessToken: resolveSecretUpdate(rc.salesforce?.accessToken, prev.crm.salesforce.accessToken),
+      },
+      supportWidget: {
+        provider: ['none', 'tawk', 'crisp', 'freshdesk', 'whatsapp'].includes(String(rc.supportWidget?.provider))
+          ? (rc.supportWidget?.provider as PlatformIntegrationsConfig['crm']['supportWidget']['provider'])
+          : prev.crm.supportWidget.provider,
+        widgetIdOrLink: cleanStr(rc.supportWidget?.widgetIdOrLink, 240, prev.crm.supportWidget.widgetIdOrLink),
+        autoCreateTickets: cleanBool(rc.supportWidget?.autoCreateTickets, prev.crm.supportWidget.autoCreateTickets),
+      },
+    },
+    maps: {
+      googleMaps: {
+        enabled: cleanBool(rmap.enabled, prev.maps.googleMaps.enabled),
+        browserApiKey: cleanStr(rmap.browserApiKey, 180, prev.maps.googleMaps.browserApiKey),
+        serverGeocodingKey: resolveSecretUpdate(rmap.serverGeocodingKey, prev.maps.googleMaps.serverGeocodingKey),
+        defaultLat: cleanNum(rmap.defaultLat, prev.maps.googleMaps.defaultLat, -90, 90),
+        defaultLng: cleanNum(rmap.defaultLng, prev.maps.googleMaps.defaultLng, -180, 180),
+        maxDeliveryRadiusKm: cleanNum(rmap.maxDeliveryRadiusKm, prev.maps.googleMaps.maxDeliveryRadiusKm, 1, 200),
+        fallbackOnQuotaExceeded: cleanBool(rmap.fallbackOnQuotaExceeded, prev.maps.googleMaps.fallbackOnQuotaExceeded),
+      },
+    },
+    analytics: {
+      ga4Enabled: cleanBool(ran.ga4Enabled, prev.analytics.ga4Enabled),
+      ga4MeasurementId: cleanStr(ran.ga4MeasurementId, 40, prev.analytics.ga4MeasurementId).toUpperCase(),
+      firebaseAppId: cleanStr(ran.firebaseAppId, 160, prev.analytics.firebaseAppId),
+      sentryDsn: cleanStr(ran.sentryDsn, 260, prev.analytics.sentryDsn),
+      crashlyticsEnabled: cleanBool(ran.crashlyticsEnabled, prev.analytics.crashlyticsEnabled),
+      crashMonitoringEnabled: cleanBool(ran.crashMonitoringEnabled, prev.analytics.crashMonitoringEnabled),
+    },
+    automation: {
+      zapierWebhookUrl: cleanStr(raut.zapierWebhookUrl, 300, prev.automation.zapierWebhookUrl),
+      makeWebhookUrl: cleanStr(raut.makeWebhookUrl, 300, prev.automation.makeWebhookUrl),
+      n8nWebhookUrl: cleanStr(raut.n8nWebhookUrl, 300, prev.automation.n8nWebhookUrl),
+      customWebhookUrl: cleanStr(raut.customWebhookUrl, 300, prev.automation.customWebhookUrl),
+      webhookSecret: resolveSecretUpdate(raut.webhookSecret, prev.automation.webhookSecret),
+      enabledEvents: {
+        job_created: cleanBool(raut.enabledEvents?.job_created, prev.automation.enabledEvents.job_created),
+        payment_paid: cleanBool(raut.enabledEvents?.payment_paid, prev.automation.enabledEvents.payment_paid),
+        print_completed: cleanBool(raut.enabledEvents?.print_completed, prev.automation.enabledEvents.print_completed),
+        service_request_submitted: cleanBool(raut.enabledEvents?.service_request_submitted, prev.automation.enabledEvents.service_request_submitted),
+        customer_registered: cleanBool(raut.enabledEvents?.customer_registered, prev.automation.enabledEvents.customer_registered),
+        crash_reported: cleanBool(raut.enabledEvents?.crash_reported, prev.automation.enabledEvents.crash_reported),
+      },
+    },
+    extras: {
+      storageBackup: {
+        provider: ['none', 's3', 'r2', 'gdrive'].includes(String(rex.storageBackup?.provider))
+          ? (rex.storageBackup?.provider as PlatformIntegrationsConfig['extras']['storageBackup']['provider'])
+          : prev.extras.storageBackup.provider,
+        endpointOrBucket: cleanStr(rex.storageBackup?.endpointOrBucket, 240, prev.extras.storageBackup.endpointOrBucket),
+        accessKey: cleanStr(rex.storageBackup?.accessKey, 180, prev.extras.storageBackup.accessKey),
+        secretKey: resolveSecretUpdate(rex.storageBackup?.secretKey, prev.extras.storageBackup.secretKey),
+        autoArchiveDays: cleanNum(rex.storageBackup?.autoArchiveDays, prev.extras.storageBackup.autoArchiveDays, 1, 3650),
+      },
+      accountingGst: {
+        enabled: cleanBool(rex.accountingGst?.enabled, prev.extras.accountingGst.enabled),
+        gstin: cleanStr(rex.accountingGst?.gstin, 20, prev.extras.accountingGst.gstin).toUpperCase(),
+        legalName: cleanStr(rex.accountingGst?.legalName, 140, prev.extras.accountingGst.legalName),
+        hsnSacCode: cleanStr(rex.accountingGst?.hsnSacCode, 20, prev.extras.accountingGst.hsnSacCode) || '998912',
+        gstRatePercent: cleanNum(rex.accountingGst?.gstRatePercent, prev.extras.accountingGst.gstRatePercent, 0, 28),
+        tallyOrZohoSyncUrl: cleanStr(rex.accountingGst?.tallyOrZohoSyncUrl, 300, prev.extras.accountingGst.tallyOrZohoSyncUrl),
+      },
+      system: {
+        googleSiteVerification: cleanStr(rex.system?.googleSiteVerification, 140, prev.extras.system.googleSiteVerification),
+        facebookDomainVerification: cleanStr(rex.system?.facebookDomainVerification, 140, prev.extras.system.facebookDomainVerification),
+        maintenanceMode: cleanBool(rex.system?.maintenanceMode, prev.extras.system.maintenanceMode),
+        maintenanceMessage: cleanStr(rex.system?.maintenanceMessage, 280, prev.extras.system.maintenanceMessage),
+      },
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function maskPlatformIntegrationsForAdmin(cfg: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
+  return {
+    ...cfg,
+    payments: {
+      ...cfg.payments,
+      stripe: {
+        ...cfg.payments.stripe,
+        secretKey: cfg.payments.stripe.secretKey ? SECRET_MASK : '',
+        secretKeyConfigured: Boolean(cfg.payments.stripe.secretKey),
+        webhookSecret: cfg.payments.stripe.webhookSecret ? SECRET_MASK : '',
+        webhookSecretConfigured: Boolean(cfg.payments.stripe.webhookSecret),
+      },
+      paypal: {
+        ...cfg.payments.paypal,
+        clientSecret: cfg.payments.paypal.clientSecret ? SECRET_MASK : '',
+        clientSecretConfigured: Boolean(cfg.payments.paypal.clientSecret),
+      },
+      square: {
+        ...cfg.payments.square,
+        accessToken: cfg.payments.square.accessToken ? SECRET_MASK : '',
+        accessTokenConfigured: Boolean(cfg.payments.square.accessToken),
+      },
+    },
+    auth: {
+      ...cfg.auth,
+      googleOAuth: {
+        ...cfg.auth.googleOAuth,
+        clientSecret: cfg.auth.googleOAuth.clientSecret ? SECRET_MASK : '',
+        clientSecretConfigured: Boolean(cfg.auth.googleOAuth.clientSecret),
+      },
+      auth0: {
+        ...cfg.auth.auth0,
+        clientSecret: cfg.auth.auth0.clientSecret ? SECRET_MASK : '',
+        clientSecretConfigured: Boolean(cfg.auth.auth0.clientSecret),
+      },
+      okta: {
+        ...cfg.auth.okta,
+        clientSecret: cfg.auth.okta.clientSecret ? SECRET_MASK : '',
+        clientSecretConfigured: Boolean(cfg.auth.okta.clientSecret),
+      },
+    },
+    messaging: {
+      ...cfg.messaging,
+      twilio: {
+        ...cfg.messaging.twilio,
+        authToken: cfg.messaging.twilio.authToken ? SECRET_MASK : '',
+        authTokenConfigured: Boolean(cfg.messaging.twilio.authToken),
+      },
+      fcm: {
+        ...cfg.messaging.fcm,
+        serverKeyOrJson: cfg.messaging.fcm.serverKeyOrJson ? SECRET_MASK : '',
+        serverKeyConfigured: Boolean(cfg.messaging.fcm.serverKeyOrJson),
+      },
+      whatsappCloudOverride: {
+        ...cfg.messaging.whatsappCloudOverride,
+        verifyToken: cfg.messaging.whatsappCloudOverride.verifyToken ? SECRET_MASK : '',
+        verifyTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.verifyToken),
+        accessToken: cfg.messaging.whatsappCloudOverride.accessToken ? SECRET_MASK : '',
+        accessTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.accessToken),
+      },
+      smtp: {
+        ...cfg.messaging.smtp,
+        password: cfg.messaging.smtp.password ? SECRET_MASK : '',
+        passwordConfigured: Boolean(cfg.messaging.smtp.password),
+      },
+    },
+    crm: {
+      ...cfg.crm,
+      hubspot: {
+        ...cfg.crm.hubspot,
+        accessToken: cfg.crm.hubspot.accessToken ? SECRET_MASK : '',
+        accessTokenConfigured: Boolean(cfg.crm.hubspot.accessToken),
+      },
+      zoho: {
+        ...cfg.crm.zoho,
+        refreshToken: cfg.crm.zoho.refreshToken ? SECRET_MASK : '',
+        refreshTokenConfigured: Boolean(cfg.crm.zoho.refreshToken),
+      },
+      salesforce: {
+        ...cfg.crm.salesforce,
+        accessToken: cfg.crm.salesforce.accessToken ? SECRET_MASK : '',
+        accessTokenConfigured: Boolean(cfg.crm.salesforce.accessToken),
+      },
+    },
+    maps: {
+      googleMaps: {
+        ...cfg.maps.googleMaps,
+        serverGeocodingKey: cfg.maps.googleMaps.serverGeocodingKey ? SECRET_MASK : '',
+        serverGeocodingKeyConfigured: Boolean(cfg.maps.googleMaps.serverGeocodingKey),
+      },
+    },
+    automation: {
+      ...cfg.automation,
+      webhookSecret: cfg.automation.webhookSecret ? SECRET_MASK : '',
+      webhookSecretConfigured: Boolean(cfg.automation.webhookSecret),
+    },
+    extras: {
+      ...cfg.extras,
+      storageBackup: {
+        ...cfg.extras.storageBackup,
+        secretKey: cfg.extras.storageBackup.secretKey ? SECRET_MASK : '',
+        secretKeyConfigured: Boolean(cfg.extras.storageBackup.secretKey),
+      },
+    },
+  };
+}
+
+function buildPublicPlatformIntegrations(cfg: PlatformIntegrationsConfig): PlatformPublicIntegrations {
+  const ga4Clean = /^G-[A-Z0-9]{6,14}$/i.test(cfg.analytics.ga4MeasurementId || '')
+    ? cfg.analytics.ga4MeasurementId
+    : '';
+  return {
+    ga4Enabled: Boolean(cfg.analytics.ga4Enabled && ga4Clean),
+    ga4MeasurementId: ga4Clean,
+    crashMonitoringEnabled: Boolean(cfg.analytics.crashMonitoringEnabled),
+    mapsBrowserKey: cfg.maps.googleMaps.enabled ? cfg.maps.googleMaps.browserApiKey : '',
+    defaultLat: cfg.maps.googleMaps.defaultLat || 26.8467,
+    defaultLng: cfg.maps.googleMaps.defaultLng || 80.9462,
+    supportWidget: {
+      provider: cfg.crm.supportWidget.provider,
+      widgetIdOrLink: cfg.crm.supportWidget.widgetIdOrLink,
+    },
+    maintenanceMode: Boolean(cfg.extras.system.maintenanceMode),
+    maintenanceMessage: cfg.extras.system.maintenanceMessage || '',
+    googleSiteVerification: cfg.extras.system.googleSiteVerification || '',
+    facebookDomainVerification: cfg.extras.system.facebookDomainVerification || '',
+    gstEnabled: Boolean(cfg.extras.accountingGst.enabled),
+    gstRatePercent: cfg.extras.accountingGst.gstRatePercent || 18,
+    gstin: cfg.extras.accountingGst.gstin || '',
+    authProviders: {
+      customerSso: Boolean(cfg.auth.enableCustomerSso),
+      googleEnabled: Boolean(cfg.auth.googleOAuth.enabled && cfg.auth.googleOAuth.clientId),
+      auth0Enabled: Boolean(cfg.auth.auth0.enabled && cfg.auth.auth0.domain && cfg.auth.auth0.clientId),
+      oktaEnabled: Boolean(cfg.auth.okta.enabled && cfg.auth.okta.issuerUrl && cfg.auth.okta.clientId),
+      firebaseEnabled: Boolean(cfg.auth.firebaseAuth.enabled && cfg.auth.firebaseAuth.projectId),
+    },
+  };
+}
+
+function isSafeExternalHttpUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendSignedWebhookPost(
+  target: string,
+  url: string,
+  eventName: string,
+  payload: Record<string, unknown>,
+  secret: string
+): Promise<WebhookDeliveryLog> {
+  const id = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  const safePreview = url.replace(/([?&](token|key|secret)=)[^&]+/gi, '$1****').slice(0, 90);
+  if (!isSafeExternalHttpUrl(url)) {
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: false,
+      statusCode: 0,
+      message: 'Blocked unsafe or invalid external URL (must be public https/http).',
+      timestamp,
+    };
+  }
+
+  const bodyStr = JSON.stringify({
+    event: eventName,
+    app: 'PrintFlow',
+    timestamp,
+    data: payload,
+  });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-PrintFlow-Event': eventName,
+  };
+  if (secret) {
+    const sig = crypto.createHmac('sha256', secret).update(bodyStr).digest('hex');
+    headers['X-PrintFlow-Signature'] = `sha256=${sig}`;
+  }
+
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+      signal: AbortSignal.timeout(7000),
+    });
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: resp.ok,
+      statusCode: resp.status,
+      message: resp.ok ? `HTTP ${resp.status} Delivered` : `HTTP ${resp.status} Failed`,
+      timestamp,
+    };
+  } catch (err) {
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: false,
+      statusCode: 0,
+      message: err instanceof Error ? err.message.slice(0, 140) : 'Network dispatch failed',
+      timestamp,
+    };
+  }
+}
+
+function appendWebhookLog(log: WebhookDeliveryLog): void {
+  store.webhookLogs.unshift(log);
+  if (store.webhookLogs.length > 50) {
+    store.webhookLogs = store.webhookLogs.slice(0, 50);
+  }
+}
+
+async function dispatchAutomationWebhooks(
+  eventName: keyof PlatformIntegrationsConfig['automation']['enabledEvents'] | 'test_ping',
+  payload: Record<string, unknown>,
+  targetFilter?: string
+): Promise<WebhookDeliveryLog[]> {
+  if (!store?.platformIntegrations) return [];
+  const cfg = store.platformIntegrations;
+  if (eventName !== 'test_ping' && !cfg.automation.enabledEvents[eventName]) {
+    return [];
+  }
+
+  const targets: Array<{ name: string; url: string }> = [
+    { name: 'zapier', url: cfg.automation.zapierWebhookUrl },
+    { name: 'make', url: cfg.automation.makeWebhookUrl },
+    { name: 'n8n', url: cfg.automation.n8nWebhookUrl },
+    { name: 'custom', url: cfg.automation.customWebhookUrl },
+  ].filter((t) => Boolean(t.url && (!targetFilter || targetFilter === t.name)));
+
+  const results: WebhookDeliveryLog[] = [];
+  for (const tgt of targets) {
+    const resLog = await sendSignedWebhookPost(
+      tgt.name,
+      tgt.url,
+      eventName,
+      payload,
+      cfg.automation.webhookSecret
+    );
+    appendWebhookLog(resLog);
+    results.push(resLog);
+  }
+
+  // Automatic CRM Contact Sync (HubSpot) when enabled
+  if (
+    (eventName === 'customer_registered' && cfg.crm.hubspot.enabled && cfg.crm.hubspot.syncNewCustomers && cfg.crm.hubspot.accessToken) ||
+    (targetFilter === 'hubspot' && cfg.crm.hubspot.accessToken)
+  ) {
+    const hsId = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    try {
+      const hsResp = await fetch('https://api.hubapi.com/crm/v3/objects/contacts', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.crm.hubspot.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          properties: {
+            firstname: String(payload.customerName || payload.name || 'PrintFlow Customer'),
+            phone: String(payload.customerPhone || payload.phone || ''),
+            lifecyclestage: 'lead',
+          },
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      const log: WebhookDeliveryLog = {
+        id: hsId,
+        event: eventName,
+        target: 'hubspot',
+        urlPreview: 'api.hubapi.com/crm/v3/objects/contacts',
+        ok: hsResp.ok || hsResp.status === 409,
+        statusCode: hsResp.status,
+        message: hsResp.ok
+          ? 'HubSpot Contact Synced'
+          : hsResp.status === 409
+          ? 'HubSpot Contact Already Exists'
+          : `HubSpot HTTP ${hsResp.status}`,
+        timestamp: ts,
+      };
+      appendWebhookLog(log);
+      results.push(log);
+    } catch (err) {
+      const log: WebhookDeliveryLog = {
+        id: hsId,
+        event: eventName,
+        target: 'hubspot',
+        urlPreview: 'api.hubapi.com/crm/v3/objects/contacts',
+        ok: false,
+        statusCode: 0,
+        message: err instanceof Error ? err.message.slice(0, 140) : 'HubSpot network error',
+        timestamp: ts,
+      };
+      appendWebhookLog(log);
+      results.push(log);
+    }
+  }
+
+  // Automatic Accounting/Tally sync webhook on payment_paid when URL is set
+  if (
+    ((eventName === 'payment_paid' && cfg.extras.accountingGst.enabled) || targetFilter === 'tally') &&
+    cfg.extras.accountingGst.tallyOrZohoSyncUrl
+  ) {
+    const accLog = await sendSignedWebhookPost(
+      'accounting_gst',
+      cfg.extras.accountingGst.tallyOrZohoSyncUrl,
+      eventName,
+      {
+        ...payload,
+        gstin: cfg.extras.accountingGst.gstin,
+        hsnSacCode: cfg.extras.accountingGst.hsnSacCode,
+        gstRatePercent: cfg.extras.accountingGst.gstRatePercent,
+      },
+      cfg.automation.webhookSecret
+    );
+    appendWebhookLog(accLog);
+    results.push(accLog);
+  }
+
+  if (results.length > 0) {
+    saveStore(store);
+  }
+  return results;
+}
+
 function createDefaultShop(overrides?: Partial<BusinessSettings>): ShopConfig {
   return {
     id: 'shop-main',
@@ -812,6 +1504,28 @@ function loadStore(): StoreSchema {
       const announcements: AnnouncementItem[] = Array.isArray(rawExtended.announcements)
         ? rawExtended.announcements
         : [];
+      const platformIntegrations = mergePlatformIntegrations(rawExtended.platformIntegrations || null);
+      const crashLogs: CrashTelemetryEvent[] = Array.isArray(rawExtended.crashLogs)
+        ? rawExtended.crashLogs.slice(0, 50)
+        : [];
+      const webhookLogs: WebhookDeliveryLog[] = Array.isArray(rawExtended.webhookLogs)
+        ? rawExtended.webhookLogs.slice(0, 50)
+        : [];
+      const rawAutoTemplates: FormAutomationTemplate[] = Array.isArray(
+        rawExtended.formAutomationTemplates
+      )
+        ? rawExtended.formAutomationTemplates
+        : createDefaultFormAutomationTemplates();
+      const formAutomationTemplates: FormAutomationTemplate[] = upgradeFormAutomationTemplatesList(
+        rawAutoTemplates,
+        true
+      ).templates;
+      const formAutomationRuns: FormAutomationRun[] = Array.isArray(rawExtended.formAutomationRuns)
+        ? rawExtended.formAutomationRuns.slice(0, 40)
+        : [];
+      const processedMutationIds: string[] = Array.isArray(rawExtended.processedMutationIds)
+        ? rawExtended.processedMutationIds.slice(-300)
+        : [];
 
       const migrated: StoreSchema = {
         shops,
@@ -826,6 +1540,12 @@ function loadStore(): StoreSchema {
         adminAuth: parsed.adminAuth || null,
         platformSettings,
         commissionPayouts,
+        platformIntegrations,
+        crashLogs,
+        webhookLogs,
+        formAutomationTemplates,
+        formAutomationRuns,
+        processedMutationIds,
       };
       saveStore(migrated);
       return migrated;
@@ -852,6 +1572,12 @@ function loadStore(): StoreSchema {
       commissionNote: 'Pay pending admin commission via UPI QR & submit UTR for verification.',
     },
     commissionPayouts: [],
+    platformIntegrations: createDefaultPlatformIntegrations(),
+    crashLogs: [],
+    webhookLogs: [],
+    formAutomationTemplates: createDefaultFormAutomationTemplates(),
+    formAutomationRuns: [],
+    processedMutationIds: [],
   };
   saveStore(initial);
   return initial;
@@ -966,6 +1692,18 @@ function awardLoyaltyPointsForJob(job: PrintJob): void {
   if (job.paymentStatus !== 'paid' || job.printStatus !== 'completed' || job.loyaltyAwarded) {
     return;
   }
+  void dispatchAutomationWebhooks('print_completed', {
+    jobId: job.id,
+    code: job.code,
+    shopId: job.shopId,
+    shopName: job.shopName,
+    customerName: job.customerName,
+    customerPhone: maskPhone(job.customerPhone),
+    printablePages: job.printablePages,
+    copies: job.options.copies,
+    totalAmount: job.pricingBreakdown?.totalAmount ?? 0,
+    assignedPrinter: job.assignedPrinter,
+  });
   if (
     job.paymentMethod === 'loyalty_points' ||
     job.paymentMethod === 'admin_free' ||
@@ -1000,6 +1738,16 @@ function awardLoyaltyPointsForJob(job: PrintJob): void {
 function applyJobCommission(job: PrintJob, shop: ShopConfig): void {
   const method = job.paymentMethod || '';
   const gross = Number(job.pricingBreakdown?.totalAmount || 0);
+  void dispatchAutomationWebhooks('payment_paid', {
+    jobId: job.id,
+    code: job.code,
+    shopId: job.shopId,
+    shopName: job.shopName,
+    customerName: job.customerName,
+    paymentMethod: method,
+    amount: gross,
+    utrNumber: job.utrNumber || '',
+  });
   if (method === 'admin_free' || method === 'loyalty_points' || gross <= 0) {
     job.commissionPercent = 0;
     job.commissionAmount = 0;
@@ -2313,8 +3061,17 @@ function resolveClientServerUrl(rawOverride: unknown, fallbackUrl: string): stri
 }
 
 async function sendWhatsAppReply(toPhone: string, messageBody: string): Promise<void> {
-  const token = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-  const phoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const waOv = store.platformIntegrations?.messaging?.whatsappCloudOverride;
+  const token = (
+    (waOv?.enabled && waOv.accessToken ? waOv.accessToken : '') ||
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    ''
+  ).trim();
+  const phoneId = (
+    (waOv?.enabled && waOv.phoneNumberId ? waOv.phoneNumberId : '') ||
+    process.env.WHATSAPP_PHONE_NUMBER_ID ||
+    ''
+  ).trim();
   if (!token || !phoneId) return;
   try {
     await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}/messages`, {
@@ -2382,6 +3139,140 @@ function classifyPortConnection(portOrUri: string, driverOrName = ''): {
     return { connectionType: 'virtual', ipAddress };
   }
   return { connectionType: 'unknown', ipAddress };
+}
+
+function evaluatePrinterReadiness(
+  printer: SystemPrinterInfo,
+  opts: { pcOnline?: boolean; liveIpReachable?: boolean } = {}
+): SystemPrinterInfo {
+  const statusStr = String(printer.status || 'Ready').trim();
+  const conn = printer.connectionType || 'unknown';
+  const isVirtual =
+    conn === 'virtual' ||
+    /pdf|xps|onenote|fax|portprompt|nul:|file:/i.test(`${printer.name} ${printer.driver} ${printer.portName || ''}`);
+  const workOffline = Boolean(printer.workOffline);
+  const badStatus = /offline|error|stopped|paused|dooropen|notoner|outofpaper|paperjam|notavailable|disabled/i.test(
+    statusStr
+  );
+
+  let isOnline = !workOffline && !badStatus;
+  if (printer.source === 'windows_agent') {
+    isOnline = isOnline && opts.pcOnline !== false;
+  } else if (
+    (printer.source === 'admin_pc_usb' || printer.source === 'admin_pc_manual') &&
+    opts.pcOnline === false &&
+    printer.lastSeenAt
+  ) {
+    // Allow brief window (5 min) after 1-click pickup cmd even if background agent isn't installed yet
+    const ageMs = Date.now() - new Date(printer.lastSeenAt).getTime();
+    if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1000) {
+      isOnline = false;
+    }
+  }
+  if (opts.liveIpReachable === false) {
+    isOnline = false;
+  } else if (opts.liveIpReachable === true) {
+    isOnline = !workOffline && !badStatus;
+  }
+
+  const isReady = isOnline && !isVirtual;
+  return {
+    ...printer,
+    connectionType: isVirtual ? 'virtual' : conn,
+    workOffline,
+    isOnline,
+    isReady,
+  };
+}
+
+function createDefaultFormAutomationTemplates(): FormAutomationTemplate[] {
+  return buildBuiltinFormAutomationPresets();
+}
+
+function upgradeFormAutomationTemplatesList(
+  existingList: FormAutomationTemplate[],
+  onlyAutoUpgradeLegacyPack = false
+): { templates: FormAutomationTemplate[]; addedCount: number; upgradedCount: number } {
+  const presets = buildBuiltinFormAutomationPresets();
+  const next = existingList.map((t) => ({
+    ...t,
+    fieldMappings: Array.isArray(t.fieldMappings) ? [...t.fieldMappings] : [],
+  }));
+  let addedCount = 0;
+  let upgradedCount = 0;
+
+  for (const preset of presets) {
+    const matchIdx = next.findIndex(
+      (t) => t.id === preset.id || (preset.presetKey && t.presetKey === preset.presetKey)
+    );
+    if (matchIdx === -1) {
+      // During silent boot migration, only auto-populate missing govt presets if still on legacy <=3-pack or matching preset id not removed intentionally?
+      // Actually if <= 4 templates or force explicit upgrade, add missing govt forms cleanly:
+      if (!onlyAutoUpgradeLegacyPack || existingList.length <= 4) {
+        next.push(preset);
+        addedCount++;
+      }
+      continue;
+    }
+
+    const cur = next[matchIdx];
+    const curVer = Number(cur.version || 1);
+    const targetVer = Number(preset.version || LATEST_PRESET_PACK_VERSION);
+    if (curVer < targetVer || !onlyAutoUpgradeLegacyPack) {
+      const mergedMappings = [...cur.fieldMappings];
+      for (const pm of preset.fieldMappings) {
+        const existsMap = mergedMappings.some(
+          (cm) => cm.id === pm.id || (cm.sourceKey && cm.sourceKey === pm.sourceKey)
+        );
+        if (!existsMap) {
+          mergedMappings.push(pm);
+        } else {
+          const cmIdx = mergedMappings.findIndex((cm) => cm.id === pm.id);
+          if (cmIdx >= 0) {
+            mergedMappings[cmIdx] = {
+              ...mergedMappings[cmIdx],
+              portalSelector: pm.portalSelector,
+              fieldType: pm.fieldType || mergedMappings[cmIdx].fieldType,
+              placeholderHint: pm.placeholderHint || mergedMappings[cmIdx].placeholderHint,
+            };
+          }
+        }
+      }
+      next[matchIdx] = {
+        ...cur,
+        presetKey: preset.presetKey,
+        version: targetVer,
+        category: preset.category,
+        portalType: preset.portalType,
+        authMode: cur.authMode || preset.authMode,
+        usernameSelector: preset.usernameSelector,
+        passwordSelector: preset.passwordSelector,
+        captchaSelector: preset.captchaSelector,
+        loginSubmitSelector: preset.loginSubmitSelector,
+        otpPromptKeywords: preset.otpPromptKeywords,
+        serviceSelectKeywords:
+          Array.isArray(cur.serviceSelectKeywords) && cur.serviceSelectKeywords.length > 0
+            ? Array.from(new Set([...cur.serviceSelectKeywords, ...preset.serviceSelectKeywords]))
+            : preset.serviceSelectKeywords,
+        selfDeclarationUploadSelector:
+          cur.selfDeclarationUploadSelector || preset.selfDeclarationUploadSelector,
+        submitButtonSelector: preset.submitButtonSelector,
+        fieldMappings: mergedMappings,
+        updatedAt: new Date().toISOString(),
+      };
+      upgradedCount++;
+    }
+  }
+
+  return { templates: next, addedCount, upgradedCount };
+}
+
+function maskAutomationTemplateForAdmin(tpl: FormAutomationTemplate): FormAutomationTemplate {
+  return {
+    ...tpl,
+    portalPasswordConfigured: Boolean(tpl.portalPassword),
+    portalPassword: tpl.portalPassword ? SECRET_MASK : '',
+  };
 }
 
 function isDisallowedProbeTarget(host: string): boolean {
@@ -2456,7 +3347,7 @@ async function detectOsInstalledPrinters(): Promise<SystemPrinterInfo[]> {
   if (process.platform === 'win32') {
     try {
       const psCmd =
-        '$pm=@{}; Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; Get-Printer | Select-Object Name,DriverName,PrinterStatus,Default,PortName | ForEach-Object { [PSCustomObject]@{ Name=$_.Name; DriverName=$_.DriverName; PrinterStatus=[string]$_.PrinterStatus; Default=[bool]$_.Default; PortName=$_.PortName; HostAddress=if($_.PortName -and $pm.ContainsKey($_.PortName)){ $pm[$_.PortName] }else{ "" } } } | ConvertTo-Json -Compress';
+        '$pm=@{}; Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; $wm=@{}; Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue | ForEach-Object { if($_.Name){ $wm[$_.Name]=$_ } }; Get-Printer | Select-Object Name,DriverName,PrinterStatus,Default,PortName | ForEach-Object { $w=$wm[$_.Name]; $wo=if($w){[bool]$w.WorkOffline}else{$false}; $ws=if($w -and $w.PrinterStatus){[int]$w.PrinterStatus}else{3}; [PSCustomObject]@{ Name=$_.Name; DriverName=$_.DriverName; PrinterStatus=[string]$_.PrinterStatus; Default=[bool]$_.Default; PortName=$_.PortName; WorkOffline=($wo -or $ws -eq 7); HostAddress=if($_.PortName -and $pm.ContainsKey($_.PortName)){ $pm[$_.PortName] }else{ "" } } } | ConvertTo-Json -Compress';
       const { stdout } = await execFileAsync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psCmd],
@@ -2471,6 +3362,7 @@ async function detectOsInstalledPrinters(): Promise<SystemPrinterInfo[]> {
               PrinterStatus?: string | number;
               Default?: boolean;
               PortName?: string;
+              WorkOffline?: boolean;
               HostAddress?: string;
             }
           | Array<{
@@ -2479,6 +3371,7 @@ async function detectOsInstalledPrinters(): Promise<SystemPrinterInfo[]> {
               PrinterStatus?: string | number;
               Default?: boolean;
               PortName?: string;
+              WorkOffline?: boolean;
               HostAddress?: string;
             }>;
         const list = Array.isArray(parsed) ? parsed : [parsed];
@@ -2488,16 +3381,21 @@ async function detectOsInstalledPrinters(): Promise<SystemPrinterInfo[]> {
           const portName = String(item?.PortName || '').trim();
           const driver = String(item?.DriverName || 'Windows Spooler').trim();
           const classified = classifyPortConnection(portName || String(item?.HostAddress || ''), driver);
-          printers.set(name, {
+          const workOffline = Boolean(item?.WorkOffline);
+          printers.set(
             name,
-            driver,
-            status: String(item?.PrinterStatus ?? 'Ready').trim(),
-            isDefault: Boolean(item?.Default),
-            source: 'system_windows',
-            connectionType: classified.connectionType,
-            portName: portName || undefined,
-            ipAddress: String(item?.HostAddress || '').trim() || classified.ipAddress,
-          });
+            evaluatePrinterReadiness({
+              name,
+              driver,
+              status: workOffline ? 'Offline' : String(item?.PrinterStatus ?? 'Ready').trim(),
+              isDefault: Boolean(item?.Default),
+              source: 'system_windows',
+              connectionType: classified.connectionType,
+              portName: portName || undefined,
+              ipAddress: String(item?.HostAddress || '').trim() || classified.ipAddress,
+              workOffline,
+            })
+          );
         }
       }
     } catch {
@@ -2676,12 +3574,21 @@ async function startServer() {
         .filter((sv) => sv.active && sv.shopId === shop.id)
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '')),
       shops: getPublicShops(),
+      platformPublic: buildPublicPlatformIntegrations(store.platformIntegrations),
     });
   });
 
   // Google Maps Geocoding Proxy (forward ?address= or reverse ?lat=&lng=)
   app.get('/api/maps/geocode', async (req, res) => {
-    const mapsKey = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+    const dbMapsKey = store.platformIntegrations?.maps?.googleMaps?.enabled
+      ? store.platformIntegrations.maps.googleMaps.serverGeocodingKey
+      : '';
+    const mapsKey = (
+      process.env.GOOGLE_MAPS_API_KEY ||
+      process.env.VITE_GOOGLE_MAPS_API_KEY ||
+      dbMapsKey ||
+      ''
+    ).trim();
     const latRaw = Number(req.query.lat);
     const lngRaw = Number(req.query.lng);
     const address = String(req.query.address || '').trim().slice(0, 220);
@@ -2852,6 +3759,15 @@ async function startServer() {
       };
     }
     saveStore(store);
+
+    void dispatchAutomationWebhooks('customer_registered', {
+      phone: maskPhone(phoneKey),
+      customerPhone: phoneKey,
+      customerName: name,
+      shopId: targetShop.id,
+      shopName: targetShop.settings.shopName,
+      createdAt: now,
+    });
 
     const token = signCustomerToken(phoneKey);
     const payload = buildCustomerAuthPayload(phoneKey);
@@ -3135,6 +4051,22 @@ async function startServer() {
           : {}),
       };
       const pricingBreakdown = computePricing(printablePages, options, settings);
+      const fraudCfg = store.platformIntegrations?.payments?.fraudGuard;
+      if (
+        fraudCfg?.enabled &&
+        fraudCfg.maxSingleOrderAmount > 0 &&
+        pricingBreakdown.totalAmount > fraudCfg.maxSingleOrderAmount
+      ) {
+        try {
+          if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+        } catch {
+          // ignore cleanup error
+        }
+        res.status(400).json({
+          error: `Order amount (₹${pricingBreakdown.totalAmount}) exceeds platform fraud guard limit (₹${fraudCfg.maxSingleOrderAmount}). Please split into smaller batches or contact Main Admin.`,
+        });
+        return;
+      }
       const needsPhotoApproval = isPhotoPrintApprovalNeeded(options, settings, file.mimetype, ext);
       const printerProfile = resolvePrinterProfile(options, file.mimetype, ext);
 
@@ -3191,6 +4123,16 @@ async function startServer() {
       linkCustomerPhoneToShop(job.customerPhone, job.shopId);
       saveStore(store);
       broadcastEvent('job_created', sanitizeJobForPublic(job));
+      void dispatchAutomationWebhooks('job_created', {
+        jobId: job.id,
+        code: job.code,
+        shopId: job.shopId,
+        shopName: job.shopName,
+        customerName: job.customerName,
+        printablePages: job.printablePages,
+        totalAmount: job.pricingBreakdown.totalAmount,
+        colorMode: job.options.colorMode,
+      });
 
       const qrDataUrl = await QRCode.toDataURL(job.upiUri, {
         width: 300,
@@ -5370,7 +6312,12 @@ async function startServer() {
     const mode = req.query['hub.mode'];
     const token = String(req.query['hub.verify_token'] || '');
     const challenge = String(req.query['hub.challenge'] || '');
-    const expected = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+    const waOv = store.platformIntegrations?.messaging?.whatsappCloudOverride;
+    const expected = (
+      (waOv?.enabled && waOv.verifyToken ? waOv.verifyToken : '') ||
+      process.env.WHATSAPP_VERIFY_TOKEN ||
+      ''
+    ).trim();
 
     if (mode === 'subscribe' && expected && token === expected) {
       res.status(200).send(challenge);
@@ -5864,17 +6811,25 @@ async function startServer() {
       const portName = String(item?.portName || item?.PortName || '').trim().slice(0, 120);
       const classified = classifyPortConnection(portName || String(item?.ipAddress || ''), driver);
       const explicitConn = sanitizeConnectionType(item?.connectionType);
-      cleaned.push({
-        name,
-        driver,
-        status: String(item?.status || item?.PrinterStatus || 'Ready').trim().slice(0, 40),
-        isDefault: Boolean(item?.isDefault ?? item?.Default),
-        source: 'windows_agent',
-        connectionType: explicitConn !== 'unknown' ? explicitConn : classified.connectionType,
-        portName: portName || undefined,
-        ipAddress: String(item?.ipAddress || '').trim().slice(0, 45) || classified.ipAddress,
-        lastSeenAt: now,
-      });
+      const workOffline = Boolean(item?.workOffline ?? item?.WorkOffline);
+      const rawStatus = String(item?.status || item?.PrinterStatus || 'Ready').trim().slice(0, 40);
+      cleaned.push(
+        evaluatePrinterReadiness(
+          {
+            name,
+            driver,
+            status: workOffline ? 'Offline' : rawStatus,
+            isDefault: Boolean(item?.isDefault ?? item?.Default),
+            source: 'windows_agent',
+            connectionType: explicitConn !== 'unknown' ? explicitConn : classified.connectionType,
+            portName: portName || undefined,
+            ipAddress: String(item?.ipAddress || '').trim().slice(0, 45) || classified.ipAddress,
+            lastSeenAt: now,
+            workOffline,
+          },
+          { pcOnline: true }
+        )
+      );
       if (cleaned.length >= 60) break;
     }
 
@@ -5884,7 +6839,171 @@ async function startServer() {
     if (pcName) shop.agentDeviceName = pcName;
     saveStore(store);
     broadcastEvent('printers_updated', { shopId: shop.id, count: cleaned.length, syncedAt: now });
-    res.json({ ok: true, count: cleaned.length, syncedAt: now });
+    res.json({ ok: true, count: cleaned.length, readyCount: cleaned.filter((p) => p.isReady).length, syncedAt: now });
+  });
+
+  // Agent Offline Web Dist Bundle + Offline Snapshot / Two-Way Sync (Authenticated via X-Agent-Key)
+  app.get('/api/agent/offline-bundle', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      res.status(404).json({ error: 'Built frontend dist/ bundle not found yet.' });
+      return;
+    }
+    const entries: Array<{ name: string; data: Buffer }> = [];
+    const walkDist = (dir: string, rel = '') => {
+      for (const item of fs.readdirSync(dir)) {
+        const full = path.join(dir, item);
+        const relPath = rel ? `${rel}/${item}` : item;
+        const st = fs.statSync(full);
+        if (st.isDirectory()) walkDist(full, relPath);
+        else entries.push({ name: relPath, data: fs.readFileSync(full) });
+      }
+    };
+    walkDist(distDir);
+    const zipBuf = buildZipArchive(entries);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', String(zipBuf.length));
+    res.send(zipBuf);
+  });
+
+  app.get('/api/agent/offline-snapshot', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const isMainShop = shop.id === store.shops[0]?.id;
+    const role: AdminRole = isMainShop ? 'super_admin' : 'shop_owner';
+    res.json(buildAdminOfflineSnapshot(role, isMainShop ? 'all' : shop.id));
+  });
+
+  app.post('/api/agent/offline-sync', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop) {
+      res.status(401).json({ error: 'Invalid or missing X-Agent-Key' });
+      return;
+    }
+    const mutations = Array.isArray(req.body?.mutations) ? (req.body.mutations as OfflineSyncMutation[]) : [];
+    const isMainShop = shop.id === store.shops[0]?.id;
+    const sessionLike: AdminSessionInfo = { role: isMainShop ? 'super_admin' : 'shop_owner', shopId: isMainShop ? null : shop.id };
+    const result = processOfflineMutations(mutations, sessionLike);
+    res.json(result);
+  });
+
+  // Main-Admin PC Agent Guided Form Automation Polling & Step Updates
+  app.get('/api/agent/automation/pending', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop || shop.id !== store.shops[0]?.id) {
+      res.status(403).json({ error: 'Form automation agent access is restricted to the Main Admin primary PC only.' });
+      return;
+    }
+    const activeRuns = store.formAutomationRuns
+      .filter((r) => !['submitted', 'cancelled', 'error', 'idle'].includes(r.status))
+      .map((run) => {
+        const tpl = store.formAutomationTemplates.find((t) => t.id === run.templateId);
+        return {
+          run,
+          template: tpl || null,
+        };
+      });
+    res.json({
+      runs: activeRuns,
+      inspectRequest: pendingAutomationInspectRequest,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/agent/automation/inspect-result', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop || shop.id !== store.shops[0]?.id) {
+      res.status(403).json({ error: 'Form automation inspect restricted to Main Admin primary PC.' });
+      return;
+    }
+    const reqId = String(req.body?.requestId || pendingAutomationInspectRequest?.requestId || `insp-${Date.now()}`);
+    const rawFields = Array.isArray(req.body?.fields) ? req.body.fields : [];
+    const fields: FormAutomationScannedField[] = rawFields.slice(0, 80).map((f: Record<string, unknown>) => ({
+      tagName: String(f?.tagName || 'input').slice(0, 20),
+      inputType: String(f?.inputType || 'text').slice(0, 30),
+      label: String(f?.label || f?.nameAttr || f?.idAttr || 'Field').trim().slice(0, 100),
+      selector: String(f?.selector || '').trim().slice(0, 160),
+      nameAttr: String(f?.nameAttr || '').slice(0, 80),
+      idAttr: String(f?.idAttr || '').slice(0, 80),
+      placeholder: String(f?.placeholder || '').slice(0, 100),
+      suggestedSourceKey: String(f?.suggestedSourceKey || 'custom_field').slice(0, 60),
+    }));
+    latestAutomationInspectResult = {
+      requestId: reqId,
+      pageTitle: String(req.body?.pageTitle || 'Portal Form').slice(0, 160),
+      pageUrl: String(req.body?.pageUrl || '').slice(0, 300),
+      scannedAt: new Date().toISOString(),
+      fields: fields.filter((f) => Boolean(f.selector)),
+      detectedCaptchaSelector: String(req.body?.detectedCaptchaSelector || '').slice(0, 160) || undefined,
+      detectedSubmitSelector: String(req.body?.detectedSubmitSelector || '').slice(0, 160) || undefined,
+      detectedFileSelectors: Array.isArray(req.body?.detectedFileSelectors)
+        ? req.body.detectedFileSelectors.map((s: unknown) => String(s).slice(0, 160)).slice(0, 10)
+        : [],
+    };
+    pendingAutomationInspectRequest = null;
+    res.json({ ok: true, count: latestAutomationInspectResult.fields.length });
+  });
+
+  app.post('/api/agent/automation/:id/update', (req, res) => {
+    const shop = verifyShopAgentKey(req);
+    if (!shop || shop.id !== store.shops[0]?.id) {
+      res.status(403).json({ error: 'Form automation update restricted to Main Admin primary PC.' });
+      return;
+    }
+    const run = store.formAutomationRuns.find((r) => r.id === req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Automation run not found.' });
+      return;
+    }
+    const allowedStatuses: FormAutomationRunStatus[] = [
+      'opening_portal',
+      'filling_login',
+      'waiting_captcha',
+      'waiting_otp',
+      'selecting_service',
+      'filling_fields',
+      'staging_documents',
+      'awaiting_admin_submit_permission',
+      'submitted',
+      'error',
+    ];
+    const nextStatus = String(req.body?.status || '').trim() as FormAutomationRunStatus;
+    if (allowedStatuses.includes(nextStatus)) {
+      if (nextStatus === 'submitted' && !run.adminSubmitApproved) {
+        res.status(403).json({ error: 'Final form submission requires explicit Main Admin permission first.' });
+        return;
+      }
+      run.status = nextStatus;
+    }
+    if (typeof req.body?.statusMessage === 'string' && req.body.statusMessage.trim()) {
+      run.statusMessage = req.body.statusMessage.trim().slice(0, 240);
+    }
+    if (typeof req.body?.captchaPreviewBase64 === 'string') {
+      run.captchaPreviewBase64 = req.body.captchaPreviewBase64.slice(0, 350000);
+    }
+    if (typeof req.body?.stagingFolderPath === 'string' && req.body.stagingFolderPath.trim()) {
+      run.stagingFolderPath = req.body.stagingFolderPath.trim().slice(0, 220);
+    }
+    const logMsg = String(req.body?.logMessage || '').trim().slice(0, 240);
+    const logLevelRaw = String(req.body?.logLevel || 'info');
+    const logLevel: FormAutomationLogEntry['level'] =
+      logLevelRaw === 'ok' || logLevelRaw === 'warn' || logLevelRaw === 'error' ? logLevelRaw : 'info';
+    if (logMsg) {
+      run.logs.push({ timestamp: new Date().toISOString(), level: logLevel, message: logMsg });
+      if (run.logs.length > 80) run.logs = run.logs.slice(-80);
+    }
+    run.updatedAt = new Date().toISOString();
+    saveStore(store);
+    res.json({ ok: true, run });
   });
 
   // ---- Admin & Shop Owner Auth Routes ----
@@ -7591,33 +8710,57 @@ async function startServer() {
     res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop) });
   });
 
-  // Admin-Only: Detect System Installed Printers (Server OS CUPS/Windows + Admin PC Registered + Windows Agent)
+  // Admin-Only: Detect Ready & Active Printers Only by Default (Server OS + Admin PC + Live Windows Agent)
   app.get('/api/admin/printers/system', requireAdmin, async (req, res) => {
     const session = getAdminSession(req);
     const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
     if (!effectiveScope) return;
     const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
+    const includeOffline = String(req.query.includeOffline || '') === '1';
+    const pcOnline = isShopPcAgentOnline(shop);
     const osPrinters = await detectOsInstalledPrinters();
     const agentPrinters = Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : [];
     const registeredPrinters = Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [];
 
     const combined = new Map<string, SystemPrinterInfo>();
     for (const p of agentPrinters) {
-      combined.set(p.name.toLowerCase(), p);
+      combined.set(p.name.toLowerCase(), evaluatePrinterReadiness(p, { pcOnline }));
     }
     for (const p of registeredPrinters) {
-      if (!combined.has(p.name.toLowerCase())) {
-        combined.set(p.name.toLowerCase(), p);
+      const key = p.name.toLowerCase();
+      if (!combined.has(key)) {
+        let liveIpOk: boolean | undefined = undefined;
+        if (
+          p.ipAddress &&
+          (p.connectionType === 'lan' || p.connectionType === 'wifi' || p.source === 'admin_pc_network') &&
+          !isDisallowedProbeTarget(p.ipAddress)
+        ) {
+          const probePort = p.portName?.includes(':631') ? 631 : 9100;
+          liveIpOk =
+            (await tcpProbePort(p.ipAddress, probePort, 550)) ||
+            (await tcpProbePort(p.ipAddress, 631, 550)) ||
+            (await tcpProbePort(p.ipAddress, 80, 500));
+        }
+        combined.set(key, evaluatePrinterReadiness(p, { pcOnline, liveIpReachable: liveIpOk }));
       }
     }
     for (const p of osPrinters) {
-      if (!combined.has(p.name.toLowerCase())) {
-        combined.set(p.name.toLowerCase(), p);
+      const key = p.name.toLowerCase();
+      if (!combined.has(key)) {
+        combined.set(key, evaluatePrinterReadiness(p, { pcOnline: true }));
       }
     }
 
+    const allDetected = Array.from(combined.values());
+    const readyPrinters = allDetected.filter((p) => p.isReady === true);
+    const visiblePrinters = includeOffline ? allDetected : readyPrinters;
+
     res.json({
-      printers: Array.from(combined.values()),
+      printers: visiblePrinters,
+      readyCount: readyPrinters.length,
+      totalDetectedCount: allDetected.length,
+      filteredOutCount: Math.max(0, allDetected.length - readyPrinters.length),
+      pcAgentOnline: pcOnline,
       osPlatform: process.platform,
       osPrinterCount: osPrinters.length,
       agentPrinterCount: agentPrinters.length,
@@ -7982,15 +9125,130 @@ async function startServer() {
 
   app.get('/api/admin/integration-status', requireAdmin, (req, res) => {
     const baseUrl = getAppBaseUrl(req);
+    const waOv = store.platformIntegrations?.messaging?.whatsappCloudOverride;
     res.json({
-      whatsappTokenSet: Boolean((process.env.WHATSAPP_ACCESS_TOKEN || '').trim()),
-      whatsappVerifySet: Boolean((process.env.WHATSAPP_VERIFY_TOKEN || '').trim()),
-      whatsappPhoneIdSet: Boolean((process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim()),
+      whatsappTokenSet: Boolean(
+        (process.env.WHATSAPP_ACCESS_TOKEN || '').trim() || (waOv?.enabled && waOv.accessToken)
+      ),
+      whatsappVerifySet: Boolean(
+        (process.env.WHATSAPP_VERIFY_TOKEN || '').trim() || (waOv?.enabled && waOv.verifyToken)
+      ),
+      whatsappPhoneIdSet: Boolean(
+        (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim() || (waOv?.enabled && waOv.phoneNumberId)
+      ),
       paymentSecretSet: Boolean((process.env.PAYMENT_WEBHOOK_SECRET || '').trim()),
       adminEnvOverride: getEnvPasscode().length > 0,
       webhookUrl: `${baseUrl}/api/webhook/whatsapp`,
       paymentWebhookUrl: `${baseUrl}/api/webhook/payment`,
     });
+  });
+
+  // Frontend Crash Telemetry Collector (when Analytics & Crash Monitoring is enabled)
+  app.post('/api/telemetry/crash', (req, res) => {
+    if (!store.platformIntegrations?.analytics?.crashMonitoringEnabled) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+    const message = String(req.body?.message || 'Unknown error').trim().slice(0, 320);
+    const source = String(req.body?.source || 'window').trim().slice(0, 80);
+    const stack = String(req.body?.stack || '').trim().slice(0, 800) || undefined;
+    const url = String(req.body?.url || '').trim().slice(0, 240) || undefined;
+    const userAgent = String(req.headers['user-agent'] || '').trim().slice(0, 180) || undefined;
+    const entry: CrashTelemetryEvent = {
+      id: crypto.randomUUID(),
+      message,
+      source,
+      stack,
+      url,
+      userAgent,
+      timestamp: new Date().toISOString(),
+    };
+    store.crashLogs.unshift(entry);
+    if (store.crashLogs.length > 50) {
+      store.crashLogs = store.crashLogs.slice(0, 50);
+    }
+    saveStore(store);
+    void dispatchAutomationWebhooks('crash_reported', {
+      id: entry.id,
+      message: entry.message,
+      source: entry.source,
+      url: entry.url || '',
+    });
+    res.json({ ok: true, id: entry.id });
+  });
+
+  // Main Admin All-in-One Platform Integrations Hub
+  app.get('/api/admin/platform-integrations', requireSuperAdmin, (_req, res) => {
+    res.json({
+      integrations: maskPlatformIntegrationsForAdmin(store.platformIntegrations),
+      crashLogs: store.crashLogs,
+      webhookLogs: store.webhookLogs,
+    });
+  });
+
+  app.put('/api/admin/platform-integrations', requireSuperAdmin, (req, res) => {
+    const incoming = req.body as Partial<PlatformIntegrationsConfig> | undefined;
+    store.platformIntegrations = mergePlatformIntegrations(incoming, store.platformIntegrations);
+    saveStore(store);
+    broadcastEvent('settings_updated', { scope: 'platform_integrations' });
+    res.json({
+      integrations: maskPlatformIntegrationsForAdmin(store.platformIntegrations),
+      crashLogs: store.crashLogs,
+      webhookLogs: store.webhookLogs,
+    });
+  });
+
+  app.post('/api/admin/platform-integrations/test-webhook', requireSuperAdmin, async (req, res) => {
+    const target = String(req.body?.target || '').trim().toLowerCase();
+    const results = await dispatchAutomationWebhooks(
+      'test_ping',
+      {
+        test: true,
+        triggeredBy: 'main_admin',
+        message: 'Live PrintFlow automation & CRM connection test ping.',
+      },
+      target || undefined
+    );
+    if (results.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'No valid webhook URL or CRM token configured for the selected target. Save your URL first.',
+      });
+      return;
+    }
+    const first = results[0];
+    res.json({
+      ok: results.every((r) => r.ok),
+      statusCode: first.statusCode,
+      message: results.map((r) => `${r.target}: ${r.message}`).join(' | '),
+      webhookLogs: store.webhookLogs,
+    });
+  });
+
+  app.delete('/api/admin/platform-integrations/crash-logs', requireSuperAdmin, (_req, res) => {
+    store.crashLogs = [];
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/platform-integrations/backup', requireSuperAdmin, (_req, res) => {
+    const snapshot = {
+      exportedAt: new Date().toISOString(),
+      version: 'printflow-backup-v1',
+      shops: store.shops.map((s) => maskShopForAdmin(s)),
+      services: store.services,
+      serviceRequests: store.serviceRequests,
+      jobs: store.jobs,
+      announcements: store.announcements,
+      loyaltyAccounts: store.loyaltyAccounts,
+      platformSettings: store.platformSettings,
+      commissionPayouts: store.commissionPayouts,
+      platformIntegrations: maskPlatformIntegrationsForAdmin(store.platformIntegrations),
+    };
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="PrintFlow-Platform-Backup-${stamp}.json"`);
+    res.send(JSON.stringify(snapshot, null, 2));
   });
 
   // Zero-dependency PKZIP archive builder for one-click cPanel public_html deployment bundle
@@ -8295,15 +9553,43 @@ async function startServer() {
     const baseUrl = resolveClientServerUrl(req.query.serverUrl, getAppBaseUrl(req));
     const mode = String(req.query.mode || 'installer');
 
+    if (mode === 'offline-web-zip') {
+      const distDir = path.resolve(ROOT_DIR, 'dist');
+      if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+        res.status(404).json({ error: 'Frontend build bundle (dist/) not found.' });
+        return;
+      }
+      const entries: Array<{ name: string; data: Buffer }> = [];
+      const walkDist = (dir: string, rel = '') => {
+        for (const item of fs.readdirSync(dir)) {
+          const full = path.join(dir, item);
+          const relPath = rel ? `${rel}/${item}` : item;
+          const st = fs.statSync(full);
+          if (st.isDirectory()) walkDist(full, relPath);
+          else entries.push({ name: relPath, data: fs.readFileSync(full) });
+        }
+      };
+      walkDist(distDir);
+      const zipBuffer = buildZipArchive(entries);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Content-Disposition', `attachment; filename="PrintFlow-${shop.slug}-Offline-Portal.zip"`);
+      res.send(zipBuffer);
+      return;
+    }
+
     if (mode === 'pickup-cmd') {
       const safeServer = sanitizePowerShellLiteral(baseUrl).replace(/%/g, '%%');
       const safeKey = sanitizePowerShellLiteral(shop.agentKey).replace(/%/g, '%%');
       const safeName = sanitizePowerShellLiteral(shop.settings.shopName).replace(/%/g, '');
       const psInline =
         `$pm=@{}; Get-PrinterPort -EA SilentlyContinue | % { if($_.Name){ $pm[$_.Name]=$_.PrinterHostAddress } }; ` +
+        `$wm=@{}; Get-CimInstance Win32_Printer -EA SilentlyContinue | % { if($_.Name){ $wm[$_.Name]=$_ } }; ` +
         `$list=@(Get-Printer | Select Name,DriverName,PrinterStatus,Default,PortName | % { ` +
         `$pn=[string]$_.PortName; $ip=if($pn -and $pm.ContainsKey($pn)){[string]$pm[$pn]}else{''}; ` +
         `if(-not $ip -and $pn -match '(\\d{1,3}(?:\\.\\d{1,3}){3})'){ $ip=$Matches[1] }; ` +
+        `$w=$wm[$_.Name]; $wo=if($w){[bool]$w.WorkOffline}else{$false}; $ws=if($w -and $w.PrinterStatus){[int]$w.PrinterStatus}else{3}; ` +
         `$ct='unknown'; ` +
         `if($pn -match '^USB\\d*|^DOT4|USBPRINT'){$ct='usb'} ` +
         `elseif($pn -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|wifi|wlan|ipp'){$ct='wifi'} ` +
@@ -8311,10 +9597,12 @@ async function startServer() {
         `elseif($pn -match '^BTH|Bluetooth'){$ct='bluetooth'} ` +
         `elseif($pn -match '^\\\\\\\\'){$ct='shared'} ` +
         `elseif($pn -match 'PORTPROMPT|FILE:|NUL:' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax'){$ct='virtual'}; ` +
-        `@{name=$_.Name;driver=$_.DriverName;status=[string]$_.PrinterStatus;isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip} }); ` +
+        `$st=[string]$_.PrinterStatus; $off=($wo -or $ws -eq 7 -or $st -match 'Offline|Error|Stopped|Paused'); ` +
+        `@{name=$_.Name;driver=$_.DriverName;status=if($off){'Offline'}else{$st};isDefault=[bool]$_.Default;connectionType=$ct;portName=$pn;ipAddress=$ip;workOffline=$off;isOnline=(-not $off);isReady=((-not $off) -and $ct -ne 'virtual')} }); ` +
+        `$readyCount=($list | Where-Object { $_.isReady }).Count; ` +
         `$body=@{pcName=$env:COMPUTERNAME;printers=$list}|ConvertTo-Json -Depth 4; ` +
         `Invoke-RestMethod -Uri '${safeServer}/api/agent/printers' -Headers @{'X-Agent-Key'='${safeKey}'} -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 15 | Out-Null; ` +
-        `Write-Host ('SUCCESS! Picked up ' + $list.Count + ' printer(s) (USB/Wi-Fi/LAN) to ${safeName}.') -ForegroundColor Green`;
+        `Write-Host ('SUCCESS! Picked up ' + $readyCount + ' Ready printer(s) (of ' + $list.Count + ' total) to ${safeName}.') -ForegroundColor Green`;
 
       const cmdBody = [
         '@echo off',
@@ -8696,6 +9984,16 @@ async function startServer() {
       linkCustomerPhoneToShop(phoneKey, shop.id);
       saveStore(store);
       broadcastEvent('service_request_updated', reqItem);
+      void dispatchAutomationWebhooks('service_request_submitted', {
+        requestId: reqItem.id,
+        requestCode: reqItem.requestCode,
+        serviceTitle: reqItem.serviceTitle,
+        shopId: reqItem.shopId,
+        shopName: reqItem.shopName,
+        customerName: reqItem.customerName,
+        customerPhone: maskPhone(reqItem.customerPhone),
+        quotedAmount: reqItem.quotedAmount,
+      });
 
       res.status(201).json({ request: reqItem });
     } catch (err) {
@@ -9558,6 +10856,709 @@ async function startServer() {
     saveStore(store);
     broadcastEvent('settings_updated', { announcementsUpdated: true });
     res.json({ ok: true });
+  });
+
+  // ===========================================================================
+  // Offline + Online Bidirectional Sync Engine & Main-Admin Form Automation APIs
+  // ===========================================================================
+
+  function buildAdminOfflineSnapshot(role: AdminRole, effectiveScope: string): OfflineSyncSnapshot {
+    const scopedShops =
+      effectiveScope === 'all' ? store.shops : store.shops.filter((s) => s.id === effectiveScope);
+    const allowedIds = new Set(scopedShops.map((s) => s.id));
+    const scopedJobs = store.jobs.filter((j) => allowedIds.has(j.shopId)).slice(0, 250);
+    const scopedBatches = store.batches.filter((b) => allowedIds.has(b.shopId)).slice(0, 120);
+    const scopedServices = store.services.filter((sv) => allowedIds.has(sv.shopId));
+    const scopedServiceRequests = store.serviceRequests.filter((sr) => allowedIds.has(sr.shopId)).slice(0, 180);
+    const scopedAnnouncements = store.announcements.filter(
+      (a) => (role === 'super_admin' && a.scope === 'global') || allowedIds.has(a.shopId)
+    );
+    const custMap = new Map<string, AdminCustomerSummary>();
+    for (const j of scopedJobs) {
+      const k = `${j.shopId}:${j.customerPhone}`;
+      if (!custMap.has(k)) {
+        const reg = store.customerAccounts[j.customerPhone];
+        custMap.set(k, {
+          phone: j.customerPhone,
+          name: j.customerName || reg?.name || 'Customer',
+          shopId: j.shopId,
+          shopName: j.shopName,
+          registered: Boolean(reg),
+          loyaltyPoints: store.loyaltyAccounts[j.customerPhone]?.points || 0,
+          totalJobs: 1,
+          paidJobs: j.paymentStatus === 'paid' ? 1 : 0,
+          totalSpent: j.paymentStatus === 'paid' ? j.pricingBreakdown.totalAmount : 0,
+          lastJobAt: j.createdAt,
+        });
+      }
+    }
+    return {
+      serverTime: new Date().toISOString(),
+      role,
+      shops: scopedShops.map(maskShopForAdmin),
+      jobs: scopedJobs,
+      batches: scopedBatches,
+      services: scopedServices,
+      serviceRequests: scopedServiceRequests,
+      announcements: scopedAnnouncements,
+      customers: Array.from(custMap.values()).slice(0, 200),
+      ...(role === 'super_admin'
+        ? {
+            payouts: store.commissionPayouts.slice(0, 100),
+            platformSettings: store.platformSettings,
+          }
+        : {}),
+    };
+  }
+
+  function processOfflineMutations(
+    mutations: OfflineSyncMutation[],
+    session: AdminSessionInfo
+  ): { ok: boolean; appliedIds: string[]; errors: Array<{ mutationId: string; error: string }>; snapshot: OfflineSyncSnapshot } {
+    const appliedIds: string[] = [];
+    const errors: Array<{ mutationId: string; error: string }> = [];
+    const processedSet = new Set(store.processedMutationIds);
+
+    for (const mut of mutations.slice(0, 100)) {
+      const mutId = String(mut?.mutationId || '').trim().slice(0, 80);
+      if (!mutId) continue;
+      if (processedSet.has(mutId)) {
+        appliedIds.push(mutId);
+        continue;
+      }
+      const targetShopId = String(mut.shopId || session.shopId || store.shops[0].id);
+      if (session.role === 'shop_owner' && targetShopId !== session.shopId) {
+        errors.push({ mutationId: mutId, error: 'Unauthorized shop scope.' });
+        continue;
+      }
+      const shop = store.shops.find((s) => s.id === targetShopId);
+      if (!shop) {
+        errors.push({ mutationId: mutId, error: 'Target shop not found.' });
+        continue;
+      }
+
+      try {
+        const p = (mut.payload || {}) as Record<string, any>;
+        if (mut.type === 'update_settings') {
+          const cur = shop.settings;
+          if (typeof p.shopName === 'string' && p.shopName.trim()) cur.shopName = p.shopName.trim().slice(0, 80);
+          if (typeof p.shopTagline === 'string') cur.shopTagline = p.shopTagline.trim().slice(0, 140);
+          if (typeof p.shopAddress === 'string') cur.shopAddress = p.shopAddress.trim().slice(0, 180);
+          if (p.pricing && typeof p.pricing === 'object') {
+            cur.pricing = { ...cur.pricing, ...p.pricing };
+          }
+          if (p.printers && typeof p.printers === 'object') {
+            cur.printers = {
+              ...cur.printers,
+              ...(typeof p.printers.bwPrinterName === 'string' ? { bwPrinterName: p.printers.bwPrinterName.slice(0, 120) } : {}),
+              ...(typeof p.printers.colorPrinterName === 'string' ? { colorPrinterName: p.printers.colorPrinterName.slice(0, 120) } : {}),
+              ...(typeof p.printers.photoPrinterName === 'string' ? { photoPrinterName: p.printers.photoPrinterName.slice(0, 120) } : {}),
+              ...(p.printers.paperTrayRemaining !== undefined ? { paperTrayRemaining: Math.max(0, Number(p.printers.paperTrayRemaining) || 0) } : {}),
+            };
+          }
+        } else if (mut.type === 'job_action') {
+          const job = store.jobs.find((j) => j.id === String(p.jobId || ''));
+          if (!job || (session.role === 'shop_owner' && job.shopId !== session.shopId)) {
+            throw new Error('Job not found or access denied.');
+          }
+          const action = String(p.action || '');
+          if (action === 'mark_paid') {
+            job.paymentStatus = 'paid';
+            job.paymentMethod = 'cash_counter';
+            job.paidAt = job.paidAt || mut.createdAt || new Date().toISOString();
+            applyJobCommission(job, shop);
+            awardLoyaltyPointsForJob(job);
+          } else if (action === 'mark_completed' || (action === 'set_status' && p.status === 'completed')) {
+            job.printStatus = 'completed';
+            job.printedAt = job.printedAt || mut.createdAt || new Date().toISOString();
+            job.dispatchStage = 'printed_by_pc';
+            job.dispatchMessage = String(p.message || 'Printed offline on Counter PC Software').slice(0, 220);
+            awardLoyaltyPointsForJob(job);
+            markDeliveryPrintedIfApplicable(job, job.dispatchMessage);
+          } else if (action === 'cancel') {
+            job.printStatus = 'cancelled';
+            job.dispatchMessage = 'Cancelled offline';
+          }
+        } else if (mut.type === 'upsert_service') {
+          const svcId = String(p.id || '').trim();
+          const title = String(p.title || '').trim().slice(0, 80);
+          if (!title) throw new Error('Service title required.');
+          const existing = svcId ? store.services.find((s) => s.id === svcId && s.shopId === shop.id) : null;
+          if (existing) {
+            existing.title = title;
+            if (typeof p.titleHi === 'string') existing.titleHi = p.titleHi.slice(0, 80);
+            if (typeof p.description === 'string') existing.description = p.description.slice(0, 240);
+            if (p.basePrice !== undefined) existing.basePrice = Math.max(0, Number(p.basePrice) || 0);
+            if (p.serviceFeeFlat !== undefined) existing.serviceFeeFlat = Math.max(0, Number(p.serviceFeeFlat) || 0);
+            if (p.serviceFeePercent !== undefined) existing.serviceFeePercent = Math.max(0, Number(p.serviceFeePercent) || 0);
+            if (p.active !== undefined) existing.active = Boolean(p.active);
+            if (Array.isArray(p.fields)) existing.fields = sanitizeServiceFields(p.fields);
+            existing.updatedAt = new Date().toISOString();
+          } else {
+            const fields = sanitizeServiceFields(p.fields);
+            store.services.push({
+              id: svcId || `svc-${shop.id}-${crypto.randomUUID().slice(0, 8)}`,
+              shopId: shop.id,
+              code: String(p.code || title).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'SVC',
+              title,
+              ...(typeof p.titleHi === 'string' && p.titleHi ? { titleHi: p.titleHi.slice(0, 80) } : {}),
+              category: String(p.category || 'Custom Service').slice(0, 40),
+              description: String(p.description || '').slice(0, 240),
+              pricingMode: p.pricingMode === 'fixed' || p.pricingMode === 'auto_plus_fee' ? p.pricingMode : 'quote_later',
+              basePrice: Math.max(0, Number(p.basePrice) || 0),
+              serviceFeeFlat: Math.max(0, Number(p.serviceFeeFlat) || 0),
+              serviceFeePercent: Math.max(0, Number(p.serviceFeePercent) || 0),
+              active: p.active !== false,
+              fields: fields.length > 0 ? fields : [{ id: 'notes', label: 'Details', type: 'text', required: false }],
+              createdAt: mut.createdAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } else if (mut.type === 'delete_service') {
+          const idx = store.services.findIndex((s) => s.id === String(p.id || '') && s.shopId === shop.id);
+          if (idx >= 0) store.services.splice(idx, 1);
+        } else if (mut.type === 'upsert_announcement') {
+          const text = String(p.text || '').trim().slice(0, 220);
+          if (!text) throw new Error('Announcement text required.');
+          const annScope = session.role === 'super_admin' && p.scope === 'global' ? 'global' : 'shop';
+          store.announcements.unshift({
+            id: String(p.id || `ann-${crypto.randomUUID().slice(0, 8)}`),
+            shopId: annScope === 'global' ? 'global' : shop.id,
+            scope: annScope,
+            text,
+            tone: p.tone === 'urgent' || p.tone === 'offer' ? p.tone : 'info',
+            active: p.active !== false,
+            createdAt: mut.createdAt || new Date().toISOString(),
+          });
+        } else if (mut.type === 'delete_announcement') {
+          const idx = store.announcements.findIndex((a) => a.id === String(p.id || ''));
+          if (idx >= 0) {
+            const ann = store.announcements[idx];
+            if (session.role === 'super_admin' || (ann.scope !== 'global' && ann.shopId === shop.id)) {
+              store.announcements.splice(idx, 1);
+            }
+          }
+        } else if (mut.type === 'counter_print_job') {
+          const now = mut.createdAt || new Date().toISOString();
+          const newJob: PrintJob = {
+            id: String(p.id || crypto.randomUUID()),
+            shopId: shop.id,
+            shopName: shop.settings.shopName,
+            code: String(p.code || `OFF-${crypto.randomInt(1000, 9999)}`).slice(0, 20),
+            pin: String(p.pin || '0000'),
+            source: 'web_upload',
+            customerName: String(p.customerName || 'Offline Counter Print').slice(0, 80),
+            customerPhone: String(p.customerPhone || '0000000000').slice(0, 15),
+            originalFilename: String(p.originalFilename || 'Offline-Document.pdf').slice(0, 140),
+            storedFilename: String(p.storedFilename || ''),
+            mimeType: String(p.mimeType || 'application/pdf'),
+            fileExtension: String(p.fileExtension || '.pdf'),
+            fileSizeBytes: Number(p.fileSizeBytes) || 0,
+            detectedPages: Math.max(1, Number(p.detectedPages) || 1),
+            printablePages: Math.max(1, Number(p.printablePages) || 1),
+            options: {
+              colorMode: p.colorMode === 'color' ? 'color' : 'bw',
+              paperSize: (p.paperSize as PaperSize) || 'A4',
+              paperType: (p.paperType as PaperType) || 'normal',
+              sides: p.sides === 'double' ? 'double' : 'single',
+              copies: Math.max(1, Number(p.copies) || 1),
+              pageRange: String(p.pageRange || 'all'),
+              orientation: 'auto',
+            },
+            pricingBreakdown: {
+              unitRate: Number(p.unitRate) || 0,
+              multiplier: 1,
+              duplexDiscount: 0,
+              subtotal: Number(p.totalAmount) || 0,
+              totalAmount: Number(p.totalAmount) || 0,
+              currency: 'INR',
+            },
+            paymentStatus: 'paid',
+            paymentMethod: 'admin_free',
+            printStatus: 'completed',
+            assignedPrinter: String(p.assignedPrinter || shop.settings.printers.bwPrinterName || 'Local Printer'),
+            dispatchStage: 'printed_by_pc',
+            dispatchMessage: 'Printed offline via Counter PC Software & synced',
+            upiUri: '',
+            createdAt: now,
+            paidAt: now,
+            printedAt: now,
+          };
+          applyJobCommission(newJob, shop);
+          store.jobs.unshift(newJob);
+        }
+
+        processedSet.add(mutId);
+        store.processedMutationIds.push(mutId);
+        appliedIds.push(mutId);
+      } catch (err) {
+        errors.push({
+          mutationId: mutId,
+          error: err instanceof Error ? err.message : 'Mutation sync failed',
+        });
+      }
+    }
+
+    if (store.processedMutationIds.length > 400) {
+      store.processedMutationIds = store.processedMutationIds.slice(-300);
+    }
+    saveStore(store);
+    if (appliedIds.length > 0) {
+      broadcastEvent('settings_updated', { offlineSynced: true, count: appliedIds.length });
+    }
+    const scope = session.role === 'super_admin' ? 'all' : session.shopId || store.shops[0].id;
+    return {
+      ok: errors.length === 0,
+      appliedIds,
+      errors,
+      snapshot: buildAdminOfflineSnapshot(session.role, scope),
+    };
+  }
+
+  app.get('/api/admin/offline-snapshot', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const effectiveScope = resolveAuthorizedShopScope(session, String(req.query.shopId || ''), res);
+    if (!effectiveScope) return;
+    res.json(buildAdminOfflineSnapshot(session.role, effectiveScope));
+  });
+
+  app.post('/api/admin/offline-sync', requireAdmin, (req, res) => {
+    const session = getAdminSession(req);
+    const mutations = Array.isArray(req.body?.mutations) ? (req.body.mutations as OfflineSyncMutation[]) : [];
+    const result = processOfflineMutations(mutations, session);
+    res.json(result);
+  });
+
+  // Main Admin ONLY: Guided Form Automation Templates & Interactive Runs (Human-in-the-Loop CAPTCHA/OTP + Submit Approval)
+  app.get('/api/admin/form-automation', requireSuperAdmin, (_req, res) => {
+    const presetCheck = buildBuiltinFormAutomationPresets();
+    const upgradableCount = presetCheck.filter((p) => {
+      const existing = store.formAutomationTemplates.find(
+        (t) => t.id === p.id || (p.presetKey && t.presetKey === p.presetKey)
+      );
+      if (!existing) return true;
+      return Number(existing.version || 1) < Number(p.version || LATEST_PRESET_PACK_VERSION);
+    }).length;
+
+    const customerHintsMap = new Map<string, { name: string; phone: string; fields: Record<string, string> }>();
+    for (const acc of Object.values(store.customerAccounts)) {
+      const addr = acc.savedAddresses?.[0];
+      const resumeEmail = acc.resumes?.[0]?.data?.email;
+      const resumeAddr = acc.resumes?.[0]?.data?.address;
+      const fullAddr = addr ? [addr.addressLine1, addr.addressLine2].filter(Boolean).join(', ') : '';
+      customerHintsMap.set(acc.phone, {
+        name: acc.name,
+        phone: acc.phone,
+        fields: {
+          customerName: acc.name,
+          customerPhone: acc.phone,
+          ...(resumeEmail ? { email: resumeEmail } : {}),
+          ...(fullAddr ? { address: fullAddr } : resumeAddr ? { address: resumeAddr } : {}),
+          ...(addr?.pincode ? { pincode: addr.pincode } : {}),
+          ...(addr?.city ? { district: addr.city } : {}),
+        },
+      });
+    }
+    for (const sr of store.serviceRequests) {
+      const cur = customerHintsMap.get(sr.customerPhone) || {
+        name: sr.customerName,
+        phone: sr.customerPhone,
+        fields: { customerName: sr.customerName, customerPhone: sr.customerPhone },
+      };
+      for (const [k, v] of Object.entries(sr.formValues || {})) {
+        if (typeof v === 'string' && v.trim() && !cur.fields[k]) {
+          cur.fields[k] = v.trim();
+        }
+      }
+      customerHintsMap.set(sr.customerPhone, cur);
+    }
+
+    res.json({
+      templates: store.formAutomationTemplates.map(maskAutomationTemplateForAdmin),
+      runs: store.formAutomationRuns.slice(0, 30),
+      serviceRequests: store.serviceRequests.slice(0, 80),
+      customerHints: Array.from(customerHintsMap.values()).slice(0, 120),
+      primaryShopAgentOnline: isShopPcAgentOnline(store.shops[0]),
+      primaryShopName: store.shops[0]?.settings.shopName || 'Main Shop',
+      latestPresetVersion: LATEST_PRESET_PACK_VERSION,
+      upgradableCount,
+      inspectPending: pendingAutomationInspectRequest,
+      inspectResult: latestAutomationInspectResult,
+    });
+  });
+
+  app.post('/api/admin/form-automation/upgrade-presets', requireSuperAdmin, (_req, res) => {
+    const { templates, addedCount, upgradedCount } = upgradeFormAutomationTemplatesList(
+      store.formAutomationTemplates,
+      false
+    );
+    store.formAutomationTemplates = templates;
+    saveStore(store);
+    res.json({
+      ok: true,
+      addedCount,
+      upgradedCount,
+      templates: store.formAutomationTemplates.map(maskAutomationTemplateForAdmin),
+    });
+  });
+
+  app.post('/api/admin/form-automation/import', requireSuperAdmin, (req, res) => {
+    const incoming = Array.isArray(req.body?.templates) ? req.body.templates : [];
+    if (incoming.length === 0) {
+      res.status(400).json({ error: 'Provide a non-empty templates array to import.' });
+      return;
+    }
+    let importedCount = 0;
+    const now = new Date().toISOString();
+    for (const raw of incoming.slice(0, 30)) {
+      const b = raw as Partial<FormAutomationTemplate>;
+      const name = String(b?.name || '').trim().slice(0, 100);
+      const portalUrl = String(b?.portalUrl || '').trim().slice(0, 300);
+      const loginUrl = String(b?.loginUrl || portalUrl).trim().slice(0, 300);
+      if (!name || !portalUrl || !isSafeExternalHttpUrl(portalUrl) || !isSafeExternalHttpUrl(loginUrl)) continue;
+      const match = store.formAutomationTemplates.find(
+        (t) => (b.id && t.id === b.id) || (b.presetKey && t.presetKey === b.presetKey)
+      );
+      const mappings: FormAutomationFieldMapping[] = Array.isArray(b.fieldMappings)
+        ? b.fieldMappings
+            .slice(0, 35)
+            .map((m, idx) => ({
+              id: String(m?.id || `fm-${idx + 1}`).slice(0, 40),
+              portalLabel: String(m?.portalLabel || '').trim().slice(0, 80),
+              portalSelector: String(m?.portalSelector || '').trim().slice(0, 140),
+              sourceType: (
+                m?.sourceType === 'customer_profile' || m?.sourceType === 'static' ? m.sourceType : 'service_field'
+              ) as FormAutomationFieldMapping['sourceType'],
+              sourceKey: String(m?.sourceKey || '').trim().slice(0, 60),
+              language: (m?.language === 'hi' || m?.language === 'en' ? m.language : 'both') as FormAutomationFieldMapping['language'],
+              ...(m?.fieldType ? { fieldType: m.fieldType } : {}),
+              ...(m?.placeholderHint ? { placeholderHint: String(m.placeholderHint).slice(0, 80) } : {}),
+              ...(m?.staticValue ? { staticValue: String(m.staticValue).slice(0, 140) } : {}),
+            }))
+            .filter((m) => m.portalLabel && m.portalSelector)
+        : match?.fieldMappings || [];
+      const entry: FormAutomationTemplate = {
+        id: match ? match.id : String(b.id || `auto-${crypto.randomUUID().slice(0, 8)}`),
+        ...(b.presetKey ? { presetKey: String(b.presetKey).slice(0, 60) } : {}),
+        version: Number(b.version || match?.version || LATEST_PRESET_PACK_VERSION),
+        name,
+        ...(b.nameHi ? { nameHi: String(b.nameHi).trim().slice(0, 100) } : {}),
+        category: String(b.category || 'Government / Custom Portal').trim().slice(0, 60),
+        portalType: b.portalType || match?.portalType || 'custom',
+        authMode: b.authMode || match?.authMode || 'login_captcha_otp',
+        portalUrl,
+        loginUrl,
+        usernameSelector: String(b.usernameSelector || 'input[name*="user"], input[id*="user"]').trim().slice(0, 160),
+        passwordSelector: String(b.passwordSelector || 'input[type="password"]').trim().slice(0, 160),
+        captchaSelector: String(b.captchaSelector || 'img[src*="captcha" i]').trim().slice(0, 160),
+        loginSubmitSelector: String(b.loginSubmitSelector || 'button[type="submit"], input[type="submit"]').trim().slice(0, 160),
+        otpPromptKeywords: Array.isArray(b.otpPromptKeywords) ? b.otpPromptKeywords.map((x) => String(x).slice(0, 40)).slice(0, 12) : ['otp'],
+        serviceSelectKeywords: Array.isArray(b.serviceSelectKeywords) ? b.serviceSelectKeywords.map((x) => String(x).slice(0, 60)).slice(0, 12) : [],
+        selfDeclarationUploadSelector: String(b.selfDeclarationUploadSelector || 'input[type="file"]').trim().slice(0, 160),
+        submitButtonSelector: String(b.submitButtonSelector || 'button[type="submit"], input[type="submit"]').trim().slice(0, 160),
+        portalUsername: match?.portalUsername || '',
+        portalPassword: match?.portalPassword || '',
+        selfDocTitle: String(b.selfDocTitle || match?.selfDocTitle || 'स्वप्रमाणित घोषणा पत्र').trim().slice(0, 140),
+        selfDocBodyTemplate: String(b.selfDocBodyTemplate || match?.selfDocBodyTemplate || '').trim().slice(0, 1200),
+        fieldMappings: mappings,
+        active: b.active !== false,
+        createdAt: match?.createdAt || now,
+        updatedAt: now,
+      };
+      if (match) {
+        const idx = store.formAutomationTemplates.findIndex((t) => t.id === match.id);
+        store.formAutomationTemplates[idx] = entry;
+      } else {
+        store.formAutomationTemplates.unshift(entry);
+      }
+      importedCount++;
+    }
+    saveStore(store);
+    res.json({
+      ok: true,
+      importedCount,
+      templates: store.formAutomationTemplates.map(maskAutomationTemplateForAdmin),
+    });
+  });
+
+  app.post('/api/admin/form-automation/inspect', requireSuperAdmin, (req, res) => {
+    const rawUrl = String(req.body?.targetUrl || '').trim();
+    const targetUrl = rawUrl && isSafeExternalHttpUrl(rawUrl) ? rawUrl : undefined;
+    pendingAutomationInspectRequest = {
+      requestId: `insp-${crypto.randomUUID().slice(0, 8)}`,
+      ...(targetUrl ? { targetUrl } : {}),
+      requestedAt: new Date().toISOString(),
+    };
+    latestAutomationInspectResult = null;
+    res.json({ ok: true, inspectPending: pendingAutomationInspectRequest });
+  });
+
+  app.post('/api/admin/form-automation/templates', requireSuperAdmin, (req, res) => {
+    const b = (req.body || {}) as Partial<FormAutomationTemplate>;
+    const name = String(b.name || '').trim().slice(0, 100);
+    const portalUrl = String(b.portalUrl || '').trim().slice(0, 300);
+    const loginUrl = String(b.loginUrl || portalUrl).trim().slice(0, 300);
+    if (!name || !portalUrl) {
+      res.status(400).json({ error: 'Template name and valid https/http portalUrl are required.' });
+      return;
+    }
+    if (!isSafeExternalHttpUrl(portalUrl) || !isSafeExternalHttpUrl(loginUrl)) {
+      res.status(400).json({ error: 'Portal/Login URL must be a valid external http:// or https:// address.' });
+      return;
+    }
+    const existing = b.id ? store.formAutomationTemplates.find((t) => t.id === String(b.id)) : null;
+    const now = new Date().toISOString();
+    const mappings: FormAutomationFieldMapping[] = Array.isArray(b.fieldMappings)
+      ? b.fieldMappings
+          .slice(0, 35)
+          .map((m, idx) => ({
+            id: String(m?.id || `fm-${idx + 1}`).slice(0, 40),
+            portalLabel: String(m?.portalLabel || '').trim().slice(0, 80),
+            portalSelector: String(m?.portalSelector || '').trim().slice(0, 140),
+            sourceType: (
+              m?.sourceType === 'customer_profile' || m?.sourceType === 'static' ? m.sourceType : 'service_field'
+            ) as FormAutomationFieldMapping['sourceType'],
+            sourceKey: String(m?.sourceKey || '').trim().slice(0, 60),
+            language: (m?.language === 'hi' || m?.language === 'en' ? m.language : 'both') as FormAutomationFieldMapping['language'],
+            ...(m?.fieldType ? { fieldType: m.fieldType } : {}),
+            ...(typeof m?.placeholderHint === 'string' && m.placeholderHint.trim()
+              ? { placeholderHint: m.placeholderHint.trim().slice(0, 80) }
+              : {}),
+            ...(typeof m?.staticValue === 'string' && m.staticValue.trim()
+              ? { staticValue: m.staticValue.trim().slice(0, 140) }
+              : {}),
+          }))
+          .filter((m) => m.portalLabel && m.portalSelector)
+      : existing?.fieldMappings || [];
+
+    const entry: FormAutomationTemplate = {
+      id: existing ? existing.id : `auto-${crypto.randomUUID().slice(0, 8)}`,
+      ...(b.presetKey || existing?.presetKey ? { presetKey: String(b.presetKey || existing?.presetKey).slice(0, 60) } : {}),
+      version: Number(b.version || existing?.version || LATEST_PRESET_PACK_VERSION),
+      name,
+      ...(typeof b.nameHi === 'string' && b.nameHi.trim() ? { nameHi: b.nameHi.trim().slice(0, 100) } : {}),
+      category: String(b.category || 'Government / CSC Portal').trim().slice(0, 60),
+      portalType:
+        b.portalType === 'govt_csc' ||
+        b.portalType === 'govt_central' ||
+        b.portalType === 'transport_id' ||
+        b.portalType === 'education_job' ||
+        b.portalType === 'banking_tax'
+          ? b.portalType
+          : existing?.portalType || 'custom',
+      authMode:
+        b.authMode === 'direct_form' || b.authMode === 'otp_only' || b.authMode === 'login_captcha_otp'
+          ? b.authMode
+          : existing?.authMode || 'login_captcha_otp',
+      portalUrl,
+      loginUrl,
+      usernameSelector: String(b.usernameSelector || 'input[name*="user"], input[id*="user"]').trim().slice(0, 160),
+      passwordSelector: String(b.passwordSelector || 'input[type="password"]').trim().slice(0, 160),
+      captchaSelector: String(b.captchaSelector || 'img[src*="captcha" i]').trim().slice(0, 160),
+      loginSubmitSelector: String(b.loginSubmitSelector || 'button[type="submit"], input[type="submit"]').trim().slice(0, 160),
+      otpPromptKeywords: Array.isArray(b.otpPromptKeywords)
+        ? b.otpPromptKeywords.map((k) => String(k).trim().slice(0, 40)).filter(Boolean).slice(0, 12)
+        : existing?.otpPromptKeywords || ['otp', 'verification code', 'ओटीपी'],
+      serviceSelectKeywords: Array.isArray(b.serviceSelectKeywords)
+        ? b.serviceSelectKeywords.map((k) => String(k).trim().slice(0, 60)).filter(Boolean).slice(0, 12)
+        : existing?.serviceSelectKeywords || [name],
+      selfDeclarationUploadSelector: String(
+        b.selfDeclarationUploadSelector || existing?.selfDeclarationUploadSelector || 'input[type="file"]'
+      )
+        .trim()
+        .slice(0, 160),
+      submitButtonSelector: String(b.submitButtonSelector || 'button[type="submit"], input[type="submit"]').trim().slice(0, 160),
+      portalUsername: String(b.portalUsername ?? existing?.portalUsername ?? '').trim().slice(0, 120),
+      portalPassword: resolveSecretUpdate(b.portalPassword, existing?.portalPassword || ''),
+      selfDocTitle: String(b.selfDocTitle || existing?.selfDocTitle || 'स्वप्रमाणित घोषणा पत्र (Self Declaration)').trim().slice(0, 140),
+      selfDocBodyTemplate: String(b.selfDocBodyTemplate || existing?.selfDocBodyTemplate || '').trim().slice(0, 1200),
+      fieldMappings: mappings,
+      active: b.active !== false,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+
+    if (existing) {
+      const idx = store.formAutomationTemplates.findIndex((t) => t.id === existing.id);
+      store.formAutomationTemplates[idx] = entry;
+    } else {
+      store.formAutomationTemplates.unshift(entry);
+    }
+    saveStore(store);
+    res.json({ template: maskAutomationTemplateForAdmin(entry) });
+  });
+
+  app.delete('/api/admin/form-automation/templates/:id', requireSuperAdmin, (req, res) => {
+    const idx = store.formAutomationTemplates.findIndex((t) => t.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Automation template not found.' });
+      return;
+    }
+    store.formAutomationTemplates.splice(idx, 1);
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/form-automation/runs', requireSuperAdmin, (req, res) => {
+    const tpl = store.formAutomationTemplates.find((t) => t.id === String(req.body?.templateId || ''));
+    if (!tpl) {
+      res.status(400).json({ error: 'Select a valid portal automation template.' });
+      return;
+    }
+    if (!isSafeExternalHttpUrl(tpl.portalUrl)) {
+      res.status(400).json({ error: 'Template portal URL is invalid.' });
+      return;
+    }
+    const sr = req.body?.serviceRequestId
+      ? store.serviceRequests.find((r) => r.id === String(req.body.serviceRequestId))
+      : undefined;
+    const rawPrepared =
+      req.body?.preparedData && typeof req.body.preparedData === 'object' ? (req.body.preparedData as Record<string, unknown>) : {};
+    const preparedData: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawPrepared).slice(0, 40)) {
+      preparedData[String(k).slice(0, 60)] = String(v ?? '').trim().slice(0, 500);
+    }
+    if (sr) {
+      if (!preparedData.customerName) preparedData.customerName = sr.customerName;
+      if (!preparedData.customerPhone) preparedData.customerPhone = sr.customerPhone;
+      for (const [fk, fv] of Object.entries(sr.formValues || {})) {
+        if (!preparedData[fk] && typeof fv === 'string') {
+          preparedData[fk] = fv.slice(0, 500);
+        }
+      }
+    }
+
+    const extraAttachments: FormAutomationAttachment[] = [];
+    if (Array.isArray(req.body?.extraAttachments)) {
+      for (const att of req.body.extraAttachments.slice(0, 6)) {
+        if (!att || typeof att.base64 !== 'string' || att.base64.length > 2200000) continue;
+        const fname = String(att.filename || 'attachment.pdf').trim().slice(0, 120);
+        if (!fname) continue;
+        extraAttachments.push({
+          filename: fname,
+          mimeType: String(att.mimeType || 'application/octet-stream').slice(0, 80),
+          base64: att.base64,
+          ...(typeof att.targetSelector === 'string' && att.targetSelector.trim()
+            ? { targetSelector: att.targetSelector.trim().slice(0, 160) }
+            : {}),
+          ...(typeof att.label === 'string' && att.label.trim() ? { label: att.label.trim().slice(0, 80) } : {}),
+        });
+      }
+    }
+    // Also auto-stage ServiceRequest attachments from disk if present
+    if (sr && Array.isArray(sr.attachments) && req.body?.includeRequestAttachments !== false) {
+      for (const srAtt of sr.attachments.slice(0, 4)) {
+        if (extraAttachments.length >= 6) break;
+        const diskPath = srAtt.storedFilename ? path.resolve(UPLOAD_DIR, path.basename(srAtt.storedFilename)) : '';
+        if (diskPath && fs.existsSync(diskPath)) {
+          try {
+            const stat = fs.statSync(diskPath);
+            if (stat.size <= 1600000) {
+              extraAttachments.push({
+                filename: srAtt.originalFilename || path.basename(diskPath),
+                mimeType: srAtt.mimeType || 'application/pdf',
+                base64: fs.readFileSync(diskPath).toString('base64'),
+                label: 'Customer Uploaded Doc',
+              });
+            }
+          } catch {
+            // Skip unreadable file
+          }
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const run: FormAutomationRun = {
+      id: `arun-${crypto.randomUUID().slice(0, 8)}`,
+      runCode: `FA-${crypto.randomInt(1000, 9999)}`,
+      templateId: tpl.id,
+      templateName: tpl.name,
+      portalUrl: tpl.portalUrl,
+      ...(sr ? { serviceRequestId: sr.id, requestCode: sr.requestCode } : {}),
+      customerName: String(req.body?.customerName || preparedData.customerName || 'Customer').trim().slice(0, 80),
+      customerPhone: String(req.body?.customerPhone || preparedData.customerPhone || '').trim().slice(0, 15),
+      languageMode:
+        req.body?.languageMode === 'hi' || req.body?.languageMode === 'en' ? req.body.languageMode : 'both',
+      status: 'queued_for_pc',
+      statusMessage: 'Queued for Main Admin Windows PC Software — waiting to open portal browser...',
+      preparedData,
+      ...(typeof req.body?.generatedDocName === 'string' && req.body.generatedDocName.trim()
+        ? { generatedDocName: req.body.generatedDocName.trim().slice(0, 120) }
+        : {}),
+      ...(typeof req.body?.generatedDocBase64 === 'string' && req.body.generatedDocBase64.length < 2500000
+        ? { generatedDocBase64: req.body.generatedDocBase64 }
+        : {}),
+      ...(extraAttachments.length > 0 ? { extraAttachments } : {}),
+      adminSubmitApproved: false,
+      createdAt: now,
+      updatedAt: now,
+      logs: [
+        {
+          timestamp: now,
+          level: 'info',
+          message: `Automation run created by Main Admin for ${tpl.name} (${Object.keys(preparedData).length} bilingual fields, ${extraAttachments.length + (req.body?.generatedDocBase64 ? 1 : 0)} staged file(s)).`,
+        },
+      ],
+    };
+
+    store.formAutomationRuns.unshift(run);
+    if (store.formAutomationRuns.length > 40) {
+      store.formAutomationRuns = store.formAutomationRuns.slice(0, 40);
+    }
+    saveStore(store);
+    res.status(201).json({ run });
+  });
+
+  app.post('/api/admin/form-automation/runs/:id/action', requireSuperAdmin, (req, res) => {
+    const run = store.formAutomationRuns.find((r) => r.id === req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Automation run not found.' });
+      return;
+    }
+    const action = String(req.body?.action || '').trim();
+    const now = new Date().toISOString();
+
+    if (action === 'submit_captcha') {
+      const code = String(req.body?.captchaInput || '').trim().slice(0, 40);
+      if (!code) {
+        res.status(400).json({ error: 'Enter the CAPTCHA characters shown on screen.' });
+        return;
+      }
+      run.captchaInput = code;
+      run.status = 'filling_login';
+      run.statusMessage = 'Main Admin entered CAPTCHA — submitting login & checking for OTP...';
+      run.logs.push({ timestamp: now, level: 'ok', message: 'Main Admin submitted CAPTCHA text.' });
+    } else if (action === 'submit_otp') {
+      const otp = String(req.body?.otpInput || '').trim().slice(0, 20);
+      if (!otp) {
+        res.status(400).json({ error: 'Enter the OTP received on Admin phone/email.' });
+        return;
+      }
+      run.otpInput = otp;
+      run.status = 'selecting_service';
+      run.statusMessage = 'Main Admin entered OTP — verifying & locating target service...';
+      run.logs.push({ timestamp: now, level: 'ok', message: 'Main Admin submitted OTP code.' });
+    } else if (action === 'approve_submit') {
+      run.adminSubmitApproved = true;
+      run.statusMessage = 'Main Admin GRANTED final permission — triggering final portal submit...';
+      run.logs.push({
+        timestamp: now,
+        level: 'ok',
+        message: 'Main Admin approved final form submission.',
+      });
+    } else if (action === 'cancel') {
+      run.status = 'cancelled';
+      run.statusMessage = 'Cancelled by Main Admin.';
+      run.logs.push({ timestamp: now, level: 'warn', message: 'Automation cancelled by Main Admin.' });
+    } else {
+      res.status(400).json({ error: 'Unknown automation action.' });
+      return;
+    }
+
+    run.updatedAt = now;
+    saveStore(store);
+    res.json({ ok: true, run });
   });
 
   const httpServer = http.createServer(app);

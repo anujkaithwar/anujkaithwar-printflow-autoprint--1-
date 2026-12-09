@@ -94,6 +94,9 @@ export interface SystemPrinterInfo {
   portName?: string;
   ipAddress?: string;
   lastSeenAt?: string;
+  isOnline?: boolean;
+  isReady?: boolean;
+  workOffline?: boolean;
 }
 
 export interface LoyaltyAccount {
@@ -470,6 +473,244 @@ export interface PublicConfig {
   announcements?: AnnouncementItem[];
   services?: DigitalServiceItem[];
   shops: PublicShopSummary[];
+  platformPublic?: PlatformPublicIntegrations;
+}
+
+export interface PlatformIntegrationsConfig {
+  payments: {
+    stripe: {
+      enabled: boolean;
+      publishableKey: string;
+      secretKey: string;
+      secretKeyConfigured?: boolean;
+      webhookSecret: string;
+      webhookSecretConfigured?: boolean;
+    };
+    paypal: {
+      enabled: boolean;
+      clientId: string;
+      clientSecret: string;
+      clientSecretConfigured?: boolean;
+      mode: 'sandbox' | 'live';
+    };
+    square: {
+      enabled: boolean;
+      applicationId: string;
+      accessToken: string;
+      accessTokenConfigured?: boolean;
+      locationId: string;
+    };
+    fraudGuard: {
+      enabled: boolean;
+      maxSingleOrderAmount: number;
+      blockSuspiciousVelocity: boolean;
+      autoRefundEnabled: boolean;
+    };
+  };
+  auth: {
+    enableCustomerSso: boolean;
+    requireAdminMfa: boolean;
+    googleOAuth: {
+      enabled: boolean;
+      clientId: string;
+      clientSecret: string;
+      clientSecretConfigured?: boolean;
+    };
+    auth0: {
+      enabled: boolean;
+      domain: string;
+      clientId: string;
+      clientSecret: string;
+      clientSecretConfigured?: boolean;
+    };
+    okta: {
+      enabled: boolean;
+      issuerUrl: string;
+      clientId: string;
+      clientSecret: string;
+      clientSecretConfigured?: boolean;
+    };
+    firebaseAuth: {
+      enabled: boolean;
+      projectId: string;
+      webApiKey: string;
+      authDomain: string;
+    };
+  };
+  messaging: {
+    twilio: {
+      enabled: boolean;
+      accountSid: string;
+      authToken: string;
+      authTokenConfigured?: boolean;
+      fromNumber: string;
+      whatsappFromNumber: string;
+    };
+    fcm: {
+      enabled: boolean;
+      vapidKey: string;
+      serverKeyOrJson: string;
+      serverKeyConfigured?: boolean;
+    };
+    whatsappCloudOverride: {
+      enabled: boolean;
+      phoneNumberId: string;
+      verifyToken: string;
+      verifyTokenConfigured?: boolean;
+      accessToken: string;
+      accessTokenConfigured?: boolean;
+    };
+    smtp: {
+      enabled: boolean;
+      host: string;
+      port: number;
+      secure: boolean;
+      username: string;
+      password: string;
+      passwordConfigured?: boolean;
+      fromEmail: string;
+      fromName: string;
+    };
+  };
+  crm: {
+    hubspot: {
+      enabled: boolean;
+      portalId: string;
+      accessToken: string;
+      accessTokenConfigured?: boolean;
+      syncNewCustomers: boolean;
+      syncServiceRequests: boolean;
+    };
+    zoho: {
+      enabled: boolean;
+      region: 'in' | 'com' | 'eu';
+      clientId: string;
+      refreshToken: string;
+      refreshTokenConfigured?: boolean;
+      syncNewCustomers: boolean;
+    };
+    salesforce: {
+      enabled: boolean;
+      instanceUrl: string;
+      clientId: string;
+      accessToken: string;
+      accessTokenConfigured?: boolean;
+    };
+    supportWidget: {
+      provider: 'none' | 'tawk' | 'crisp' | 'freshdesk' | 'whatsapp';
+      widgetIdOrLink: string;
+      autoCreateTickets: boolean;
+    };
+  };
+  maps: {
+    googleMaps: {
+      enabled: boolean;
+      browserApiKey: string;
+      serverGeocodingKey: string;
+      serverGeocodingKeyConfigured?: boolean;
+      defaultLat: number;
+      defaultLng: number;
+      maxDeliveryRadiusKm: number;
+      fallbackOnQuotaExceeded: boolean;
+    };
+  };
+  analytics: {
+    ga4Enabled: boolean;
+    ga4MeasurementId: string;
+    firebaseAppId: string;
+    sentryDsn: string;
+    crashlyticsEnabled: boolean;
+    crashMonitoringEnabled: boolean;
+  };
+  automation: {
+    zapierWebhookUrl: string;
+    makeWebhookUrl: string;
+    n8nWebhookUrl: string;
+    customWebhookUrl: string;
+    webhookSecret: string;
+    webhookSecretConfigured?: boolean;
+    enabledEvents: {
+      job_created: boolean;
+      payment_paid: boolean;
+      print_completed: boolean;
+      service_request_submitted: boolean;
+      customer_registered: boolean;
+      crash_reported: boolean;
+    };
+  };
+  extras: {
+    storageBackup: {
+      provider: 'none' | 's3' | 'r2' | 'gdrive';
+      endpointOrBucket: string;
+      accessKey: string;
+      secretKey: string;
+      secretKeyConfigured?: boolean;
+      autoArchiveDays: number;
+    };
+    accountingGst: {
+      enabled: boolean;
+      gstin: string;
+      legalName: string;
+      hsnSacCode: string;
+      gstRatePercent: number;
+      tallyOrZohoSyncUrl: string;
+    };
+    system: {
+      googleSiteVerification: string;
+      facebookDomainVerification: string;
+      maintenanceMode: boolean;
+      maintenanceMessage: string;
+    };
+  };
+  updatedAt?: string;
+}
+
+export interface PlatformPublicIntegrations {
+  ga4Enabled: boolean;
+  ga4MeasurementId: string;
+  crashMonitoringEnabled: boolean;
+  mapsBrowserKey: string;
+  defaultLat: number;
+  defaultLng: number;
+  supportWidget: {
+    provider: 'none' | 'tawk' | 'crisp' | 'freshdesk' | 'whatsapp';
+    widgetIdOrLink: string;
+  };
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  googleSiteVerification: string;
+  facebookDomainVerification: string;
+  gstEnabled: boolean;
+  gstRatePercent: number;
+  gstin: string;
+  authProviders: {
+    customerSso: boolean;
+    googleEnabled: boolean;
+    auth0Enabled: boolean;
+    oktaEnabled: boolean;
+    firebaseEnabled: boolean;
+  };
+}
+
+export interface CrashTelemetryEvent {
+  id: string;
+  message: string;
+  source: string;
+  stack?: string;
+  url?: string;
+  userAgent?: string;
+  timestamp: string;
+}
+
+export interface WebhookDeliveryLog {
+  id: string;
+  event: string;
+  target: string;
+  urlPreview: string;
+  ok: boolean;
+  statusCode: number;
+  message: string;
+  timestamp: string;
 }
 
 export interface AuthStatus {
@@ -761,3 +1002,163 @@ export interface SavedResumeRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+export type OfflineSyncMutationType =
+  | 'update_settings'
+  | 'job_action'
+  | 'upsert_service'
+  | 'delete_service'
+  | 'upsert_announcement'
+  | 'delete_announcement'
+  | 'service_request_action'
+  | 'counter_print_job';
+
+export interface OfflineSyncMutation {
+  mutationId: string;
+  type: OfflineSyncMutationType;
+  shopId: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface OfflineSyncSnapshot {
+  serverTime: string;
+  role: AdminRole;
+  shops: ShopConfig[];
+  jobs: PrintJob[];
+  batches: PrintBatch[];
+  services: DigitalServiceItem[];
+  serviceRequests: ServiceRequestItem[];
+  announcements: AnnouncementItem[];
+  customers: AdminCustomerSummary[];
+  payouts?: CommissionPayoutRecord[];
+  platformSettings?: PlatformCommissionSettings;
+}
+
+export interface OfflineSyncResult {
+  ok: boolean;
+  appliedIds: string[];
+  errors: Array<{ mutationId: string; error: string }>;
+  snapshot: OfflineSyncSnapshot;
+}
+
+export interface FormAutomationFieldMapping {
+  id: string;
+  portalLabel: string;
+  portalSelector: string;
+  sourceType: 'service_field' | 'customer_profile' | 'static';
+  sourceKey: string;
+  language: 'en' | 'hi' | 'both';
+  fieldType?: 'text' | 'textarea' | 'select' | 'date' | 'number' | 'checkbox' | 'radio';
+  placeholderHint?: string;
+  staticValue?: string;
+}
+
+export interface FormAutomationTemplate {
+  id: string;
+  presetKey?: string;
+  version?: number;
+  name: string;
+  nameHi?: string;
+  category: string;
+  portalType?: 'govt_csc' | 'govt_central' | 'transport_id' | 'education_job' | 'banking_tax' | 'custom';
+  authMode?: 'login_captcha_otp' | 'otp_only' | 'direct_form';
+  portalUrl: string;
+  loginUrl: string;
+  usernameSelector: string;
+  passwordSelector: string;
+  captchaSelector: string;
+  loginSubmitSelector: string;
+  otpPromptKeywords: string[];
+  serviceSelectKeywords: string[];
+  selfDeclarationUploadSelector?: string;
+  submitButtonSelector: string;
+  portalUsername: string;
+  portalPassword: string;
+  portalPasswordConfigured?: boolean;
+  selfDocTitle: string;
+  selfDocBodyTemplate: string;
+  fieldMappings: FormAutomationFieldMapping[];
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FormAutomationRunStatus =
+  | 'idle'
+  | 'queued_for_pc'
+  | 'opening_portal'
+  | 'filling_login'
+  | 'waiting_captcha'
+  | 'waiting_otp'
+  | 'selecting_service'
+  | 'filling_fields'
+  | 'staging_documents'
+  | 'awaiting_admin_submit_permission'
+  | 'submitted'
+  | 'cancelled'
+  | 'error';
+
+export interface FormAutomationLogEntry {
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'ok';
+  message: string;
+}
+
+export interface FormAutomationAttachment {
+  filename: string;
+  mimeType: string;
+  base64: string;
+  targetSelector?: string;
+  label?: string;
+}
+
+export interface FormAutomationScannedField {
+  tagName: string;
+  inputType: string;
+  label: string;
+  selector: string;
+  nameAttr?: string;
+  idAttr?: string;
+  placeholder?: string;
+  suggestedSourceKey: string;
+}
+
+export interface FormAutomationInspectResult {
+  requestId: string;
+  pageTitle: string;
+  pageUrl: string;
+  scannedAt: string;
+  fields: FormAutomationScannedField[];
+  detectedCaptchaSelector?: string;
+  detectedSubmitSelector?: string;
+  detectedFileSelectors?: string[];
+}
+
+export interface FormAutomationRun {
+  id: string;
+  runCode: string;
+  templateId: string;
+  templateName: string;
+  portalUrl: string;
+  serviceRequestId?: string;
+  requestCode?: string;
+  customerName: string;
+  customerPhone: string;
+  languageMode: 'en' | 'hi' | 'both';
+  status: FormAutomationRunStatus;
+  statusMessage: string;
+  captchaInput?: string;
+  otpInput?: string;
+  captchaPreviewBase64?: string;
+  preparedData: Record<string, string>;
+  generatedDocName?: string;
+  generatedDocBase64?: string;
+  extraAttachments?: FormAutomationAttachment[];
+  stagingFolderPath?: string;
+  adminSubmitApproved: boolean;
+  createdAt: string;
+  updatedAt: string;
+  logs: FormAutomationLogEntry[];
+}
+
