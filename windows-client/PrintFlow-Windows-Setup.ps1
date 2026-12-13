@@ -209,35 +209,116 @@ function Resolve-JobPrinterProfile($job) {
   return "standard_color"
 }
 
-function Apply-PrinterPropertiesForJob([string]$printerName, [string]$printerProfile) {
-  if ([string]::IsNullOrWhiteSpace($printerName)) { return "" }
+function Apply-PrinterPropertiesForJob([string]$printerName, [string]$printerProfile, [string]$paperSize = "A4") {
+  if ([string]::IsNullOrWhiteSpace($printerName)) { return $null }
   try {
     $lps = New-Object System.Printing.LocalPrintServer
     $pq = $lps.GetPrintQueue($printerName)
-    if (-not $pq) { return "" }
-    $pt = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
-    if (-not $pt) { return "" }
-    if ($printerProfile -eq "high_photo_glossy") {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::PhotographicGlossy } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Photographic } catch {
-        try { $pt.OutputQuality = [System.Printing.OutputQuality]::High } catch { }
+    if (-not $pq) { return $null }
+    $ptUser = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
+    if (-not $ptUser) { return $null }
+
+    $prevMedia = $ptUser.PageMediaType
+    $prevQual = $ptUser.OutputQuality
+    $prevColor = $ptUser.OutputColor
+    $prevSize = $ptUser.PageMediaSize
+
+    $applyTicket = {
+      param($ticket)
+      if (-not $ticket) { return }
+      if ($printerProfile -eq "high_photo_glossy") {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::PhotographicGlossy } catch {
+          try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Photographic } catch { }
+        }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Photographic } catch {
+          try { $ticket.OutputQuality = [System.Printing.OutputQuality]::High } catch { }
+        }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+        if ($paperSize -eq "Photo_4x6") {
+          try { $ticket.PageMediaSize = New-Object System.Printing.PageMediaSize([System.Printing.PageMediaSizeName]::NorthAmerica4x6) } catch { }
+        }
+      } elseif ($printerProfile -eq "standard_color") {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+      } else {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Monochrome } catch { }
       }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
-    } elseif ($printerProfile -eq "standard_color") {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
-    } else {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Monochrome } catch { }
     }
-    $pq.UserPrintTicket = $pt
-    $pq.Commit()
-    return $printerProfile
+
+    & $applyTicket $ptUser
+    try { $pq.UserPrintTicket = $ptUser } catch { }
+    if ($pq.DefaultPrintTicket) {
+      try {
+        $ptDef = $pq.DefaultPrintTicket
+        & $applyTicket $ptDef
+        $pq.DefaultPrintTicket = $ptDef
+      } catch { }
+    }
+    try { $pq.Commit() } catch { }
+
+    return @{
+      PrinterName = $printerName
+      Profile = $printerProfile
+      WasGlossy = ($printerProfile -eq "high_photo_glossy")
+      PrevMediaType = $prevMedia
+      PrevQuality = $prevQual
+      PrevColor = $prevColor
+      PrevSize = $prevSize
+    }
   } catch {
-    return ""
+    return $null
   }
+}
+
+function Restore-PrinterPropertiesAfterJob($prevState) {
+  if (-not $prevState -or [string]::IsNullOrWhiteSpace([string]$prevState.PrinterName)) { return }
+  try {
+    if ($prevState.WasGlossy) { Start-Sleep -Milliseconds 700 }
+    $lps = New-Object System.Printing.LocalPrintServer
+    $pq = $lps.GetPrintQueue([string]$prevState.PrinterName)
+    if (-not $pq) { return }
+
+    $targetMedia = if ($prevState.WasGlossy -or -not $prevState.PrevMediaType -or $prevState.PrevMediaType -eq [System.Printing.PageMediaType]::PhotographicGlossy -or $prevState.PrevMediaType -eq [System.Printing.PageMediaType]::Photographic) {
+      [System.Printing.PageMediaType]::Plain
+    } else {
+      $prevState.PrevMediaType
+    }
+    $targetQual = if ($prevState.WasGlossy -or -not $prevState.PrevQuality -or $prevState.PrevQuality -eq [System.Printing.OutputQuality]::Photographic) {
+      [System.Printing.OutputQuality]::Normal
+    } else {
+      $prevState.PrevQuality
+    }
+
+    $restoreTicket = {
+      param($ticket)
+      if (-not $ticket) { return }
+      try { $ticket.PageMediaType = $targetMedia } catch { }
+      try { $ticket.OutputQuality = $targetQual } catch { }
+      if ($prevState.PrevColor) {
+        try { $ticket.OutputColor = $prevState.PrevColor } catch { }
+      }
+      if ($prevState.PrevSize) {
+        try { $ticket.PageMediaSize = $prevState.PrevSize } catch { }
+      }
+    }
+
+    $ptUser = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
+    if ($ptUser) {
+      & $restoreTicket $ptUser
+      try { $pq.UserPrintTicket = $ptUser } catch { }
+    }
+    if ($pq.DefaultPrintTicket) {
+      try {
+        $ptDef = $pq.DefaultPrintTicket
+        & $restoreTicket $ptDef
+        $pq.DefaultPrintTicket = $ptDef
+      } catch { }
+    }
+    try { $pq.Commit() } catch { }
+  } catch { }
 }
 
 function New-IppAttrBytes([byte]$tag, [string]$name, [byte[]]$valBytes) {
@@ -447,11 +528,12 @@ function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter, [
     }
   }
 
-  # Apply automatic Windows printer properties (PhotographicGlossy/High vs Plain/Normal)
-  $appliedProf = Apply-PrinterPropertiesForJob $resolvedPrinter $printerProfile
-  if ($appliedProf) {
-    Write-Host "  [PrintFlow] Applied Printer Property Profile: $appliedProf on $resolvedPrinter" -ForegroundColor DarkCyan
+  # Apply automatic Windows printer properties (PhotographicGlossy/High vs Plain/Normal) and auto-restore after print
+  $prevPropState = Apply-PrinterPropertiesForJob $resolvedPrinter $printerProfile $paperSize
+  if ($prevPropState) {
+    Write-Host "  [PrintFlow] Applied Printer Property Profile: $printerProfile on $resolvedPrinter" -ForegroundColor DarkCyan
   }
+  try {
 
   # 2) Images: Reliable native .NET PrintDocument (works on every USB/Wi-Fi Windows printer)
   if ($ext -in @(".jpg", ".jpeg", ".png", ".bmp", ".gif")) {
@@ -535,6 +617,14 @@ function Invoke-PrintFlowJob($job, [string]$localFile, [string]$targetPrinter, [
     }
   }
   return "Dispatched via Windows Print Spooler ($resolvedPrinter) $profileTag"
+  } finally {
+    if ($prevPropState) {
+      Restore-PrinterPropertiesAfterJob $prevPropState
+      if ($prevPropState.WasGlossy) {
+        Write-Host "  [PrintFlow] Restored Printer ($resolvedPrinter) back to Normal Plain Paper." -ForegroundColor DarkGreen
+      }
+    }
+  }
 }
 
 Write-Host "PrintFlow Windows Agent active on [$pcName] for [$($cfg.shopName)] ($($cfg.shopId))" -ForegroundColor Green

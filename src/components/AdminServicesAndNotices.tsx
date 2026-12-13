@@ -4,6 +4,8 @@ import {
   ArrowUp,
   BellRing,
   CheckCircle2,
+  Copy,
+  Database,
   Download,
   Edit3,
   ExternalLink,
@@ -13,6 +15,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -21,7 +24,10 @@ import type {
   AnnouncementItem,
   AnnouncementTone,
   DigitalServiceItem,
+  FormIntegrationConfig,
+  FormIntegrationPreset,
   Language,
+  PortalPostLanguage,
   ServiceAutoFeeSettings,
   ServiceFieldType,
   ServiceFormField,
@@ -35,6 +41,8 @@ import {
   resolveSafeAnnouncementHref,
   sanitizeAnnouncementLinkUrl,
 } from '../utils/api';
+import { AdminPostsPanel } from './AdminPostsPanel';
+import { AdminAdsPanel } from './AdminAdsPanel';
 
 interface AdminServicesAndNoticesProps {
   lang: Language;
@@ -61,11 +69,39 @@ const FIELD_TYPES: Array<{ value: ServiceFieldType; label: string }> = [
   { value: 'text', label: 'Text Input' },
   { value: 'number', label: 'Number' },
   { value: 'tel', label: 'Mobile Phone' },
+  { value: 'email', label: 'Email Address' },
+  { value: 'url', label: 'Website / URL' },
   { value: 'date', label: 'Date Picker' },
+  { value: 'time', label: 'Time Picker' },
   { value: 'textarea', label: 'Long Address / Details' },
-  { value: 'select', label: 'Dropdown Options' },
+  { value: 'select', label: 'Dropdown Select' },
+  { value: 'radio', label: 'Radio Choice' },
+  { value: 'checkbox', label: 'Checkbox / Multi-Check' },
   { value: 'file', label: 'File Upload (PDF / Photo)' },
+  { value: 'section', label: 'Section Header Divider' },
 ];
+
+const WEBHOOK_PRESETS: Array<{ value: FormIntegrationPreset; label: string }> = [
+  { value: 'custom_rest', label: 'Custom REST API Endpoint' },
+  { value: 'google_sheets', label: 'Google Sheets (Apps Script Webhook)' },
+  { value: 'supabase', label: 'Supabase REST / Edge Function' },
+  { value: 'firebase_rest', label: 'Firebase RTDB REST' },
+  { value: 'n8n_zapier', label: 'n8n / Zapier / Make Webhook' },
+  { value: 'airtable', label: 'Airtable REST API' },
+];
+
+const DEFAULT_INTEGRATION: FormIntegrationConfig = {
+  saveToDatabase: true,
+  webhookEnabled: false,
+  webhookPreset: 'custom_rest',
+  webhookUrl: '',
+  httpMethod: 'POST',
+  authHeaderName: 'Authorization',
+  authHeaderValue: '',
+  authHeaderConfigured: false,
+  customHeadersJson: '',
+  notifyOnPaymentUpdate: true,
+};
 
 function createEmptyField(index: number): ServiceFormField {
   return {
@@ -75,6 +111,7 @@ function createEmptyField(index: number): ServiceFormField {
     type: 'text',
     required: false,
     placeholder: '',
+    helpText: '',
     options: [],
   };
 }
@@ -91,7 +128,9 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   const effectiveShopId =
     selectedShopId === 'all' ? shops[0]?.id || '' : selectedShopId || shops[0]?.id || '';
 
-  const [subView, setSubView] = useState<'requests' | 'builder' | 'notices'>('requests');
+  const [subView, setSubView] = useState<'requests' | 'posts' | 'builder' | 'notices' | 'ads'>(
+    'requests'
+  );
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
@@ -114,6 +153,10 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
 
   // Service Requests state
   const [requests, setRequests] = useState<ServiceRequestItem[]>([]);
+  const [filterServiceId, setFilterServiceId] = useState('');
+  const [reqSearch, setReqSearch] = useState('');
+  const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
+  const [retryingReqId, setRetryingReqId] = useState<string | null>(null);
   const [quoteDrafts, setQuoteDrafts] = useState<Record<string, string>>({});
   const [quoteBreakdownDrafts, setQuoteBreakdownDrafts] = useState<
     Record<string, { baseAmount: number; serviceFeeAmount: number } | undefined>
@@ -136,7 +179,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   const [autoFeeConvertDynamic, setAutoFeeConvertDynamic] = useState(true);
   const [savingAutoFee, setSavingAutoFee] = useState(false);
 
-  // Services & Form Builder state
+  // Services & AI/Manual Form Builder state
   const [services, setServices] = useState<DigitalServiceItem[]>([]);
   const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -144,13 +187,25 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   const [svcTitleHi, setSvcTitleHi] = useState('');
   const [svcCategory, setSvcCategory] = useState('Govt Certificate');
   const [svcDescription, setSvcDescription] = useState('');
-  const [svcPricingMode, setSvcPricingMode] = useState<'fixed' | 'auto_plus_fee' | 'quote_later'>('quote_later');
+  const [svcPricingMode, setSvcPricingMode] = useState<
+    'free' | 'fixed' | 'auto_plus_fee' | 'quote_later'
+  >('quote_later');
   const [svcBasePrice, setSvcBasePrice] = useState('0');
   const [svcFeeFlat, setSvcFeeFlat] = useState('0');
   const [svcFeePercent, setSvcFeePercent] = useState('0');
   const [svcAutoSourceFieldId, setSvcAutoSourceFieldId] = useState('');
+  const [svcAllowGuestSubmit, setSvcAllowGuestSubmit] = useState(true);
+  const [svcAiGenerated, setSvcAiGenerated] = useState(false);
+  const [svcSourceUrl, setSvcSourceUrl] = useState('');
   const [svcActive, setSvcActive] = useState(true);
   const [svcApplyAllShops, setSvcApplyAllShops] = useState(false);
+  const [svcIntegrationOpen, setSvcIntegrationOpen] = useState(false);
+  const [svcIntegration, setSvcIntegration] = useState<FormIntegrationConfig>(DEFAULT_INTEGRATION);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [aiFormPrompt, setAiFormPrompt] = useState('');
+  const [aiFormUrl, setAiFormUrl] = useState('');
+  const [aiFormLang, setAiFormLang] = useState<PortalPostLanguage>('hi');
+  const [generatingAiForm, setGeneratingAiForm] = useState(false);
   const [svcFields, setSvcFields] = useState<ServiceFormField[]>([
     {
       id: 'applicant_name',
@@ -369,7 +424,10 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
 
   async function handleSaveServiceRequest(
     reqItem: ServiceRequestItem,
-    extra: { markPaid?: boolean } = {}
+    extra: {
+      markPaid?: boolean;
+      decision?: 'waive_free' | 'charge_payment' | 'reject';
+    } = {}
   ) {
     setSavingReqId(reqItem.id);
     setErrorMsg('');
@@ -380,6 +438,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
         status: statusDrafts[reqItem.id] || reqItem.status,
         adminNote: noteDrafts[reqItem.id] ?? '',
       };
+      if (extra.decision) payload.decision = extra.decision;
       if (qVal !== undefined && qVal.trim() !== '') {
         payload.quotedAmount = Number(qVal);
         const bd = quoteBreakdownDrafts[reqItem.id];
@@ -404,13 +463,83 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
         return;
       }
       setNoticeMsg(
-        lang === 'hi'
+        extra.decision === 'waive_free'
+          ? lang === 'hi'
+            ? `${reqItem.requestCode}: पेमेंट माफ़ (Free) करके प्रोसेसिंग में भेजा गया।`
+            : `${reqItem.requestCode}: Fee waived (Free) and moved to processing.`
+          : extra.decision === 'charge_payment'
+          ? lang === 'hi'
+            ? `${reqItem.requestCode}: ग्राहक को ₹${qVal} पेमेंट रिक्वेस्ट भेजी गई।`
+            : `${reqItem.requestCode}: Payment request (₹${qVal}) sent to customer.`
+          : lang === 'hi'
           ? `अनुरोध ${reqItem.requestCode} अपडेट किया गया।`
           : `Service request ${reqItem.requestCode} updated.`
       );
       await loadAll();
     } finally {
       setSavingReqId(null);
+    }
+  }
+
+  async function handleExportRequests(format: 'csv' | 'json') {
+    setExportingFormat(format);
+    setErrorMsg('');
+    try {
+      const params = new URLSearchParams();
+      params.set('format', format);
+      if (selectedShopId) params.set('shopId', selectedShopId);
+      if (filterServiceId) params.set('serviceId', filterServiceId);
+      const res = await fetch(apiUrl(`/api/admin/service-requests/export?${params.toString()}`), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setErrorMsg(lang === 'hi' ? 'डेटा एक्सपोर्ट नहीं हो सका।' : 'Unable to export submissions.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `PrintFlow-Submissions-${new Date().toISOString().slice(0, 10)}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportingFormat(null);
+    }
+  }
+
+  async function handleRetryWebhook(reqId: string) {
+    setRetryingReqId(reqId);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/admin/service-requests/${reqId}/retry-webhook`), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        log?: { statusCode?: number; error?: string };
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'External database sync failed.');
+        return;
+      }
+      if (data.ok) {
+        setNoticeMsg(
+          lang === 'hi'
+            ? `एक्सटर्नल डेटाबेस / Webhook सिंक सफल (HTTP ${data.log?.statusCode || 200})।`
+            : `External DB / Webhook synced (HTTP ${data.log?.statusCode || 200}).`
+        );
+      } else {
+        setErrorMsg(data.log?.error || 'Webhook endpoint returned an error.');
+      }
+      await loadAll();
+    } finally {
+      setRetryingReqId(null);
     }
   }
 
@@ -563,11 +692,16 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     setSvcTitleHi('');
     setSvcCategory('Custom Service');
     setSvcDescription('');
-    setSvcPricingMode('fixed');
+    setSvcPricingMode('quote_later');
     setSvcBasePrice('0');
     setSvcFeeFlat(autoFeeEnabled && autoFeeApplyNew ? autoFeeFlat : '0');
     setSvcFeePercent(autoFeeEnabled && autoFeeApplyNew ? autoFeePercent : '0');
     setSvcAutoSourceFieldId('');
+    setSvcAllowGuestSubmit(true);
+    setSvcAiGenerated(false);
+    setSvcSourceUrl('');
+    setSvcIntegration(DEFAULT_INTEGRATION);
+    setSvcIntegrationOpen(false);
     setSvcActive(true);
     setSvcApplyAllShops(false);
     setSvcFields([
@@ -607,10 +741,130 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     setSvcFeeFlat(String(svc.serviceFeeFlat ?? 0));
     setSvcFeePercent(String(svc.serviceFeePercent ?? 0));
     setSvcAutoSourceFieldId(svc.autoFeeSourceFieldId || '');
+    setSvcAllowGuestSubmit(svc.allowGuestSubmit !== false);
+    setSvcAiGenerated(Boolean(svc.aiGenerated));
+    setSvcSourceUrl(svc.sourceUrl || '');
+    setSvcIntegration({
+      ...DEFAULT_INTEGRATION,
+      ...(svc.integrations || {}),
+    });
+    setSvcIntegrationOpen(Boolean(svc.integrations?.webhookEnabled));
     setSvcActive(svc.active);
     setSvcApplyAllShops(false);
     setSvcFields(svc.fields.map((f) => ({ ...f, options: f.options ? [...f.options] : [] })));
     setBuilderOpen(true);
+  }
+
+  async function handleAiGenerateForm() {
+    if (!aiFormPrompt.trim() && !aiFormUrl.trim()) {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'AI फॉर्म बनाने के लिए विषय लिखें या वेबसाइट/नोटिस लिंक डालें।'
+          : 'Enter a topic/instructions or a public URL link to generate the form.'
+      );
+      return;
+    }
+    setGeneratingAiForm(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await fetch(apiUrl('/api/admin/services/ai-generate-form'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          prompt: aiFormPrompt.trim(),
+          sourceUrl: aiFormUrl.trim(),
+          language: aiFormLang,
+        }),
+      });
+      const data = (await res.json()) as {
+        draft?: {
+          title?: string;
+          titleHi?: string;
+          category?: string;
+          description?: string;
+          pricingMode?: 'free' | 'fixed' | 'auto_plus_fee' | 'quote_later';
+          basePrice?: number;
+          fields?: ServiceFormField[];
+          sourceUrl?: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.draft) {
+        setErrorMsg(data.error || 'AI Form Builder failed.');
+        return;
+      }
+      if (!builderOpen) {
+        setEditingServiceId(null);
+        setBuilderOpen(true);
+      }
+      setSvcTitle(data.draft.title || 'AI Form');
+      setSvcTitleHi(data.draft.titleHi || '');
+      setSvcCategory(data.draft.category || 'Application Form');
+      setSvcDescription(data.draft.description || '');
+      if (data.draft.pricingMode) setSvcPricingMode(data.draft.pricingMode);
+      setSvcBasePrice(String(data.draft.basePrice ?? 0));
+      if (Array.isArray(data.draft.fields) && data.draft.fields.length > 0) {
+        setSvcFields(
+          data.draft.fields.map((f) => ({
+            ...f,
+            options: f.options ? [...f.options] : [],
+          }))
+        );
+      }
+      setSvcAiGenerated(true);
+      setSvcSourceUrl(data.draft.sourceUrl || aiFormUrl.trim());
+      setNoticeMsg(
+        lang === 'hi'
+          ? 'AI ने पूरा फॉर्म तैयार कर दिया है — जांच कर के "सेवा सेव करें" पर क्लिक करें!'
+          : 'AI generated the form fields — review and click Save Service!'
+      );
+    } finally {
+      setGeneratingAiForm(false);
+    }
+  }
+
+  async function handleTestServiceWebhook() {
+    if (!editingServiceId) {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'Webhook टेस्ट करने के लिए पहले फॉर्म सेव करें।'
+          : 'Save the form first, then edit it to run Test Webhook.'
+      );
+      return;
+    }
+    setTestingWebhook(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await fetch(apiUrl(`/api/admin/services/${editingServiceId}/test-webhook`), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        log?: { statusCode?: number; error?: string };
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Webhook test failed.');
+        return;
+      }
+      if (data.ok) {
+        setNoticeMsg(
+          lang === 'hi'
+            ? `Webhook कनेक्शन सफल! रिस्पॉन्स कोड: ${data.log?.statusCode || 200}`
+            : `Test Webhook succeeded (HTTP ${data.log?.statusCode || 200}).`
+        );
+      } else {
+        setErrorMsg(data.log?.error || 'Webhook test returned an error response.');
+      }
+    } finally {
+      setTestingWebhook(false);
+    }
   }
 
   async function handleSaveService(e: React.FormEvent) {
@@ -627,8 +881,9 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
         label: f.label.trim(),
         labelHi: f.labelHi?.trim() || undefined,
         placeholder: f.placeholder?.trim() || undefined,
+        helpText: f.helpText?.trim() || undefined,
         options:
-          f.type === 'select'
+          f.type === 'select' || f.type === 'radio' || f.type === 'checkbox'
             ? (f.options || []).map((o) => o.trim()).filter(Boolean)
             : undefined,
       }));
@@ -662,6 +917,10 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
               cleanFields.find((f) => f.type === 'number')?.id ||
               undefined
             : undefined,
+        allowGuestSubmit: svcAllowGuestSubmit,
+        aiGenerated: svcAiGenerated || undefined,
+        sourceUrl: svcSourceUrl.trim() || undefined,
+        integrations: svcIntegration,
         active: svcActive,
         applyToAllShops: svcApplyAllShops,
         fields: cleanFields,
@@ -735,37 +994,82 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     });
   }
 
+  function duplicateField(idx: number) {
+    setSvcFields((prev) => {
+      const src = prev[idx];
+      if (!src) return prev;
+      const copy: ServiceFormField = {
+        ...src,
+        id: `${src.id}_copy_${Date.now().toString(36).slice(-4)}`,
+        options: src.options ? [...src.options] : [],
+      };
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  }
+
+  const filteredRequests = requests.filter((r) => {
+    if (filterServiceId && r.serviceId !== filterServiceId) return false;
+    const q = reqSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.requestCode.toLowerCase().includes(q) ||
+      r.customerName.toLowerCase().includes(q) ||
+      r.customerPhone.toLowerCase().includes(q) ||
+      r.serviceTitle.toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div className="space-y-6">
-      {/* Sub-navigation for Services, Form Builder, and Horizontal Marquee Notices */}
+      {/* Sub-navigation for Requests, Posts, Form Builder, Marquee Notices, and Ads */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
           <button
             type="button"
             onClick={() => setSubView('requests')}
-            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer ${
+            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
               subView === 'requests' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
           >
-            {lang === 'hi' ? 'ग्राहक सेवा अनुरोध' : 'Customer Requests'} ({requests.length})
+            {lang === 'hi' ? 'ग्राहक आवेदन व पेमेंट' : 'Submissions & Fee'} ({requests.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('posts')}
+            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+              subView === 'posts' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            {lang === 'hi' ? 'पोस्ट व AI राइटर' : 'Posts & AI Writer'}
           </button>
           <button
             type="button"
             onClick={() => setSubView('builder')}
-            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer ${
+            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
               subView === 'builder' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
           >
-            {lang === 'hi' ? 'सेवाएं व फॉर्म बिल्डर' : 'Services & Form Builder'} ({services.length})
+            {lang === 'hi' ? 'AI व मैनुअल फॉर्म बिल्डर' : 'AI & Form Builder'} ({services.length})
           </button>
           <button
             type="button"
             onClick={() => setSubView('notices')}
-            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer ${
+            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
               subView === 'notices' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
           >
-            {lang === 'hi' ? 'पब्लिक मार्की सूचना' : 'Portal Flash Marquee'} ({announcements.length})
+            {lang === 'hi' ? 'पोर्टल फ़्लैश सूचना' : 'Portal Marquee'} ({announcements.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('ads')}
+            className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+              subView === 'ads' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            {lang === 'hi' ? 'AdSense व विज्ञापन' : 'AdSense & Ads'}
           </button>
         </div>
 
@@ -773,7 +1077,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
           type="button"
           disabled={loading}
           onClick={() => void loadAll()}
-          className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>{lang === 'hi' ? 'रिफ्रेश' : 'Refresh'}</span>
@@ -795,29 +1099,79 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
       {/* VIEW 1: Customer Service Requests Queue */}
       {subView === 'requests' && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
-          <div className="border-b border-slate-100 pb-3">
-            <h2 className="text-base font-bold text-slate-900">
-              {lang === 'hi'
-                ? 'ई-स्टाम्प, PAN, आय/जाति/निवास व सेवा अनुरोध'
-                : 'Customer Digital & Govt Service Requests'}
-            </h2>
-            <p className="text-xs text-slate-500">
-              {lang === 'hi'
-                ? 'ग्राहक के फॉर्म देखें, सेवा शुल्क तय करें, स्टेटस बदलें और तैयार फाइल अपलोड या प्रिंट करें।'
-                : 'Review submissions, set/quote fee, update status, mark cash-paid, and upload or auto-print output.'}
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                {lang === 'hi'
+                  ? 'फॉर्म सबमिशन, पेमेंट निर्णय व सेवा अनुरोध'
+                  : 'Form Submissions, Payment Decisions & Service Queue'}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {lang === 'hi'
+                  ? 'सबमिशन के बाद तय करें कि शुल्क लेना है या फ्री रखना है, एक्सटर्नल DB सिंक देखें और CSV/JSON डाउनलोड करें।'
+                  : 'Decide after submission whether to charge payment or waive fee, verify external DB sync, or export data.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={exportingFormat !== null || requests.length === 0}
+                onClick={() => void handleExportRequests('csv')}
+                className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-700" />
+                <span>{exportingFormat === 'csv' ? 'Exporting...' : 'Export CSV'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={exportingFormat !== null || requests.length === 0}
+                onClick={() => void handleExportRequests('json')}
+                className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-blue-700" />
+                <span>{exportingFormat === 'json' ? 'Exporting...' : 'Export JSON'}</span>
+              </button>
+            </div>
           </div>
 
-          {requests.length === 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <input
+              type="text"
+              value={reqSearch}
+              onChange={(e) => setReqSearch(e.target.value)}
+              placeholder={
+                lang === 'hi'
+                  ? 'कोड (SR-...), नाम, मोबाइल या फॉर्म खोजें...'
+                  : 'Search code (SR-...), name, phone or form...'
+              }
+              className="sm:col-span-7 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+            />
+            <select
+              value={filterServiceId}
+              onChange={(e) => setFilterServiceId(e.target.value)}
+              className="sm:col-span-5 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+            >
+              <option value="">{lang === 'hi' ? 'सभी फॉर्म व सेवाएं' : 'All Forms & Services'}</option>
+              {services.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {filteredRequests.length === 0 ? (
             <p className="py-10 text-center text-xs text-slate-500">
               {lang === 'hi'
-                ? 'अभी कोई सेवा अनुरोध नहीं आया है।'
-                : 'No service requests received yet.'}
+                ? 'इस फ़िल्टर में कोई आवेदन नहीं मिला।'
+                : 'No form submissions match this filter.'}
             </p>
           ) : (
             <div className="space-y-4">
-              {requests.map((req) => {
+              {filteredRequests.map((req) => {
                 const isSaving = savingReqId === req.id;
+                const latestWebhookLog = req.integrationLogs?.[0];
+                const svcMeta = services.find((s) => s.id === req.serviceId);
                 return (
                   <div
                     key={req.id}
@@ -828,6 +1182,8 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                         <p className="text-xs font-mono text-slate-500">
                           {req.requestCode} · {req.shopName} · {req.customerName} (
                           {req.customerPhone})
+                          {req.isGuestSubmission ? ' · Guest' : ''}
+                          {req.sourcePostId ? ' · Via Post' : ''}
                         </p>
                         <h3 className="mt-0.5 text-sm font-bold text-slate-900">
                           {req.serviceTitle}
@@ -839,21 +1195,57 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                               req.paymentStatus === 'paid' ? 'text-emerald-700' : 'text-amber-700'
                             }
                           >
-                            {req.paymentStatus === 'paid'
+                            {req.paymentWaived
+                              ? lang === 'hi'
+                                ? 'शुल्क माफ़ (Free)'
+                                : 'Fee Waived (Free)'
+                              : req.paymentStatus === 'paid'
                               ? `Paid (${req.utrNumber || 'PAID'})`
-                              : 'Payment Pending'}
+                              : req.quotedAmount && req.quotedAmount > 0
+                              ? `Payment Pending (₹${req.quotedAmount})`
+                              : lang === 'hi'
+                              ? 'पेमेंट निर्णय बाकी'
+                              : 'Awaiting Fee Decision'}
                           </span>
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteServiceRequest(req.id)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                        title="Delete request"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {(latestWebhookLog || svcMeta?.integrations?.webhookEnabled) && (
+                          <button
+                            type="button"
+                            disabled={retryingReqId === req.id}
+                            onClick={() => void handleRetryWebhook(req.id)}
+                            className={`min-h-[30px] inline-flex items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                              latestWebhookLog?.ok
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : 'border-amber-200 bg-amber-50 text-amber-800'
+                            }`}
+                            title={
+                              latestWebhookLog
+                                ? `${latestWebhookLog.target} (${latestWebhookLog.statusCode || latestWebhookLog.message || ''})`
+                                : 'Sync to external DB'
+                            }
+                          >
+                            <Database className="w-3 h-3" />
+                            <span>
+                              {retryingReqId === req.id
+                                ? 'Syncing...'
+                                : latestWebhookLog?.ok
+                                ? 'DB Synced · Retry'
+                                : 'Retry DB Sync'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteServiceRequest(req.id)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                          title="Delete request"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
 
                     {/* Form Data */}
@@ -892,7 +1284,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                       </div>
                     )}
 
-                    {/* Pricing, Status & Admin Note Controls */}
+                    {/* Pricing Decision, Status & Admin Note Controls */}
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end pt-2 border-t border-slate-200">
                       <div className="sm:col-span-3">
                         <div className="flex items-center justify-between gap-1 mb-1">
@@ -976,7 +1368,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                           type="button"
                           disabled={isSaving}
                           onClick={() => void handleSaveServiceRequest(req)}
-                          className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                          className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
                           {isSaving ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -985,15 +1377,54 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                           )}
                           <span>{lang === 'hi' ? 'सेव करें' : 'Save'}</span>
                         </button>
+                      </div>
+
+                      {/* Admin / Shop Owner Payment Decision Bar */}
+                      <div className="sm:col-span-12 flex flex-wrap items-center gap-2 pt-1 text-xs">
+                        <span className="text-[11px] font-semibold text-slate-600">
+                          {lang === 'hi' ? 'पेमेंट निर्णय:' : 'Payment Decision:'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isSaving}
+                          onClick={() =>
+                            void handleSaveServiceRequest(req, { decision: 'charge_payment' })
+                          }
+                          className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-600 bg-blue-50 px-2.5 font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <span>
+                            {lang === 'hi' ? 'पेमेंट रिक्वेस्ट भेजें (₹)' : 'Request Payment (₹)'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSaving}
+                          onClick={() =>
+                            void handleSaveServiceRequest(req, { decision: 'waive_free' })
+                          }
+                          className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-emerald-600 bg-emerald-50 px-2.5 font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <span>{lang === 'hi' ? 'फ्री करें / शुल्क माफ़' : 'Mark Free / Waive Fee'}</span>
+                        </button>
                         {req.paymentStatus !== 'paid' && (
                           <button
                             type="button"
                             disabled={isSaving}
                             onClick={() => void handleSaveServiceRequest(req, { markPaid: true })}
-                            className="min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-600 bg-emerald-50 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                            className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>{lang === 'hi' ? 'कैश पेड' : 'Mark Paid'}</span>
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>{lang === 'hi' ? 'कैश पेड' : 'Mark Cash Paid'}</span>
+                          </button>
+                        )}
+                        {req.status !== 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => void handleSaveServiceRequest(req, { decision: 'reject' })}
+                            className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 font-semibold text-red-700 hover:bg-red-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <span>{lang === 'hi' ? 'अस्वीकार (Reject)' : 'Reject'}</span>
                           </button>
                         )}
                       </div>
@@ -1301,27 +1732,91 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
             </div>
           </div>
 
+          {/* AI Form Builder Generator Card */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    {lang === 'hi'
+                      ? 'AI ऑटो फॉर्म बिल्डर (Topic या Link से फॉर्म बनाएं)'
+                      : 'AI Form Generator (Create Form from Topic or Public Link)'}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {lang === 'hi'
+                      ? 'विषय या सरकारी/कोचिंग वेबसाइट लिंक डालें — AI सभी फ़ील्ड अपने आप बना देगा।'
+                      : 'Enter a form description or paste an official link — AI automatically builds all fields.'}
+                  </p>
+                </div>
+              </div>
+              <select
+                value={aiFormLang}
+                onChange={(e) => setAiFormLang(e.target.value as PortalPostLanguage)}
+                className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800"
+              >
+                <option value="hi">{lang === 'hi' ? 'हिन्दी (Hindi)' : 'Hindi'}</option>
+                <option value="en">English</option>
+                <option value="bilingual">Hindi + English</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+              <input
+                type="text"
+                value={aiFormPrompt}
+                onChange={(e) => setAiFormPrompt(e.target.value)}
+                placeholder={
+                  lang === 'hi'
+                    ? 'जैसे: स्कॉलरशिप आवेदन फॉर्म, कोचिंग एडमिशन, या आधार अपडेट...'
+                    : 'e.g. Coaching Admission Form with photo, address, course choice & fee...'
+                }
+                className="sm:col-span-6 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+              />
+              <input
+                type="url"
+                value={aiFormUrl}
+                onChange={(e) => setAiFormUrl(e.target.value)}
+                placeholder="https://... (Optional public link)"
+                className="sm:col-span-4 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+              />
+              <button
+                type="button"
+                disabled={generatingAiForm}
+                onClick={() => void handleAiGenerateForm()}
+                className="sm:col-span-2 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {generatingAiForm ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>{lang === 'hi' ? 'AI फॉर्म बनाएं' : 'Generate Form'}</span>
+              </button>
+            </div>
+          </div>
+
           <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
                   {lang === 'hi'
                     ? 'डिजिटल सेवाएं व एप्लिकेशन फॉर्म बिल्डर'
-                    : 'Manage Shop Services & Application Form Formats'}
+                    : 'Manage Forms, Services & External Integrations'}
                 </h2>
                 <p className="text-xs text-slate-500">
                   {lang === 'hi'
-                    ? 'नई सेवा जोड़ें, फॉर्म फील्ड्स एडिट करें, ऑटो सर्विस फीस तय करें या सेवा हटाएं।'
-                    : 'Add custom services, edit dynamic form fields, set base + automatic service fee, or delete services.'}
+                    ? 'मैनुअल या AI से फॉर्म बनाएं, हर प्रकार के फ़ील्ड जोड़ें और बाहरी डेटाबेस / Webhook से जोड़ें।'
+                    : 'Build forms manually or with AI, configure all field types, guest submission, pricing, and DB webhooks.'}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={startNewServiceForm}
-                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
-                <span>{lang === 'hi' ? 'नई सेवा जोड़ें' : 'Add New Service'}</span>
+                <span>{lang === 'hi' ? 'नया फॉर्म / सेवा जोड़ें' : 'Add New Form / Service'}</span>
               </button>
             </div>
 
@@ -1352,7 +1847,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
                   <div>
                     <label className="block font-medium text-slate-700 mb-1">
-                      {lang === 'hi' ? 'सेवा का नाम (English) *' : 'Service Title (English) *'}
+                      {lang === 'hi' ? 'फॉर्म / सेवा का नाम (English) *' : 'Form / Service Title *'}
                     </label>
                     <input
                       type="text"
@@ -1365,7 +1860,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                   </div>
                   <div>
                     <label className="block font-medium text-slate-700 mb-1">
-                      {lang === 'hi' ? 'सेवा का नाम (हिन्दी - वैकल्पिक)' : 'Title in Hindi (Optional)'}
+                      {lang === 'hi' ? 'नाम (हिन्दी - वैकल्पिक)' : 'Title in Hindi (Optional)'}
                     </label>
                     <input
                       type="text"
@@ -1383,7 +1878,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                       type="text"
                       value={svcCategory}
                       onChange={(e) => setSvcCategory(e.target.value)}
-                      placeholder="Legal / Govt Certificate / PAN"
+                      placeholder="Govt Form / Admission / Job / Legal"
                       className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-slate-900"
                     />
                   </div>
@@ -1396,25 +1891,28 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                       value={svcPricingMode}
                       onChange={(e) =>
                         setSvcPricingMode(
-                          e.target.value as 'fixed' | 'auto_plus_fee' | 'quote_later'
+                          e.target.value as 'free' | 'fixed' | 'auto_plus_fee' | 'quote_later'
                         )
                       }
                       className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-slate-900"
                     >
+                      <option value="quote_later">
+                        {lang === 'hi'
+                          ? 'सबमिट के बाद एडमिन/शॉप शुल्क तय करे'
+                          : 'Admin / Shop Owner Decides Fee Later'}
+                      </option>
+                      <option value="free">
+                        {lang === 'hi' ? 'फ्री फॉर्म (कोई शुल्क नहीं)' : 'Free Submission (₹0)'}
+                      </option>
                       <option value="fixed">
                         {lang === 'hi'
-                          ? 'निश्चित शुल्क + ऑटो सर्विस फीस (Fixed + Auto Fee)'
+                          ? 'निश्चित शुल्क + ऑटो सर्विस फीस (Fixed)'
                           : 'Fixed Base + Auto Service Fee'}
                       </option>
                       <option value="auto_plus_fee">
                         {lang === 'hi'
-                          ? 'फॉर्म राशि + ऑटो सर्विस फीस (जैसे e-Stamp + फीस)'
-                          : 'Auto Form Amount + Service Fee (e.g. e-Stamp)'}
-                      </option>
-                      <option value="quote_later">
-                        {lang === 'hi'
-                          ? 'अनुरोध के बाद एडमिन/शॉप शुल्क तय करे'
-                          : 'Admin / Shop Owner Decides Fee Later'}
+                          ? 'फॉर्म राशि + ऑटो सर्विस फीस (जैसे e-Stamp)'
+                          : 'Auto Form Amount + Service Fee'}
                       </option>
                     </select>
                   </div>
@@ -1492,7 +1990,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                     </div>
                   )}
 
-                  <div className="flex items-end gap-4 pb-2">
+                  <div className="sm:col-span-2 flex flex-wrap items-center gap-4 pb-1">
                     <label className="inline-flex items-center gap-1.5 text-slate-800 font-medium cursor-pointer">
                       <input
                         type="checkbox"
@@ -1500,6 +1998,18 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                         onChange={(e) => setSvcActive(e.target.checked)}
                       />
                       <span>{lang === 'hi' ? 'ग्राहक के लिए सक्रिय' : 'Active'}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-slate-800 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={svcAllowGuestSubmit}
+                        onChange={(e) => setSvcAllowGuestSubmit(e.target.checked)}
+                      />
+                      <span>
+                        {lang === 'hi'
+                          ? 'बिना लॉगिन सीधे फॉर्म भरने दें (Guest Submit)'
+                          : 'Allow Guest Submit without Login'}
+                      </span>
                     </label>
                     {isSuperAdmin && !editingServiceId && shops.length > 1 && (
                       <label className="inline-flex items-center gap-1.5 text-slate-800 font-medium cursor-pointer">
@@ -1532,15 +2042,15 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-900">
                       {lang === 'hi'
-                        ? 'एप्लिकेशन फॉर्म के फील्ड्स (Form Format):'
-                        : 'Application Form Fields:'}
+                        ? 'एप्लिकेशन फॉर्म के फील्ड्स (13 फील्ड टाइप):'
+                        : 'Application Form Fields (13 Field Types):'}
                     </span>
                     <button
                       type="button"
                       onClick={() =>
                         setSvcFields((prev) => [...prev, createEmptyField(prev.length + 1)])
                       }
-                      className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-600 bg-white px-2.5 text-xs font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+                      className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-600 bg-white px-2.5 text-xs font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>{lang === 'hi' ? 'फील्ड जोड़ें' : 'Add Field'}</span>
@@ -1548,110 +2058,333 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                   </div>
 
                   <div className="space-y-2">
-                    {svcFields.map((field, idx) => (
-                      <div
-                        key={field.id + idx}
-                        className="rounded-lg border border-slate-200 bg-white p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center text-xs"
-                      >
-                        <input
-                          type="text"
-                          value={field.label}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSvcFields((prev) =>
-                              prev.map((f, i) => (i === idx ? { ...f, label: val } : f))
-                            );
-                          }}
-                          placeholder="Field Label (English)"
-                          className="sm:col-span-3 min-h-[34px] rounded border border-slate-300 px-2"
-                        />
-                        <input
-                          type="text"
-                          value={field.labelHi || ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSvcFields((prev) =>
-                              prev.map((f, i) => (i === idx ? { ...f, labelHi: val } : f))
-                            );
-                          }}
-                          placeholder="Hindi Label (Optional)"
-                          className="sm:col-span-3 min-h-[34px] rounded border border-slate-300 px-2"
-                        />
-                        <select
-                          value={field.type}
-                          onChange={(e) => {
-                            const val = e.target.value as ServiceFieldType;
-                            setSvcFields((prev) =>
-                              prev.map((f, i) => (i === idx ? { ...f, type: val } : f))
-                            );
-                          }}
-                          className="sm:col-span-2 min-h-[34px] rounded border border-slate-300 px-2 bg-white"
+                    {svcFields.map((field, idx) => {
+                      const needsOptions =
+                        field.type === 'select' ||
+                        field.type === 'radio' ||
+                        field.type === 'checkbox';
+                      return (
+                        <div
+                          key={field.id + idx}
+                          className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2 text-xs"
                         >
-                          {FIELD_TYPES.map((ft) => (
-                            <option key={ft.value} value={ft.value}>
-                              {ft.label}
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                            <input
+                              type="text"
+                              value={field.label}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSvcFields((prev) =>
+                                  prev.map((f, i) => (i === idx ? { ...f, label: val } : f))
+                                );
+                              }}
+                              placeholder="Field Label (English)"
+                              className="sm:col-span-3 min-h-[34px] rounded border border-slate-300 px-2"
+                            />
+                            <input
+                              type="text"
+                              value={field.labelHi || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSvcFields((prev) =>
+                                  prev.map((f, i) => (i === idx ? { ...f, labelHi: val } : f))
+                                );
+                              }}
+                              placeholder="Hindi Label (Optional)"
+                              className="sm:col-span-3 min-h-[34px] rounded border border-slate-300 px-2"
+                            />
+                            <select
+                              value={field.type}
+                              onChange={(e) => {
+                                const val = e.target.value as ServiceFieldType;
+                                setSvcFields((prev) =>
+                                  prev.map((f, i) => (i === idx ? { ...f, type: val } : f))
+                                );
+                              }}
+                              className="sm:col-span-2 min-h-[34px] rounded border border-slate-300 px-2 bg-white"
+                            >
+                              {FIELD_TYPES.map((ft) => (
+                                <option key={ft.value} value={ft.value}>
+                                  {ft.label}
+                                </option>
+                              ))}
+                            </select>
+
+                            {field.type !== 'section' ? (
+                              <label className="sm:col-span-2 inline-flex items-center gap-1.5 text-slate-700 cursor-pointer px-1">
+                                <input
+                                  type="checkbox"
+                                  checked={field.required}
+                                  onChange={(e) => {
+                                    const req = e.target.checked;
+                                    setSvcFields((prev) =>
+                                      prev.map((f, i) => (i === idx ? { ...f, required: req } : f))
+                                    );
+                                  }}
+                                />
+                                <span>{lang === 'hi' ? 'अनिवार्य' : 'Required'}</span>
+                              </label>
+                            ) : (
+                              <span className="sm:col-span-2 text-[11px] font-medium text-slate-500 px-1">
+                                Section Heading
+                              </span>
+                            )}
+
+                            <div className="sm:col-span-2 flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => duplicateField(idx)}
+                                className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                                title="Duplicate field"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveField(idx, -1)}
+                                disabled={idx === 0}
+                                className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveField(idx, 1)}
+                                disabled={idx === svcFields.length - 1}
+                                className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSvcFields((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                disabled={svcFields.length <= 1}
+                                className="p-1 text-red-500 hover:text-red-700 disabled:opacity-30 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            {field.type !== 'section' && field.type !== 'file' && (
+                              <input
+                                type="text"
+                                value={field.placeholder || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setSvcFields((prev) =>
+                                    prev.map((f, i) => (i === idx ? { ...f, placeholder: val } : f))
+                                  );
+                                }}
+                                placeholder="Placeholder hint..."
+                                className="sm:col-span-4 min-h-[32px] rounded border border-slate-200 bg-slate-50 px-2"
+                              />
+                            )}
+                            <input
+                              type="text"
+                              value={field.helpText || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSvcFields((prev) =>
+                                  prev.map((f, i) => (i === idx ? { ...f, helpText: val } : f))
+                                );
+                              }}
+                              placeholder={
+                                lang === 'hi' ? 'सहायता संदेश (Help text - वैकल्पिक)' : 'Help text (optional)'
+                              }
+                              className={`${
+                                needsOptions ? 'sm:col-span-4' : 'sm:col-span-8'
+                              } min-h-[32px] rounded border border-slate-200 bg-slate-50 px-2`}
+                            />
+                            {needsOptions && (
+                              <input
+                                type="text"
+                                value={(field.options || []).join(', ')}
+                                onChange={(e) => {
+                                  const opts = e.target.value.split(',');
+                                  setSvcFields((prev) =>
+                                    prev.map((f, i) => (i === idx ? { ...f, options: opts } : f))
+                                  );
+                                }}
+                                placeholder="Options comma-separated: A, B, C"
+                                className="sm:col-span-4 min-h-[32px] rounded border border-slate-200 bg-slate-50 px-2"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* External Database & Webhook Integration Panel */}
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSvcIntegrationOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 font-bold text-slate-900 cursor-pointer"
+                    >
+                      <Database className="w-4 h-4 text-blue-600" />
+                      <span>
+                        {lang === 'hi'
+                          ? 'एक्सटर्नल डेटाबेस / API / Webhook इंटीग्रेशन (Google Sheets, Supabase, Firebase, n8n, REST)'
+                          : 'External Database / API / Webhook Integration (Sheets, Supabase, Firebase, n8n, REST)'}
+                      </span>
+                    </button>
+                    <label className="inline-flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={svcIntegration.webhookEnabled}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          setSvcIntegration((prev) => ({ ...prev, webhookEnabled: enabled }));
+                          if (enabled) setSvcIntegrationOpen(true);
+                        }}
+                      />
+                      <span>{lang === 'hi' ? 'लाइव Webhook चालू करें' : 'Enable External Sync'}</span>
+                    </label>
+                  </div>
+
+                  {svcIntegrationOpen && (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-slate-100">
+                      <div className="sm:col-span-4">
+                        <label className="block font-medium text-slate-700 mb-1">Preset Type</label>
+                        <select
+                          value={svcIntegration.webhookPreset}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({
+                              ...prev,
+                              webhookPreset: e.target.value as FormIntegrationPreset,
+                            }))
+                          }
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5"
+                        >
+                          {WEBHOOK_PRESETS.map((wp) => (
+                            <option key={wp.value} value={wp.value}>
+                              {wp.label}
                             </option>
                           ))}
                         </select>
-                        {field.type === 'select' ? (
-                          <input
-                            type="text"
-                            value={(field.options || []).join(', ')}
-                            onChange={(e) => {
-                              const opts = e.target.value.split(',');
-                              setSvcFields((prev) =>
-                                prev.map((f, i) => (i === idx ? { ...f, options: opts } : f))
-                              );
-                            }}
-                            placeholder="Options: A, B, C"
-                            className="sm:col-span-2 min-h-[34px] rounded border border-slate-300 px-2"
-                          />
-                        ) : (
-                          <label className="sm:col-span-2 inline-flex items-center gap-1.5 text-slate-700 cursor-pointer px-1">
-                            <input
-                              type="checkbox"
-                              checked={field.required}
-                              onChange={(e) => {
-                                const req = e.target.checked;
-                                setSvcFields((prev) =>
-                                  prev.map((f, i) => (i === idx ? { ...f, required: req } : f))
-                                );
-                              }}
-                            />
-                            <span>{lang === 'hi' ? 'अनिवार्य' : 'Required'}</span>
-                          </label>
-                        )}
-                        <div className="sm:col-span-2 flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => moveField(idx, -1)}
-                            disabled={idx === 0}
-                            className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => moveField(idx, 1)}
-                            disabled={idx === svcFields.length - 1}
-                            className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSvcFields((prev) => prev.filter((_, i) => i !== idx))
-                            }
-                            disabled={svcFields.length <= 1}
-                            className="p-1 text-red-500 hover:text-red-700 disabled:opacity-30 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
                       </div>
-                    ))}
-                  </div>
+                      <div className="sm:col-span-6">
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Endpoint / Webhook URL
+                        </label>
+                        <input
+                          type="url"
+                          value={svcIntegration.webhookUrl || ''}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({ ...prev, webhookUrl: e.target.value }))
+                          }
+                          placeholder="https://script.google.com/... or https://xyz.supabase.co/rest/v1/..."
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 font-mono"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block font-medium text-slate-700 mb-1">HTTP Method</label>
+                        <select
+                          value={svcIntegration.httpMethod || 'POST'}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({
+                              ...prev,
+                              httpMethod: e.target.value as 'POST' | 'PUT' | 'PATCH',
+                            }))
+                          }
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2"
+                        >
+                          <option value="POST">POST</option>
+                          <option value="PUT">PUT</option>
+                          <option value="PATCH">PATCH</option>
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Auth Header Name
+                        </label>
+                        <input
+                          type="text"
+                          value={svcIntegration.authHeaderName || ''}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({
+                              ...prev,
+                              authHeaderName: e.target.value,
+                            }))
+                          }
+                          placeholder="Authorization or apikey"
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 font-mono"
+                        />
+                      </div>
+                      <div className="sm:col-span-5">
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Bearer / API Secret Value
+                        </label>
+                        <input
+                          type="password"
+                          value={svcIntegration.authHeaderValue || ''}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({
+                              ...prev,
+                              authHeaderValue: e.target.value,
+                            }))
+                          }
+                          placeholder={
+                            svcIntegration.authHeaderConfigured
+                              ? 'Configured (leave unchanged to keep)'
+                              : 'Bearer xxx or API key'
+                          }
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 font-mono"
+                        />
+                      </div>
+                      <div className="sm:col-span-3 flex items-end">
+                        <button
+                          type="button"
+                          disabled={testingWebhook || !editingServiceId}
+                          onClick={() => void handleTestServiceWebhook()}
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-slate-50 px-3 font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                        >
+                          {testingWebhook ? 'Testing...' : 'Test Webhook'}
+                        </button>
+                      </div>
+
+                      <div className="sm:col-span-8">
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Custom Headers JSON (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={svcIntegration.customHeadersJson || ''}
+                          onChange={(e) =>
+                            setSvcIntegration((prev) => ({
+                              ...prev,
+                              customHeadersJson: e.target.value,
+                            }))
+                          }
+                          placeholder='{"Prefer":"return=representation"}'
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 font-mono"
+                        />
+                      </div>
+                      <div className="sm:col-span-4 flex items-end gap-3 pb-1.5">
+                        <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={svcIntegration.notifyOnPaymentUpdate !== false}
+                            onChange={(e) =>
+                              setSvcIntegration((prev) => ({
+                                ...prev,
+                                notifyOnPaymentUpdate: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span>Send payment updates too</span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex justify-end">
@@ -1691,13 +2424,17 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                   <div className="min-w-0">
                     <p className="text-[11px] font-mono text-slate-500">
                       {svc.category} · {svc.code} · {svc.fields.length} fields ·{' '}
-                      {svc.pricingMode === 'fixed'
+                      {svc.pricingMode === 'free'
+                        ? 'Free (₹0)'
+                        : svc.pricingMode === 'fixed'
                         ? quoteInfo.serviceFeeAmount > 0
                           ? `Base ₹${svc.basePrice} + Auto Fee ₹${quoteInfo.serviceFeeAmount} = ₹${quoteInfo.totalAmount ?? svc.basePrice}`
                           : `Fixed ₹${svc.basePrice}`
                         : svc.pricingMode === 'auto_plus_fee'
                         ? `Auto: Form Amount + ₹${svc.serviceFeeFlat || 0} + ${svc.serviceFeePercent || 0}% Fee`
                         : 'Shop Quote Decision'}
+                      {svc.allowGuestSubmit !== false ? ' · Guest OK' : ' · Login Req'}
+                      {svc.integrations?.webhookEnabled ? ' · DB/Webhook On' : ''}
                     </p>
                     <h4 className="text-sm font-bold text-slate-900">
                       {svc.title} {svc.titleHi ? `(${svc.titleHi})` : ''}
@@ -1742,6 +2479,31 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
             </div>
           </div>
         </div>
+      )}
+
+      {/* VIEW 3: Posts & AI Content Manager */}
+      {subView === 'posts' && (
+        <AdminPostsPanel
+          lang={lang}
+          token={token}
+          isSuperAdmin={isSuperAdmin}
+          shops={shops}
+          selectedShopId={selectedShopId}
+          effectiveShopId={effectiveShopId}
+          services={services}
+          onPublicDataChanged={onPublicDataChanged}
+          onServicesChanged={() => void loadAll()}
+        />
+      )}
+
+      {/* VIEW 5: AdSense & Manual Custom Ads */}
+      {subView === 'ads' && (
+        <AdminAdsPanel
+          lang={lang}
+          token={token}
+          shopId={effectiveShopId}
+          onPublicDataChanged={onPublicDataChanged}
+        />
       )}
 
       {/* VIEW 3: Public Portal Horizontal Marquee Announcements */}

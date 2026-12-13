@@ -32,10 +32,13 @@ import {
   LogOut,
   MapPin,
   Megaphone,
+  MessageSquare,
   Monitor,
   Navigation,
   Network,
   Package,
+  Palette,
+  PhoneCall,
   Plus,
   Printer,
   QrCode,
@@ -45,6 +48,7 @@ import {
   Send,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Store,
   Trash2,
   Truck,
@@ -89,8 +93,19 @@ import { AdminIntegrationsHub } from './AdminIntegrationsHub';
 import { AdminServicesAndNotices } from './AdminServicesAndNotices';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
+import { AdminMessagesWorkspace } from './LiveChatAndCallPanel';
+import {
+  MOTION_TEMPLATE_CATALOG,
+  MotionGraphicsShowcase,
+} from './MotionGraphicsShowcase';
 import { PrintPreviewModal, type PreviewFileTarget } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
+import {
+  ensureAudioUnlocked,
+  playBlankAlertTone,
+  playMessageTone,
+  startLoopingCallRingtone,
+} from '../utils/soundEffects';
 import {
   cacheOfflineAdminRole,
   detectLocalPcRuntimePrinters,
@@ -111,25 +126,36 @@ import type {
   AdminRole,
   AuthStatus,
   BusinessSettings,
+  CallSignalEvent,
+  ChatChannelType,
+  ChatMessageItem,
   CommissionOverviewResponse,
   DeliveryStatus,
   GatewayEnvironment,
   IntegrationStatus,
   Language,
+  MotionGraphicsTemplateId,
+  MotionIntensityLevel,
   PaperType,
   PaymentGatewayProvider,
   PlatformCommissionSettings,
   PrintBatch,
   PrinterConnectionType,
   PrintJob,
+  ShopAccessPermissions,
   ShopConfig,
+  ShopWebsiteTheme,
   SystemPrinterInfo,
+  WebsiteHeaderStyle,
+  WebsiteTemplateId,
 } from '../types';
 
 interface AdminPanelProps {
   lang: Language;
   onSettingsUpdated: () => void;
   liveEventCounter: number;
+  liveChatMessage?: ChatMessageItem | null;
+  liveCallSignal?: CallSignalEvent | null;
   onExitAdminView?: () => void;
 }
 
@@ -165,6 +191,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   lang,
   onSettingsUpdated,
   liveEventCounter,
+  liveChatMessage,
+  liveCallSignal,
   onExitAdminView,
 }) => {
   const t = copy[lang];
@@ -214,6 +242,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     | 'customers'
     | 'commission'
     | 'shops'
+    | 'messages'
     | 'settings'
     | 'clients'
     | 'automation'
@@ -345,7 +374,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   });
   const autoPrintedJobsRef = useRef<Set<string>>(new Set());
   const seenPaidIdsRef = useRef<Set<string>>(new Set());
+  const seenBlankAlertIdsRef = useRef<Set<string>>(new Set());
   const initializedPayFeedRef = useRef(false);
+  const [voiceCallEnabledGlobal, setVoiceCallEnabledGlobal] = useState<boolean>(true);
+  const [globalIncomingCall, setGlobalIncomingCall] = useState<CallSignalEvent | null>(null);
+  const [pendingAutoAcceptCall, setPendingAutoAcceptCall] = useState<CallSignalEvent | null>(null);
+  const [adminPolledCallSignals, setAdminPolledCallSignals] = useState<CallSignalEvent[]>([]);
+  const globalCallSinceRef = useRef<string>('');
+  const globalSeenCallIdsRef = useRef<Set<string>>(new Set());
+  const globalIceBufferRef = useRef<Record<string, RTCIceCandidateInit[]>>({});
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const [chatJumpTarget, setChatJumpTarget] = useState<{
+    channel: ChatChannelType;
+    shopId: string;
+    deviceId?: string;
+  } | null>(null);
+  const [savingPermsShopId, setSavingPermsShopId] = useState<string | null>(null);
   const [paySoundEnabled, setPaySoundEnabled] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     return window.localStorage.getItem('printflow_admin_pay_sound') !== '0';
@@ -554,13 +600,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
       });
       if (res.ok) {
-        setIsOfflineMode(false);
-        const data = (await res.json()) as AuthStatus;
+        const data = (await res.json()) as AuthStatus & {
+          offlineMode?: boolean;
+          offlineToken?: string;
+        };
+        setIsOfflineMode(Boolean(data.offlineMode));
         setAuthStatus(data);
         if (Array.isArray(data.shops) && data.shops.length > 0) {
           setLoginShopId((prev) =>
             prev && data.shops?.some((s) => s.id === prev) ? prev : data.shops![0].id
           );
+        }
+        if (data.authenticated && data.offlineToken && !currentToken) {
+          setToken(data.offlineToken);
         }
         if (data.authenticated && data.role) {
           setAuthRole(data.role);
@@ -621,14 +673,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           ? scopedShopId
           : queueFilterShopId || selectedShopId || 'all';
       try {
-        const [jobsRes, intRes] = await Promise.all([
+        const [jobsRes, intRes, callCfgRes] = await Promise.all([
           fetch(apiUrl(`/api/admin/jobs?shopId=${encodeURIComponent(scope)}`), {
             headers: { Authorization: `Bearer ${activeToken}` },
           }),
           fetch(apiUrl('/api/admin/integration-status'), {
             headers: { Authorization: `Bearer ${activeToken}` },
           }),
+          fetch(apiUrl('/api/chat/call-settings')).catch(() => null),
         ]);
+        if (callCfgRes && callCfgRes.ok) {
+          const callCfgData = (await callCfgRes.json().catch(() => null)) as { enabled?: boolean } | null;
+          if (callCfgData && typeof callCfgData.enabled === 'boolean') {
+            setVoiceCallEnabledGlobal(callCfgData.enabled);
+          }
+        }
         if (jobsRes.status === 401) {
           setToken('');
           setAuthRole('super_admin');
@@ -656,11 +715,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           if (serverRole === 'shop_owner' && serverScopedId) {
             setSelectedShopId(serverScopedId);
             setPortalShopId(serverScopedId);
-            setActiveSubTab((prev) => (prev === 'shops' || prev === 'automation' ? 'queue' : prev));
+            const ownerPerms = loadedShops[0]?.accessPermissions;
+            setActiveSubTab((prev) => {
+              if (prev === 'shops') return 'queue';
+              if (prev === 'automation' && ownerPerms?.formAutomation !== true) return 'queue';
+              if (prev === 'services' && ownerPerms?.digitalServices === false) return 'queue';
+              if (prev === 'stats' && ownerPerms?.analytics === false) return 'queue';
+              if (prev === 'integrations' && ownerPerms?.apiSettings !== true) return 'queue';
+              if (prev === 'messages' && ownerPerms?.chatSystem === false) return 'queue';
+              return prev;
+            });
           }
           setJobs(loadedJobs);
           setShops(loadedShops);
           setStats(data.stats || null);
+
+          let hasNewBlankAlert = false;
+          for (const bj of loadedJobs) {
+            if (bj.blankApprovalStatus === 'pending_approval' && !seenBlankAlertIdsRef.current.has(bj.id)) {
+              seenBlankAlertIdsRef.current.add(bj.id);
+              hasNewBlankAlert = true;
+            }
+          }
+          if (hasNewBlankAlert && paySoundEnabledRef.current) {
+            playBlankAlertTone();
+          }
 
           if (Date.now() - lastOfflineSnapAtRef.current > 25_000) {
             lastOfflineSnapAtRef.current = Date.now();
@@ -737,6 +816,138 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     },
     [authRole, scopedShopId, selectedShopId, editingShopId, playPaymentChime, setSettings, hydrateFromOfflineSnapshot, setToken]
   );
+
+  const handleGlobalCallSignal = useCallback(
+    (rawEv: CallSignalEvent) => {
+      if (!rawEv || globalSeenCallIdsRef.current.has(rawEv.id)) return;
+      globalSeenCallIdsRef.current.add(rawEv.id);
+      const mySenderRole = authRole === 'shop_owner' ? 'shop_owner' : 'super_admin';
+      if (rawEv.fromRole === mySenderRole) return;
+      if (authRole === 'shop_owner' && scopedShopId && rawEv.shopId !== scopedShopId) return;
+
+      let ev = rawEv;
+      if (ev.channel === 'shop_customer' && (!ev.fromPhone || ev.fromName === 'Customer')) {
+        const matchedJob = ev.deviceId
+          ? jobs.find((j) => j.deviceId === ev.deviceId && j.shopId === ev.shopId) ||
+            jobs.find((j) => j.deviceId === ev.deviceId)
+          : undefined;
+        const fallbackPhone = ev.fromPhone || matchedJob?.customerPhone || '';
+        const matchedCust = fallbackPhone
+          ? customers.find((c) => c.phone === fallbackPhone.replace(/\D/g, '').slice(-10))
+          : undefined;
+        const resolvedName =
+          matchedCust?.name ||
+          (ev.fromName && ev.fromName !== 'Customer' ? ev.fromName : matchedJob?.customerName) ||
+          ev.fromName ||
+          'Customer';
+        ev = {
+          ...ev,
+          fromName: resolvedName,
+          ...(fallbackPhone ? { fromPhone: matchedCust?.phone || fallbackPhone } : {}),
+          ...(ev.isRegisteredCustomer || matchedCust?.registered
+            ? { isRegisteredCustomer: true }
+            : {}),
+        };
+      }
+
+      if (ev.type === 'ice' && ev.payload) {
+        const list = globalIceBufferRef.current[ev.callId] || [];
+        if (list.length < 40) {
+          globalIceBufferRef.current[ev.callId] = [...list, ev.payload as RTCIceCandidateInit];
+        }
+      }
+
+      setAdminPolledCallSignals((prev) => [...prev.slice(-50), ev]);
+
+      if (ev.type === 'offer') {
+        setGlobalIncomingCall(ev);
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          try {
+            const callerLine = ev.fromPhone ? `${ev.fromName} (${ev.fromPhone})` : ev.fromName;
+            const n = new Notification(
+              lang === 'hi' ? '📞 कस्टमर वॉइस कॉल आ रही है' : '📞 Incoming Customer Call',
+              {
+                body: `${callerLine}${ev.isRegisteredCustomer ? ' ★ Registered' : ''} — ${
+                  lang === 'hi' ? 'कॉल उठाने के लिए क्लिक करें' : 'Click to answer'
+                }`,
+                tag: `pf-call-${ev.callId}`,
+                requireInteraction: true,
+              }
+            );
+            n.onclick = () => {
+              window.focus();
+              n.close();
+            };
+          } catch {
+            // Ignore browser Notification restriction
+          }
+        }
+        return;
+      }
+
+      if (ev.type === 'hangup' || ev.type === 'reject') {
+        setGlobalIncomingCall((prev) => (prev && prev.callId === ev.callId ? null : prev));
+      }
+    },
+    [authRole, scopedShopId, jobs, customers, lang]
+  );
+
+  useEffect(() => {
+    if (!globalIncomingCall) return;
+    const stopRingtone = startLoopingCallRingtone();
+    const originalTitle = document.title;
+    const callerTag = globalIncomingCall.fromPhone
+      ? `${globalIncomingCall.fromName} (${globalIncomingCall.fromPhone})`
+      : globalIncomingCall.fromName || 'Customer';
+    let flip = false;
+    document.title = `📞 कॉल: ${callerTag}`;
+    const titleTimer = window.setInterval(() => {
+      flip = !flip;
+      document.title = flip ? originalTitle : `📞 Incoming Call: ${callerTag}`;
+    }, 900);
+
+    return () => {
+      stopRingtone();
+      window.clearInterval(titleTimer);
+      document.title = originalTitle;
+    };
+  }, [globalIncomingCall?.id, globalIncomingCall?.fromName, globalIncomingCall?.fromPhone]);
+
+  useEffect(() => {
+    if (token && liveCallSignal) {
+      handleGlobalCallSignal(liveCallSignal);
+    }
+  }, [token, liveCallSignal, handleGlobalCallSignal]);
+
+  useEffect(() => {
+    if (!token || !authStatus?.authenticated) return;
+    const pollIncomingCalls = async () => {
+      try {
+        const res = await fetch(
+          apiUrl(`/api/chat/call/poll?since=${encodeURIComponent(globalCallSinceRef.current)}`),
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          voiceCallEnabled?: boolean;
+          signals?: CallSignalEvent[];
+          serverTime?: string;
+        };
+        if (typeof data.voiceCallEnabled === 'boolean') {
+          setVoiceCallEnabledGlobal(data.voiceCallEnabled);
+        }
+        if (data.serverTime) globalCallSinceRef.current = data.serverTime;
+        for (const sig of data.signals || []) {
+          handleGlobalCallSignal(sig);
+        }
+      } catch {
+        // Silent retry
+      }
+    };
+    void pollIncomingCalls();
+    const timer = window.setInterval(pollIncomingCalls, globalIncomingCall ? 1300 : 2100);
+    return () => window.clearInterval(timer);
+  }, [token, authStatus?.authenticated, globalIncomingCall, handleGlobalCallSignal]);
 
   const fetchCustomers = useCallback(
     async (activeToken: string, shopScope?: string) => {
@@ -996,6 +1207,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         job.printStatus === 'queued' &&
         job.photoApprovalStatus !== 'pending_approval' &&
         job.photoApprovalStatus !== 'rejected' &&
+        job.blankApprovalStatus !== 'pending_approval' &&
+        job.blankApprovalStatus !== 'rejected' &&
         !autoPrintedJobsRef.current.has(job.id)
       ) {
         autoPrintedJobsRef.current.add(job.id);
@@ -1394,7 +1607,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       | 'cancel'
       | 'reprint'
       | 'approve_photo'
-      | 'reject_photo',
+      | 'reject_photo'
+      | 'approve_blank'
+      | 'reject_blank',
     extra?: { stage?: string; message?: string; status?: PrintJob['printStatus']; note?: string }
   ) {
     if (!token) return;
@@ -1437,6 +1652,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       headers: { Authorization: `Bearer ${token}` },
     });
     await fetchAdminData(token, selectedShopId);
+  }
+
+  async function handleToggleShopPermission(
+    shopId: string,
+    key: keyof ShopAccessPermissions,
+    value: boolean
+  ) {
+    if (!token || authRole !== 'super_admin') return;
+    setSavingPermsShopId(shopId);
+    try {
+      const res = await fetch(apiUrl(`/api/admin/shops/${encodeURIComponent(shopId)}/permissions`), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ permissions: { [key]: value } }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          shop?: ShopConfig;
+          permissions?: ShopAccessPermissions;
+        };
+        setShops((prev) =>
+          prev.map((s) =>
+            s.id === shopId
+              ? data.shop || {
+                  ...s,
+                  accessPermissions: {
+                    ...(s.accessPermissions as ShopAccessPermissions),
+                    ...(data.permissions || { [key]: value }),
+                  },
+                }
+              : s
+          )
+        );
+        onSettingsUpdated();
+      }
+    } finally {
+      setSavingPermsShopId((prev) => (prev === shopId ? null : prev));
+    }
+  }
+
+  async function handleToggleGlobalVoiceCall(enabled: boolean) {
+    if (!token || authRole !== 'super_admin') return;
+    const res = await fetch(apiUrl('/api/admin/chat/call-settings'), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.ok) {
+      setVoiceCallEnabledGlobal(enabled);
+      onSettingsUpdated();
+    }
   }
 
   async function handleSaveSettings(e: React.FormEvent) {
@@ -1723,6 +1995,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       });
+      if (res.status === 503) {
+        throw new Error('offline');
+      }
       const data = await res.json();
       if (!res.ok || !data.job) {
         setPortalError(data.error || 'Could not create shop print job.');
@@ -2650,10 +2925,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   });
 
   const editingShop = shops.find((s) => s.id === editingShopId) || shops[0] || null;
+  const ownerPerms = !isSuperAdmin ? shops[0]?.accessPermissions || editingShop?.accessPermissions || null : null;
   const subTabsList = (
-    isSuperAdmin
-      ? (['queue', 'portal', 'services', 'automation', 'stats', 'customers', 'commission', 'shops', 'settings', 'clients', 'integrations'] as const)
-      : (['queue', 'portal', 'services', 'stats', 'customers', 'commission', 'settings', 'clients', 'integrations'] as const)
+    [
+      'queue',
+      'portal',
+      ...(isSuperAdmin || ownerPerms?.digitalServices !== false ? (['services'] as const) : []),
+      ...(isSuperAdmin || ownerPerms?.formAutomation === true ? (['automation'] as const) : []),
+      ...(isSuperAdmin || ownerPerms?.analytics !== false ? (['stats'] as const) : []),
+      'customers',
+      'commission',
+      ...(isSuperAdmin ? (['shops'] as const) : []),
+      ...(isSuperAdmin || ownerPerms?.chatSystem !== false ? (['messages'] as const) : []),
+      'settings',
+      'clients',
+      ...(isSuperAdmin || ownerPerms?.apiSettings === true ? (['integrations'] as const) : []),
+    ] as const
   );
 
   return (
@@ -2711,16 +2998,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 key={tabKey}
                 type="button"
                 onClick={() => setActiveSubTab(tabKey)}
-                className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
                   activeSubTab === tabKey
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {t.adminTabs[tabKey]}
+                <span>{t.adminTabs[tabKey]}</span>
+                {tabKey === 'messages' && globalIncomingCall && (
+                  <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                )}
               </button>
             ))}
           </div>
+
+          {notifPerm === 'default' && (
+            <button
+              type="button"
+              onClick={() => {
+                ensureAudioUnlocked();
+                playMessageTone('chime');
+                if (typeof window !== 'undefined' && 'Notification' in window) {
+                  void Notification.requestPermission()
+                    .then((perm) => setNotifPerm(perm))
+                    .catch(() => {});
+                }
+              }}
+              className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                lang === 'hi'
+                  ? 'कॉल आने पर आवाज़ व स्क्रीन नोटिफिकेशन चालू करें'
+                  : 'Enable Call Ringtone & Desktop Alerts'
+              }
+            >
+              <PhoneCall className="w-3.5 h-3.5 text-amber-700" />
+              <span>{lang === 'hi' ? 'कॉल अलर्ट चालू करें' : 'Enable Call Alerts'}</span>
+            </button>
+          )}
 
           {onExitAdminView && (
             <button
@@ -3477,6 +3791,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               {job.photoApprovalNote ? `: ${job.photoApprovalNote}` : ''}
                             </div>
                           )}
+                          {job.blankApprovalStatus === 'pending_approval' && (
+                            <div
+                              className="mt-1 rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-900"
+                              title={job.blankPageCheck?.summary || ''}
+                            >
+                              {lang === 'hi'
+                                ? '⚠ AI अलर्ट: खाली/काला/सिंगल-कलर पेज — अप्रूवल के बाद प्रिंट होगा'
+                                : '⚠ AI Alert: Blank/Black/Solid Page — Approve to Print'}
+                              {job.blankPageCheck?.flaggedPages && job.blankPageCheck.flaggedPages.length > 0 && (
+                                <span className="block font-normal text-rose-800">
+                                  Pg: {job.blankPageCheck.flaggedPages.join(', ')}
+                                  {job.blankPageCheck.dominantColorHex ? ` (${job.blankPageCheck.dominantColorHex})` : ''}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {job.blankApprovalStatus === 'approved' && job.blankPageCheck?.isBlankOrSolidColor && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-emerald-700">
+                              ✓ {lang === 'hi' ? 'ब्लैंक/सॉलिड पेज अप्रूव्ड' : 'Blank/Solid Page Approved'}
+                            </div>
+                          )}
+                          {job.blankApprovalStatus === 'rejected' && (
+                            <div className="mt-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-800">
+                              {lang === 'hi' ? 'ब्लैंक/सॉलिड पेज अस्वीकृत' : 'Blank/Solid Page Rejected'}
+                              {job.blankApprovalNote ? `: ${job.blankApprovalNote}` : ''}
+                            </div>
+                          )}
                           {(job.dispatchStage || job.dispatchMessage || job.lastPrinterError) && (
                             <div
                               className={`mt-0.5 text-[11px] truncate ${
@@ -3597,6 +3938,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 </button>
                               </>
                             )}
+                            {job.blankApprovalStatus === 'pending_approval' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={updatingJobId === job.id}
+                                  onClick={() => void handleJobAction(job.id, 'approve_blank')}
+                                  className="inline-flex items-center gap-1 rounded border border-rose-600 bg-rose-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>{lang === 'hi' ? 'ब्लैंक अप्रूव व प्रिंट' : 'Approve Blank Print'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingJobId === job.id}
+                                  onClick={() =>
+                                    void handleJobAction(job.id, 'reject_blank', {
+                                      note:
+                                        lang === 'hi'
+                                          ? 'खाली/काला पेज एडमिन द्वारा अस्वीकृत'
+                                          : 'Blank/solid page rejected by Admin',
+                                    })
+                                  }
+                                  className="rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] font-semibold text-red-700 hover:bg-red-100 cursor-pointer disabled:opacity-50"
+                                >
+                                  {lang === 'hi' ? 'अस्वीकार' : 'Reject'}
+                                </button>
+                              </>
+                            )}
+                            {job.deviceId && (isSuperAdmin || ownerPerms?.chatSystem !== false) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setChatJumpTarget({
+                                    channel: 'shop_customer',
+                                    shopId: job.shopId,
+                                    deviceId: job.deviceId,
+                                  });
+                                  setActiveSubTab('messages');
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1.5 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                                title={lang === 'hi' ? 'इस ग्राहक डिवाइस पर मैसेज / कॉल करें' : 'Message / Call Customer Device'}
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>{lang === 'hi' ? 'मैसेज' : 'Chat'}</span>
+                              </button>
+                            )}
                             {isDelivery && (
                               <button
                                 type="button"
@@ -3627,7 +4014,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             {(job.printStatus === 'queued' ||
                               job.printStatus === 'printing' ||
                               job.printStatus === 'error') &&
-                              job.photoApprovalStatus !== 'pending_approval' && (
+                              job.photoApprovalStatus !== 'pending_approval' &&
+                              job.blankApprovalStatus !== 'pending_approval' && (
                               <button
                                 type="button"
                                 disabled={updatingJobId === job.id}
@@ -3652,7 +4040,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               disabled={
                                 updatingJobId === job.id ||
                                 job.photoApprovalStatus === 'pending_approval' ||
-                                job.photoApprovalStatus === 'rejected'
+                                job.photoApprovalStatus === 'rejected' ||
+                                job.blankApprovalStatus === 'pending_approval' ||
+                                job.blankApprovalStatus === 'rejected'
                               }
                               onClick={() => setPendingAutoPrintConfirm({ type: 'job', job })}
                               className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer disabled:opacity-50"
@@ -4580,7 +4970,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       )}
 
       {/* Tab 1c: Digital Services, Custom Form Builder, Service Requests & Flash Marquee */}
-      {activeSubTab === 'services' && (
+      {activeSubTab === 'services' && (isSuperAdmin || ownerPerms?.digitalServices !== false) && (
         <AdminServicesAndNotices
           lang={lang}
           token={token}
@@ -4593,7 +4983,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       )}
 
       {/* Tab 2: Analytics & Stats (Recharts) */}
-      {activeSubTab === 'stats' && (
+      {activeSubTab === 'stats' && (isSuperAdmin || ownerPerms?.analytics !== false) && (
         <Suspense
           fallback={
             <div className="py-16 flex items-center justify-center">
@@ -5714,6 +6104,62 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </p>
                     )}
                   </div>
+
+                  {/* Per-Shop Feature Access Control (Main Admin RBAC) */}
+                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-indigo-950 inline-flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>
+                          {lang === 'hi'
+                            ? 'शॉप फीचर एक्सेस कंट्रोल (क्या-क्या अनुमति देनी है)'
+                            : 'Shop Feature Access Control (Admin Permissions)'}
+                        </span>
+                      </span>
+                      {savingPermsShopId === shop.id && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      {([
+                        { key: 'apiSettings', hi: 'API सेटिंग्स', en: 'API Settings' },
+                        { key: 'formAutomation', hi: 'फॉर्म ऑटोमेशन', en: 'Form Automation' },
+                        { key: 'resumeBuilder', hi: 'रिज्यूमे बिल्डर', en: 'Resume Builder' },
+                        { key: 'digitalServices', hi: 'डिजिटल सेवाएं', en: 'Services' },
+                        { key: 'whatsapp', hi: 'वाट्सअप प्रिंट', en: 'WhatsApp' },
+                        { key: 'analytics', hi: 'रिपोर्ट/आंकड़े', en: 'Analytics' },
+                        { key: 'websiteTheme', hi: 'थीम व कलर', en: 'Website Theme' },
+                        { key: 'printerSettings', hi: 'प्रिंटर सेटिंग', en: 'Printer Setup' },
+                        { key: 'chatSystem', hi: 'मैसेज व फाइल चैट', en: 'Chat & Files' },
+                        { key: 'voiceCall', hi: 'वॉइस कॉल', en: 'Voice Call' },
+                      ] as Array<{ key: keyof ShopAccessPermissions; hi: string; en: string }>).map(
+                        ({ key, hi, en }) => {
+                          const defaultVal = key !== 'apiSettings' && key !== 'formAutomation';
+                          const checked =
+                            shop.accessPermissions && typeof shop.accessPermissions[key] === 'boolean'
+                              ? shop.accessPermissions[key]
+                              : defaultVal;
+                          return (
+                            <label
+                              key={key}
+                              className="flex items-center gap-1.5 rounded-lg border border-indigo-200/80 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-800 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={savingPermsShopId === shop.id}
+                                onChange={(e) =>
+                                  void handleToggleShopPermission(shop.id, key, e.target.checked)
+                                }
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                              />
+                              <span className="truncate">{lang === 'hi' ? hi : en}</span>
+                            </label>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
                 </div>
               );
             })}
@@ -6591,6 +7037,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
+                    checked={settings.payment.requireBlankPageAdminApproval !== false}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        payment: {
+                          ...settings.payment,
+                          requireBlankPageAdminApproval: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'AI द्वारा खाली/काला/सिंगल-कलर पेज पकड़े जाने पर एडमिन अप्रूवल के बाद ही प्रिंट करें'
+                      : 'Hold AI-flagged Blank / Full-Black / Solid-Color pages for Shop Admin approval before printing'}
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
                     checked={Boolean(settings.payment.requireCustomerPhone)}
                     onChange={(e) =>
                       setSettings({
@@ -6632,6 +7100,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
 
             {/* Printer Hardware & Admin PC Printer Pickup (USB / Wi-Fi / LAN) */}
+            {(isSuperAdmin || editingShop.accessPermissions?.printerSettings !== false) && (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -7298,8 +7767,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               )}
             </div>
+            )}
 
             {/* WhatsApp Bot Config */}
+            {(isSuperAdmin || editingShop.accessPermissions?.whatsapp !== false) && (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
               <h2 className="text-base font-semibold text-slate-900">
                 {lang === 'hi' ? '5. इस शॉप का वाट्सअप नंबर व बॉट' : '5. Shop WhatsApp Number & Bot'}
@@ -7392,6 +7863,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </label>
               </div>
             </div>
+            )}
 
             {/* Supported Formats & Admin Passcode */}
             <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
@@ -7615,14 +8087,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            {/* 8. Google AdSense Integration (Main Admin Only) */}
-            {isSuperAdmin && (() => {
+            {/* 8. Google AdSense Integration (Main Admin & Shop Owners) */}
+            {(() => {
               const adCfg = settings.adsense || {
                 enabled: false,
                 publisherId: '',
                 topBannerSlotId: '',
                 bottomBannerSlotId: '',
+                postInlineSlotId: '',
+                formSidebarSlotId: '',
                 adFormat: 'auto' as const,
+                manualAdsEnabled: false,
+                manualAds: [],
               };
               const cleanPub = adCfg.publisherId.trim();
               const isValidPub = /^ca-pub-\d{10,20}$/i.test(cleanPub);
@@ -7640,31 +8116,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div>
                         <h2 className="text-base font-semibold text-slate-900">
                           {lang === 'hi'
-                            ? '8. Google AdSense इंटीग्रेशन (Print Studio)'
-                            : '8. Google AdSense Integration (Print Studio)'}
+                            ? '8. Google AdSense व विज्ञापन स्लॉट (Customer Portal)'
+                            : '8. Google AdSense & Portal Ad Slots'}
                         </h2>
                         <p className="text-xs text-slate-500">
                           {lang === 'hi'
-                            ? 'कस्टमर Print Studio पेज पर Google AdSense विज्ञापन व ads.txt स्वतः चालू करें।'
-                            : 'Configure your Google AdSense Publisher ID and Ad Slots shown on the customer Print Studio page.'}
+                            ? 'कस्टमर पोर्टल (Print, Posts व Forms) पर AdSense चालू करें; कस्टम बैनर विज्ञापन हेतु "Posts, Forms & Ads" टैब खोलें।'
+                            : 'Configure AdSense Publisher ID & slots; use "Posts, Forms & Ads → AdSense & Ads" for manual custom banners/cards.'}
                         </p>
                       </div>
                     </div>
 
-                    <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={adCfg.enabled}
-                        onChange={(e) => updateAdCfg({ enabled: e.target.checked })}
-                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                      />
-                      <span>
-                        {lang === 'hi' ? 'Print Studio पर AdSense चालू करें' : 'Enable Google AdSense'}
-                      </span>
-                    </label>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={adCfg.enabled}
+                          onChange={(e) => updateAdCfg({ enabled: e.target.checked })}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                        />
+                        <span>
+                          {lang === 'hi' ? 'AdSense चालू करें' : 'Enable AdSense'}
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSubTab('services')}
+                        className="min-h-[34px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {lang === 'hi' ? 'मैनुअल विज्ञापन खोलें →' : 'Manage Manual Ads →'}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">
                         Publisher ID (ca-pub-...)
@@ -7680,7 +8165,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">
-                        {lang === 'hi' ? 'Top Banner Slot ID (वैकल्पिक)' : 'Top Banner Slot ID (Optional)'}
+                        {lang === 'hi' ? 'Top Banner Slot ID' : 'Top Banner Slot ID'}
                       </label>
                       <input
                         type="text"
@@ -7696,9 +8181,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">
-                        {lang === 'hi'
-                          ? 'Bottom Banner Slot ID (वैकल्पिक)'
-                          : 'Bottom Banner Slot ID (Optional)'}
+                        {lang === 'hi' ? 'Bottom Banner Slot ID' : 'Bottom Banner Slot ID'}
                       </label>
                       <input
                         type="text"
@@ -7708,6 +8191,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           updateAdCfg({ bottomBannerSlotId: e.target.value.replace(/\D/g, '') })
                         }
                         placeholder="0987654321"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'Post Feed Inline Slot ID' : 'Post Feed Inline Slot ID'}
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={adCfg.postInlineSlotId || ''}
+                        onChange={(e) =>
+                          updateAdCfg({ postInlineSlotId: e.target.value.replace(/\D/g, '') })
+                        }
+                        placeholder="1122334455"
+                        className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'Form Sidebar Slot ID' : 'Form Sidebar Slot ID'}
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={adCfg.formSidebarSlotId || ''}
+                        onChange={(e) =>
+                          updateAdCfg({ formSidebarSlotId: e.target.value.replace(/\D/g, '') })
+                        }
+                        placeholder="5544332211"
                         className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums text-slate-900"
                       />
                     </div>
@@ -7940,6 +8455,413 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </div>
                     );
                   })()}
+                </div>
+              );
+            })()}
+
+            {/* 9b. Website Templates & Custom Color Theme (Shop Owner / Main Admin) */}
+            {(isSuperAdmin || editingShop.accessPermissions?.websiteTheme !== false) && (() => {
+              const themeCfg: ShopWebsiteTheme = settings.websiteTheme || {
+                templateId: 'modern_glass',
+                headerStyle: 'light',
+                primaryColor: '#2563eb',
+                accentColor: '#4f46e5',
+                surfaceColor: '#f8fafc',
+                bannerText: '',
+              };
+              const updateTheme = (patch: Partial<ShopWebsiteTheme>) =>
+                setSettings({
+                  ...settings,
+                  websiteTheme: { ...themeCfg, ...patch },
+                });
+              const TEMPLATE_CARDS: Array<{
+                id: WebsiteTemplateId;
+                titleHi: string;
+                titleEn: string;
+                primary: string;
+                accent: string;
+                surface: string;
+                header: WebsiteHeaderStyle;
+              }> = [
+                { id: 'modern_glass', titleHi: 'मॉडर्न ग्लास', titleEn: 'Modern Glass', primary: '#2563eb', accent: '#4f46e5', surface: '#f8fafc', header: 'light' },
+                { id: 'classic_ledger', titleHi: 'क्लासिक लेजर', titleEn: 'Classic Ledger', primary: '#1e293b', accent: '#0f172a', surface: '#ffffff', header: 'dark' },
+                { id: 'vibrant_kiosk', titleHi: 'वाइब्रेंट कियोस्क', titleEn: 'Vibrant Kiosk', primary: '#7c3aed', accent: '#ec4899', surface: '#faf5ff', header: 'brand' },
+                { id: 'minimal_mono', titleHi: 'मिनिमल मोनो', titleEn: 'Minimal Mono', primary: '#0f172a', accent: '#475569', surface: '#f8fafc', header: 'light' },
+                { id: 'emerald_print', titleHi: 'एमराल्ड प्रिंट', titleEn: 'Emerald Print', primary: '#059669', accent: '#0d9488', surface: '#ecfdf5', header: 'brand' },
+              ];
+              return (
+                <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Palette className="w-5 h-5 text-indigo-600" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          {lang === 'hi'
+                            ? 'वेबसाइट टेम्पलेट व कस्टम कलर थीम'
+                            : 'Website Template & Custom Color Theme'}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {lang === 'hi'
+                            ? 'अपनी शॉप के लिए अलग-अलग टेम्पलेट स्टाइल, हेडर, बैनर व कलर चुनें।'
+                            : 'Customize customer portal layout template, header appearance, colors, and announcement banner.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                    {TEMPLATE_CARDS.map((tpl) => {
+                      const active = themeCfg.templateId === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() =>
+                            updateTheme({
+                              templateId: tpl.id,
+                              primaryColor: tpl.primary,
+                              accentColor: tpl.accent,
+                              surfaceColor: tpl.surface,
+                              headerStyle: tpl.header,
+                            })
+                          }
+                          className={`rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                            active
+                              ? 'border-indigo-600 ring-2 ring-indigo-500/20 bg-indigo-50/40'
+                              : 'border-slate-200 bg-white hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 mb-2">
+                            <span
+                              className="w-4 h-4 rounded-full border border-slate-200"
+                              style={{ backgroundColor: tpl.primary }}
+                            />
+                            <span
+                              className="w-4 h-4 rounded-full border border-slate-200"
+                              style={{ backgroundColor: tpl.accent }}
+                            />
+                            <span
+                              className="w-4 h-4 rounded-full border border-slate-200"
+                              style={{ backgroundColor: tpl.surface }}
+                            />
+                          </div>
+                          <div className="text-xs font-bold text-slate-900">
+                            {lang === 'hi' ? tpl.titleHi : tpl.titleEn}
+                          </div>
+                          <div className="text-[10px] text-slate-500 uppercase mt-0.5">
+                            {tpl.header} header
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'हेडर स्टाइल' : 'Header Style'}
+                      </label>
+                      <select
+                        value={themeCfg.headerStyle || 'light'}
+                        onChange={(e) =>
+                          updateTheme({ headerStyle: e.target.value as WebsiteHeaderStyle })
+                        }
+                        className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium"
+                      >
+                        <option value="light">{lang === 'hi' ? 'लाइट (Light)' : 'Light'}</option>
+                        <option value="dark">{lang === 'hi' ? 'डार्क (Dark)' : 'Dark'}</option>
+                        <option value="brand">{lang === 'hi' ? 'ब्रांड कलर (Brand)' : 'Brand Color'}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'प्राइमरी कलर' : 'Primary Color'}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="color"
+                          value={themeCfg.primaryColor || '#2563eb'}
+                          onChange={(e) => updateTheme({ primaryColor: e.target.value })}
+                          className="h-10 w-12 rounded border border-slate-300 cursor-pointer p-0.5 bg-white"
+                        />
+                        <input
+                          type="text"
+                          value={themeCfg.primaryColor || '#2563eb'}
+                          onChange={(e) => updateTheme({ primaryColor: e.target.value })}
+                          className="flex-1 min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'एक्सेंट कलर' : 'Accent Color'}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="color"
+                          value={themeCfg.accentColor || '#4f46e5'}
+                          onChange={(e) => updateTheme({ accentColor: e.target.value })}
+                          className="h-10 w-12 rounded border border-slate-300 cursor-pointer p-0.5 bg-white"
+                        />
+                        <input
+                          type="text"
+                          value={themeCfg.accentColor || '#4f46e5'}
+                          onChange={(e) => updateTheme({ accentColor: e.target.value })}
+                          className="flex-1 min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'बैकग्राउंड कलर' : 'Surface Color'}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="color"
+                          value={themeCfg.surfaceColor || '#f8fafc'}
+                          onChange={(e) => updateTheme({ surfaceColor: e.target.value })}
+                          className="h-10 w-12 rounded border border-slate-300 cursor-pointer p-0.5 bg-white"
+                        />
+                        <input
+                          type="text"
+                          value={themeCfg.surfaceColor || '#f8fafc'}
+                          onChange={(e) => updateTheme({ surfaceColor: e.target.value })}
+                          className="flex-1 min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        {lang === 'hi' ? 'टॉप बैनर टेक्स्ट' : 'Top Banner Text'}
+                      </label>
+                      <input
+                        type="text"
+                        value={themeCfg.bannerText || ''}
+                        onChange={(e) => updateTheme({ bannerText: e.target.value })}
+                        placeholder={lang === 'hi' ? 'जैसे: तुरंत प्रिंट ₹2/पेज से शुरू' : 'e.g. Fast Print from ₹2/page'}
+                        className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {/* After Effects Motion Graphics Showcase Controls */}
+                  <div className="pt-4 border-t border-slate-200 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-5 h-5 text-indigo-600" />
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">
+                            {lang === 'hi'
+                              ? 'After Effects मोशन ग्राफिक्स टेम्पलेट्स (ग्राहक आकर्षण शोकेस)'
+                              : 'After Effects Motion Graphics Templates (Customer Showcase)'}
+                          </h3>
+                          <p className="text-xs text-slate-500">
+                            {lang === 'hi'
+                              ? 'ग्राहकों को आकर्षित करने के लिए 3D प्रिज्म, ऑरोरा वेव्स, लेजर ब्लूप्रिंट या स्पॉटलाइट रील एनिमेशन चुनें।'
+                              : 'Choose animated 3D prism, aurora waves, laser blueprint, or spotlight service reels for the storefront.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={themeCfg.motionEnabled !== false}
+                          onChange={(e) =>
+                            updateTheme({ motionEnabled: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                        />
+                        <span>
+                          {lang === 'hi'
+                            ? 'मोशन ग्राफिक्स चालू रखें'
+                            : 'Enable Motion Showcase'}
+                        </span>
+                      </label>
+                    </div>
+
+                    {/* Visual Motion Template Picker */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {MOTION_TEMPLATE_CATALOG.map((mt) => {
+                        const activeMotionId =
+                          themeCfg.motionTemplateId || 'ae_kinetic_prism';
+                        const isSelected = activeMotionId === mt.id;
+                        return (
+                          <button
+                            key={mt.id}
+                            type="button"
+                            onClick={() =>
+                              updateTheme({
+                                motionTemplateId: mt.id as MotionGraphicsTemplateId,
+                                motionEnabled: mt.id !== 'none',
+                              })
+                            }
+                            className={`rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                              isSelected
+                                ? 'border-indigo-600 ring-2 ring-indigo-500/20 bg-indigo-50/40'
+                                : 'border-slate-200 bg-white hover:border-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 mb-1.5">
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${mt.backdropClass}`}
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-xs"
+                                  style={{ backgroundColor: mt.accentSwatch }}
+                                />
+                                <span>{mt.id === 'none' ? 'OFF' : 'AE MOTION'}</span>
+                              </span>
+                              {isSelected && (
+                                <span className="text-[11px] font-bold text-indigo-600">
+                                  {lang === 'hi' ? 'चयनित' : 'Active'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs font-bold text-slate-900">
+                              {lang === 'hi' ? mt.titleHi : mt.titleEn}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                              {lang === 'hi' ? mt.descHi : mt.descEn}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Intensity, Particle Overlay, Cards & Custom Motion Copy */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi' ? 'एनिमेशन स्पीड / तीव्रता' : 'Motion Intensity'}
+                        </label>
+                        <select
+                          value={themeCfg.motionIntensity || 'balanced'}
+                          onChange={(e) =>
+                            updateTheme({
+                              motionIntensity: e.target.value as MotionIntensityLevel,
+                            })
+                          }
+                          className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium"
+                        >
+                          <option value="subtle">
+                            {lang === 'hi' ? 'सॉफ्ट व धीमा (Subtle)' : 'Subtle (Calm)'}
+                          </option>
+                          <option value="balanced">
+                            {lang === 'hi' ? 'संतुलित (Balanced)' : 'Balanced (Standard)'}
+                          </option>
+                          <option value="dynamic">
+                            {lang === 'hi' ? 'डायनामिक व तेज़ (Dynamic)' : 'Dynamic (High Energy)'}
+                          </option>
+                        </select>
+                      </div>
+
+                      <div className="flex flex-col justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                        <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={themeCfg.motionParticles !== false}
+                            onChange={(e) =>
+                              updateTheme({ motionParticles: e.target.checked })
+                            }
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                          />
+                          <span>
+                            {lang === 'hi'
+                              ? 'फ्लोटिंग पार्टिकल्स ऑन करें'
+                              : 'Floating Vector Particles'}
+                          </span>
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={themeCfg.motionShowInteractiveCards !== false}
+                            onChange={(e) =>
+                              updateTheme({
+                                motionShowInteractiveCards: e.target.checked,
+                              })
+                            }
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                          />
+                          <span>
+                            {lang === 'hi'
+                              ? 'इंटरैक्टिव सर्विस कार्ड दिखाएं'
+                              : 'Interactive Service Cards'}
+                          </span>
+                        </label>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi'
+                            ? 'कस्टम मोशन हेडलाइन (वैकल्पिक)'
+                            : 'Custom Showcase Headline'}
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={120}
+                          value={themeCfg.motionShowcaseHeadline || ''}
+                          onChange={(e) =>
+                            updateTheme({ motionShowcaseHeadline: e.target.value })
+                          }
+                          placeholder={
+                            lang === 'hi'
+                              ? 'खाली छोड़ें तो शॉप नाम दिखेगा'
+                              : 'Leave blank to use shop headline'
+                          }
+                          className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          {lang === 'hi'
+                            ? 'कस्टम सब-टेक्स्ट / ऑफर (वैकल्पिक)'
+                            : 'Custom Showcase Subtext'}
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={themeCfg.motionShowcaseSubtext || ''}
+                          onChange={(e) =>
+                            updateTheme({ motionShowcaseSubtext: e.target.value })
+                          }
+                          placeholder={
+                            lang === 'hi'
+                              ? 'जैसे: 30 सेकंड में कलर प्रिंट व आधार लेमिनेशन'
+                              : 'e.g. Instant PDF, glossy photo & form print'
+                          }
+                          className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Live Interactive Preview inside Admin Panel */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                        <span>
+                          {lang === 'hi'
+                            ? 'लाइव मोशन प्रीव्यू (ग्राहक स्क्रीन जैसा)'
+                            : 'Live Motion Graphics Preview'}
+                        </span>
+                        <span>
+                          {lang === 'hi'
+                            ? 'सेटिंग सेव करना न भूलें'
+                            : 'Save settings to publish'}
+                        </span>
+                      </div>
+                      <MotionGraphicsShowcase
+                        lang={lang}
+                        shopName={settings.shopName || editingShop.settings.shopName}
+                        shopAddress={settings.shopAddress}
+                        shopTagline={settings.shopTagline}
+                        theme={themeCfg}
+                        compactPreview={true}
+                        resumeEnabled={editingShop.accessPermissions?.resumeBuilder !== false}
+                        servicesEnabled={editingShop.accessPermissions?.digitalServices !== false}
+                      />
+                    </div>
+                  </div>
                 </div>
               );
             })()}
@@ -8361,8 +9283,71 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* Tab 4c: Main Admin Only — Guided Online Form Automation Assistant */}
-      {activeSubTab === 'automation' && isSuperAdmin && (
+      {/* Tab 4b: Live Chat, File Sharing & Toggleable Voice Calling */}
+      {activeSubTab === 'messages' && (isSuperAdmin || ownerPerms?.chatSystem !== false) && (
+        <div className="space-y-4">
+          {isSuperAdmin && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-indigo-950">
+                <PhoneCall className="w-4 h-4 text-indigo-600" />
+                <span className="font-semibold">
+                  {lang === 'hi'
+                    ? 'ग्लोबल वॉइस कॉल फंक्शन (Main Admin द्वारा चालू / बंद करें)'
+                    : 'Global Voice Calling Function (Main Admin Master Switch)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleToggleGlobalVoiceCall(!voiceCallEnabledGlobal)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+                  voiceCallEnabledGlobal
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    : 'bg-slate-700 text-white hover:bg-slate-800'
+                }`}
+              >
+                {voiceCallEnabledGlobal
+                  ? lang === 'hi'
+                    ? 'Voice Call: सक्रिय (बंद करें)'
+                    : 'Voice Call: ACTIVE (Deactivate)'
+                  : lang === 'hi'
+                  ? 'Voice Call: निष्क्रिय (चालू करें)'
+                  : 'Voice Call: INACTIVE (Activate)'}
+              </button>
+            </div>
+          )}
+          <AdminMessagesWorkspace
+            lang={lang}
+            role={authRole}
+            authToken={token}
+            shopId={
+              authRole === 'shop_owner'
+                ? scopedShopId || shops[0]?.id || 'main-shop'
+                : selectedShopId !== 'all'
+                ? selectedShopId
+                : editingShop?.id || shops[0]?.id || 'main-shop'
+            }
+            voiceCallEnabledGlobal={voiceCallEnabledGlobal}
+            shopVoiceCallAllowed={
+              isSuperAdmin || ownerPerms?.voiceCall !== false
+            }
+            onToggleGlobalVoiceCall={isSuperAdmin ? handleToggleGlobalVoiceCall : undefined}
+            initialTarget={chatJumpTarget}
+            liveChatMessage={liveChatMessage}
+            liveCallSignal={liveCallSignal}
+            externalSignalManaged={true}
+            incomingCallSignals={adminPolledCallSignals}
+            bufferedIceByCallId={globalIceBufferRef.current}
+            onIncomingCallResolved={(cid) =>
+              setGlobalIncomingCall((prev) => (prev && prev.callId === cid ? null : prev))
+            }
+            autoAcceptOfferSignal={pendingAutoAcceptCall}
+            onAutoAcceptConsumed={() => setPendingAutoAcceptCall(null)}
+          />
+        </div>
+      )}
+
+      {/* Tab 4c: Guided Online Form Automation Assistant */}
+      {activeSubTab === 'automation' && (isSuperAdmin || ownerPerms?.formAutomation === true) && (
         <AdminFormAutomation
           lang={lang}
           apiUrl={apiUrl}
@@ -8373,7 +9358,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       )}
 
       {/* Tab 5: WhatsApp Cloud API, Webhooks, Main Admin Integrations Hub & PHP Hosting Installer */}
-      {activeSubTab === 'integrations' && integrations && (
+      {activeSubTab === 'integrations' &&
+        (isSuperAdmin || ownerPerms?.apiSettings === true) &&
+        integrations && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {isSuperAdmin && (
             <AdminIntegrationsHub
@@ -8660,6 +9647,95 @@ bash scripts/cpanel-safe-pull.sh main`}
           title={lang === 'hi' ? 'शॉप प्रिंट प्रीव्यू (Print Preview)' : 'Shop Print Preview'}
           onClose={() => setPortalPreviewModal(null)}
         />
+      )}
+      {globalIncomingCall && (
+        <div className="fixed bottom-5 right-5 z-[70] w-[360px] max-w-[92vw] rounded-2xl border-2 border-emerald-400 bg-slate-900 text-white p-4 shadow-2xl space-y-3 ring-4 ring-emerald-500/25">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-full bg-emerald-500/25 border border-emerald-400 flex items-center justify-center shrink-0">
+              <PhoneCall className="w-5 h-5 text-emerald-300 animate-bounce" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                  {lang === 'hi' ? 'इनकमिंग ग्राहक कॉल' : 'Incoming Customer Call'}
+                </p>
+                {globalIncomingCall.isRegisteredCustomer && (
+                  <span className="rounded bg-emerald-500/25 border border-emerald-400/50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                    {lang === 'hi' ? '★ रजिस्टर्ड ग्राहक' : '★ Registered'}
+                  </span>
+                )}
+              </div>
+              <p className="text-base font-bold text-white truncate mt-0.5">
+                {globalIncomingCall.fromName || 'Customer'}
+              </p>
+              {globalIncomingCall.fromPhone && (
+                <p className="text-xs font-mono font-semibold text-amber-300 tracking-wide">
+                  📞 {globalIncomingCall.fromPhone}
+                </p>
+              )}
+              <p className="text-[11px] text-slate-300 truncate mt-0.5">
+                {globalIncomingCall.channel === 'shop_customer'
+                  ? (() => {
+                      const callShop = shops.find((s) => s.id === globalIncomingCall.shopId);
+                      const shopLabel = callShop?.settings.shopName || globalIncomingCall.shopId;
+                      return lang === 'hi'
+                        ? `शॉप: ${shopLabel} · कॉल आ रही है...`
+                        : `Shop: ${shopLabel} · Ringing...`;
+                    })()
+                  : lang === 'hi'
+                  ? 'शॉप / एडमिन कॉल आ रही है...'
+                  : 'Shop / Admin call ringing...'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                ensureAudioUnlocked();
+                const ev = globalIncomingCall;
+                setGlobalIncomingCall(null);
+                setPendingAutoAcceptCall(ev);
+                setChatJumpTarget({
+                  channel: ev.channel,
+                  shopId: ev.shopId,
+                  deviceId: ev.deviceId,
+                });
+                setActiveSubTab('messages');
+              }}
+              className="flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 px-3 text-xs font-bold cursor-pointer shadow-sm"
+            >
+              {lang === 'hi' ? 'Pickup (कॉल उठाएँ)' : 'Pickup Call'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const ev = globalIncomingCall;
+                setGlobalIncomingCall(null);
+                if (token) {
+                  void fetch(apiUrl('/api/chat/call/signal'), {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      callId: ev.callId,
+                      channel: ev.channel,
+                      shopId: ev.shopId,
+                      deviceId: ev.deviceId,
+                      toRole: ev.fromRole,
+                      type: 'reject',
+                    }),
+                  }).catch(() => {});
+                }
+              }}
+              className="flex-1 rounded-xl bg-rose-600 hover:bg-rose-500 text-white py-2.5 px-3 text-xs font-bold cursor-pointer shadow-sm"
+            >
+              {lang === 'hi' ? 'Cancel (काटें)' : 'Cancel Call'}
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

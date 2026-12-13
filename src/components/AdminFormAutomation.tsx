@@ -3,33 +3,43 @@ import {
   ArrowUpCircle,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   FileCheck2,
   FilePlus2,
   FolderUp,
+  Globe,
+  GraduationCap,
   KeyRound,
   Languages,
   Lock,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   ScanSearch,
-  ShieldCheck,
+  Settings2,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   UploadCloud,
   UserSearch,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import type {
+  AutomationBrowserPreference,
   FormAutomationAttachment,
   FormAutomationFieldMapping,
   FormAutomationInspectResult,
+  FormAutomationLearnSession,
   FormAutomationRun,
   FormAutomationScannedField,
   FormAutomationTemplate,
+  InstalledBrowserInfo,
   Language,
   ServiceRequestItem,
 } from '../types';
@@ -50,30 +60,60 @@ interface AdminFormAutomationProps {
 }
 
 const RUN_STAGE_LABELS: Record<FormAutomationRun['status'], { en: string; hi: string; color: string }> = {
-  idle: { en: 'Idle', hi: 'तैयार', color: 'bg-slate-100 text-slate-700' },
-  queued_for_pc: { en: 'Queued for PC Software', hi: 'PC सॉफ्टवेयर के लिए कतार में', color: 'bg-blue-100 text-blue-800' },
-  opening_portal: { en: 'Opening Portal', hi: 'वेबसाइट खुल रही है', color: 'bg-blue-100 text-blue-800' },
-  filling_login: { en: 'Filling Admin Login', hi: 'एडमिन लॉगिन भरा जा रहा है', color: 'bg-indigo-100 text-indigo-800' },
-  waiting_captcha: { en: 'Waiting for Admin CAPTCHA', hi: 'कैप्चा (CAPTCHA) की प्रतीक्षा', color: 'bg-amber-100 text-amber-800' },
-  waiting_otp: { en: 'Waiting for Admin OTP', hi: 'OTP की प्रतीक्षा', color: 'bg-amber-100 text-amber-800' },
-  selecting_service: { en: 'Selecting Target Service', hi: 'सर्विस चुनी जा रही है', color: 'bg-violet-100 text-violet-800' },
-  filling_fields: { en: 'Auto-Filling Bilingual Fields', hi: 'हिंदी/अंग्रेजी फॉर्म भरा जा रहा है', color: 'bg-violet-100 text-violet-800' },
-  staging_documents: { en: 'Preparing Self-Made Docs', hi: 'दस्तावेज़ अपलोड हेतु तैयार', color: 'bg-sky-100 text-sky-800' },
+  idle: { en: 'Ready', hi: 'तैयार', color: 'bg-slate-100 text-slate-700' },
+  queued_for_pc: { en: 'Queued for PC', hi: 'PC के लिए कतार में', color: 'bg-blue-100 text-blue-800' },
+  opening_portal: { en: 'Opening Website', hi: 'वेबसाइट खुल रही है', color: 'bg-blue-100 text-blue-800' },
+  analyzing_page: { en: 'Reading Page', hi: 'पेज पढ़ा जा रहा है', color: 'bg-cyan-100 text-cyan-800' },
+  filling_login: { en: 'Filling Login ID', hi: 'लॉगिन ID भरा जा रहा है', color: 'bg-indigo-100 text-indigo-800' },
+  solving_captcha: { en: 'Reading CAPTCHA', hi: 'AI से CAPTCHA पढ़ा जा रहा है', color: 'bg-purple-100 text-purple-800' },
+  waiting_captcha: { en: 'Enter CAPTCHA', hi: 'CAPTCHA दर्ज करें', color: 'bg-amber-100 text-amber-800' },
+  waiting_otp: { en: 'Enter OTP', hi: 'OTP दर्ज करें', color: 'bg-amber-100 text-amber-800' },
+  selecting_service: { en: 'Opening Form', hi: 'फॉर्म खोला जा रहा है', color: 'bg-violet-100 text-violet-800' },
+  playing_learned_steps: { en: 'Running Learned Steps', hi: 'सीखे गए स्टेप्स चल रहे हैं', color: 'bg-violet-100 text-violet-900' },
+  filling_fields: { en: 'Auto-Filling Form', hi: 'फॉर्म अपने-आप भरा जा रहा है', color: 'bg-violet-100 text-violet-800' },
+  staging_documents: { en: 'Attaching Docs', hi: 'दस्तावेज़ जोड़े जा रहे हैं', color: 'bg-sky-100 text-sky-800' },
   awaiting_admin_submit_permission: {
-    en: 'Ready — Awaiting Main Admin Submit Permission',
-    hi: 'तैयार — फाइनल सबमिट के लिए एडमिन अनुमति बाकी',
+    en: 'Ready — Approve Submit',
+    hi: 'तैयार — सबमिट अनुमति दें',
     color: 'bg-emerald-100 text-emerald-900',
   },
-  submitted: { en: 'Submitted by Admin Permission', hi: 'एडमिन अनुमति से सबमिट हुआ', color: 'bg-emerald-600 text-white' },
-  cancelled: { en: 'Cancelled', hi: 'रद्द', color: 'bg-slate-200 text-slate-700' },
+  submitted: { en: 'Submitted', hi: 'सबमिट हो गया', color: 'bg-emerald-600 text-white' },
+  cancelled: { en: 'Stopped', hi: 'रोक दिया गया', color: 'bg-slate-200 text-slate-700' },
   error: { en: 'Error', hi: 'त्रुटि', color: 'bg-red-100 text-red-700' },
 };
 
-const AUTH_MODE_BADGES: Record<string, { en: string; hi: string }> = {
-  login_captcha_otp: { en: 'ID/Pass + CAPTCHA + OTP', hi: 'ID/पासवर्ड + कैप्चा + OTP' },
-  otp_only: { en: 'Mobile/Aadhaar + OTP', hi: 'मोबाइल/आधार + OTP' },
-  direct_form: { en: 'Direct Form Auto-Fill', hi: 'सीधा फॉर्म भरें (Direct)' },
-};
+function mapScannedFieldToMapping(sf: FormAutomationScannedField, index: number): FormAutomationFieldMapping {
+  const tag = (sf.tagName || '').toLowerCase();
+  const tp = (sf.inputType || '').toLowerCase();
+  const rawKey = (sf.suggestedSourceKey || `field_${index + 1}`).trim();
+  return {
+    id: `auto-${Date.now().toString().slice(-4)}-${index + 1}`,
+    portalLabel: (sf.label || sf.nameAttr || sf.idAttr || `Field ${index + 1}`).trim(),
+    portalSelector: sf.selector,
+    sourceType:
+      rawKey === 'customerName' || rawKey === 'customerPhone'
+        ? 'customer_profile'
+        : 'service_field',
+    sourceKey: rawKey || `field_${index + 1}`,
+    language: 'both',
+    fieldType:
+      tag === 'textarea'
+        ? 'textarea'
+        : tag === 'select'
+        ? 'select'
+        : tp === 'date'
+        ? 'date'
+        : tp === 'number'
+        ? 'number'
+        : tp === 'checkbox'
+        ? 'checkbox'
+        : tp === 'radio'
+        ? 'radio'
+        : 'text',
+    placeholderHint: sf.placeholder || '',
+    ...(Array.isArray(sf.options) && sf.options.length > 0 ? { options: sf.options } : {}),
+  };
+}
 
 export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
   lang,
@@ -92,39 +132,47 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
   const [upgradableCount, setUpgradableCount] = useState(0);
   const [upgradingPack, setUpgradingPack] = useState(false);
 
-  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [selectedRequestId, setSelectedRequestId] = useState('');
   const [customerSearch, setCustomerSearch] = useState('');
   const [languageMode, setLanguageMode] = useState<'both' | 'hi' | 'en'>('both');
 
-  // Dynamic bilingual prepared form data
+  // Dynamic form values
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
-  const [preparedFields, setPreparedFields] = useState<Record<string, string>>({
-    father_name: '',
-    mother_name: '',
-    address: '',
-    annual_income: '',
-    casteName: '',
-    reason: 'आवश्यक कार्य हेतु (For Official Work)',
-  });
+  const [preparedFields, setPreparedFields] = useState<Record<string, string>>({});
   const [generatedDoc, setGeneratedDoc] = useState<{ filename: string; base64: string; dataUrl: string } | null>(null);
   const [extraAttachments, setExtraAttachments] = useState<FormAutomationAttachment[]>([]);
   const [generatingPdf, setGeneratingPdf] = useState(false);
   const [launchingRun, setLaunchingRun] = useState(false);
 
-  // Interactive CAPTCHA / OTP inputs
+  // Interactive CAPTCHA / OTP + Log visibility
   const [captchaInputs, setCaptchaInputs] = useState<Record<string, string>>({});
   const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
+  const [expandedLogsRunIds, setExpandedLogsRunIds] = useState<Record<string, boolean>>({});
 
-  // Live Browser DOM Field Scanner state
+  // Unified Simple Auto-Learn Studio state
+  const [showAutoLearnPanel, setShowAutoLearnPanel] = useState(false);
+  const [autoLearnName, setAutoLearnName] = useState('');
+  const [autoLearnUrl, setAutoLearnUrl] = useState('');
+  const [autoCreateOnScan, setAutoCreateOnScan] = useState(true);
   const [inspectPending, setInspectPending] = useState<{ requestId: string; targetUrl?: string } | null>(null);
   const [inspectResult, setInspectResult] = useState<FormAutomationInspectResult | null>(null);
   const [selectedScannedIdx, setSelectedScannedIdx] = useState<Record<number, boolean>>({});
-  const [showScannerDrawer, setShowScannerDrawer] = useState(false);
+  const [learnSession, setLearnSession] = useState<FormAutomationLearnSession | null>(null);
+  const [learnWorking, setLearnWorking] = useState(false);
+  const [autoBuilding, setAutoBuilding] = useState(false);
+  const autoConsumedScanIdRef = useRef<string>('');
+  const autoTargetModeRef = useRef<'create_new' | 'update_active'>('create_new');
 
-  // Template editor modal/panel
+  // Collapsible Advanced Settings Drawer (Presets, Import/Export, Browser Selection, Raw Selector Editor)
+  const [showAdvancedTools, setShowAdvancedTools] = useState(false);
+  const [installedBrowsers, setInstalledBrowsers] = useState<InstalledBrowserInfo[]>([]);
+  const [browserPreference, setBrowserPreference] = useState<AutomationBrowserPreference>({ mode: 'auto' });
+  const [selectedBrowserId, setSelectedBrowserId] = useState<string>('auto');
+  const [customBrowserPath, setCustomBrowserPath] = useState<string>('');
+  const [scanningBrowsers, setScanningBrowsers] = useState(false);
+  const browserPrefInitializedRef = useRef(false);
   const [editingTpl, setEditingTpl] = useState<FormAutomationTemplate | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
 
@@ -136,7 +184,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       const res = await fetch(apiUrl('/api/admin/form-automation'), { headers: authHeaders });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        throw new Error(d.error || 'Failed to load Form Automation workspace');
+        throw new Error(d.error || 'Failed to load Form Automation');
       }
       const data = await res.json();
       setTemplates(Array.isArray(data.templates) ? data.templates : []);
@@ -147,6 +195,25 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       setPrimaryShopName(String(data.primaryShopName || 'Main Shop'));
       setUpgradableCount(Number(data.upgradableCount || 0));
       setInspectPending(data.inspectPending || null);
+      setLearnSession(data.learnSession || null);
+
+      const bList: InstalledBrowserInfo[] = Array.isArray(data.installedBrowsers) ? data.installedBrowsers : [];
+      setInstalledBrowsers(bList);
+      if (data.browserPreference) {
+        const bp = data.browserPreference as AutomationBrowserPreference;
+        setBrowserPreference(bp);
+        if (!browserPrefInitializedRef.current) {
+          browserPrefInitializedRef.current = true;
+          if (bp.mode === 'custom_path' && bp.executablePath) {
+            setSelectedBrowserId('custom');
+            setCustomBrowserPath(bp.executablePath);
+          } else if (bp.mode === 'browser_id' && bp.browserId) {
+            setSelectedBrowserId(bp.browserId);
+          } else {
+            setSelectedBrowserId('auto');
+          }
+        }
+      }
       if (data.inspectResult) {
         setInspectResult(data.inspectResult);
         setSelectedScannedIdx((prev) => {
@@ -170,42 +237,156 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     void loadData();
   }, [loadData]);
 
-  // Poll every 2.2s while any run OR DOM scan is in progress
   const hasActiveRun = useMemo(
-    () => Boolean(inspectPending) || runs.some((r) => !['submitted', 'cancelled', 'error', 'idle'].includes(r.status)),
-    [runs, inspectPending]
+    () =>
+      Boolean(inspectPending) ||
+      Boolean(learnSession?.active) ||
+      runs.some((r) => !['submitted', 'cancelled', 'error', 'idle'].includes(r.status)),
+    [runs, inspectPending, learnSession]
   );
 
   useEffect(() => {
     if (!hasActiveRun) return;
     const timer = window.setInterval(() => {
       void loadData();
-    }, 2200);
+    }, 1800);
     return () => window.clearInterval(timer);
   }, [hasActiveRun, loadData]);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    templates.forEach((t) => {
-      if (t.category) set.add(t.category);
-    });
-    return ['ALL', ...Array.from(set)];
-  }, [templates]);
-
-  const filteredTemplates = useMemo(() => {
-    if (categoryFilter === 'ALL') return templates;
-    return templates.filter((t) => t.category === categoryFilter);
-  }, [templates, categoryFilter]);
-
   const activeTemplate = useMemo(
-    () =>
-      filteredTemplates.find((t) => t.id === selectedTemplateId) ||
-      templates.find((t) => t.id === selectedTemplateId) ||
-      filteredTemplates[0] ||
-      templates[0] ||
-      null,
-    [filteredTemplates, templates, selectedTemplateId]
+    () => templates.find((t) => t.id === selectedTemplateId) || templates[0] || null,
+    [templates, selectedTemplateId]
   );
+
+  const buildAndSaveFromInspect = useCallback(
+    async (
+      scan: FormAutomationInspectResult,
+      mode: 'create_new' | 'update_active',
+      onlySelected = false
+    ) => {
+      const picked = scan.fields
+        .filter((_, idx) => (!onlySelected ? true : Boolean(selectedScannedIdx[idx])))
+        .map((sf, i) => mapScannedFieldToMapping(sf, i));
+
+      if (picked.length === 0) {
+        onError(
+          lang === 'hi'
+            ? 'इस पेज पर कोई फॉर्म फ़ील्ड नहीं मिला — पहले वेबसाइट में फॉर्म खोलें और फिर स्कैन करें।'
+            : 'No form input fields found on that page. Open the form page inside the browser first, then scan.'
+        );
+        return;
+      }
+
+      setAutoBuilding(true);
+      try {
+        const cleanTitle = (autoLearnName || scan.pageTitle || 'Auto-Learned Form')
+          .replace(/\s*\|\s*.*$/, '')
+          .trim()
+          .slice(0, 80);
+
+        const payload: Partial<FormAutomationTemplate> =
+          mode === 'update_active' && activeTemplate
+            ? {
+                ...activeTemplate,
+                captchaSelector: scan.detectedCaptchaSelector || activeTemplate.captchaSelector,
+                submitButtonSelector: scan.detectedSubmitSelector || activeTemplate.submitButtonSelector,
+                selfDeclarationUploadSelector:
+                  scan.detectedFileSelectors?.[0] || activeTemplate.selfDeclarationUploadSelector,
+                fieldMappings: [
+                  ...activeTemplate.fieldMappings,
+                  ...picked.filter(
+                    (p) => !activeTemplate.fieldMappings.some((ex) => ex.portalSelector === p.portalSelector)
+                  ),
+                ].slice(0, 35),
+                learnedVerified: true,
+                lastLearnedAt: new Date().toISOString(),
+              }
+            : {
+                id: '',
+                version: 2,
+                name: cleanTitle || 'Auto-Learned Form',
+                nameHi: cleanTitle || 'ऑटो-लर्न फॉर्म',
+                category: 'Auto-Learned Forms',
+                portalType: 'custom',
+                authMode: scan.detectedLoginPage ? 'login_captcha_otp' : 'direct_form',
+                portalUrl: scan.pageUrl || autoLearnUrl || 'https://',
+                loginUrl: scan.pageUrl || autoLearnUrl || 'https://',
+                loginGatewaySelector: scan.detectedGatewaySelector || '',
+                loginGatewayKeywords: scan.detectedGatewayLabel ? [scan.detectedGatewayLabel, 'Login'] : ['Login'],
+                usernameSelector: 'input[name*="user" i], input[id*="user" i]',
+                passwordSelector: 'input[type="password"]',
+                captchaSelector: scan.detectedCaptchaSelector || 'img[src*="captcha" i], img[id*="captcha" i]',
+                autoSolveCaptcha: true,
+                loginSubmitSelector: scan.detectedSubmitSelector || 'button[type="submit"], input[type="submit"]',
+                otpPromptKeywords: ['otp', 'verification code', 'ओटीपी'],
+                serviceSelectKeywords: [],
+                selfDeclarationUploadSelector: scan.detectedFileSelectors?.[0] || 'input[type="file"]',
+                submitButtonSelector: scan.detectedSubmitSelector || 'button[type="submit"], input[type="submit"]',
+                portalUsername: '',
+                portalPassword: '',
+                selfDocTitle: `${cleanTitle || 'Form'} — स्वप्रमाणित घोषणा पत्र`,
+                selfDocBodyTemplate:
+                  'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि समस्त विवरण सत्य है।',
+                fieldMappings: picked.slice(0, 35),
+                learnedVerified: true,
+                lastLearnedAt: new Date().toISOString(),
+                active: true,
+              };
+
+        const res = await fetch(apiUrl('/api/admin/form-automation/templates'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not auto-create form');
+
+        if (data.template?.id) {
+          setSelectedTemplateId(data.template.id);
+        }
+        setShowAutoLearnPanel(false);
+        setAutoLearnName('');
+        onSuccess(
+          lang === 'hi'
+            ? `बधाई हो! "${data.template?.name || cleanTitle}" ऑटो-लर्न हो गया और ${picked.length} फ़ील्ड अपने-आप नीचे बन गए हैं।`
+            : `Auto-learned "${data.template?.name || cleanTitle}" & created ${picked.length} form field(s) automatically!`
+        );
+        await loadData();
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Failed to build form fields');
+      } finally {
+        setAutoBuilding(false);
+      }
+    },
+    [
+      activeTemplate,
+      apiUrl,
+      authHeaders,
+      autoLearnName,
+      autoLearnUrl,
+      lang,
+      loadData,
+      onError,
+      onSuccess,
+      selectedScannedIdx,
+    ]
+  );
+
+  // Automatically convert finished scan into ready form fields when Auto-Create is enabled
+  useEffect(() => {
+    if (
+      !autoCreateOnScan ||
+      !inspectResult ||
+      inspectPending ||
+      autoConsumedScanIdRef.current === inspectResult.requestId
+    ) {
+      return;
+    }
+    if (showAutoLearnPanel || autoTargetModeRef.current === 'update_active') {
+      autoConsumedScanIdRef.current = inspectResult.requestId;
+      void buildAndSaveFromInspect(inspectResult, autoTargetModeRef.current, false);
+    }
+  }, [inspectResult, inspectPending, autoCreateOnScan, showAutoLearnPanel, buildAndSaveFromInspect]);
 
   const matchingCustomerHints = useMemo(() => {
     const q = customerSearch.trim().toLowerCase();
@@ -221,7 +402,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     setPreparedFields((prev) => ({ ...prev, ...hint.fields }));
     setCustomerSearch('');
     setGeneratedDoc(null);
-    onSuccess(lang === 'hi' ? `${hint.name} का पिछला डेटा भर दिया गया!` : `Pre-filled saved data for ${hint.name}!`);
+    onSuccess(lang === 'hi' ? `${hint.name} का पिछला डेटा भर दिया गया!` : `Loaded saved data for ${hint.name}!`);
   };
 
   const handleSelectServiceRequest = (reqId: string) => {
@@ -271,8 +452,8 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       setGeneratedDoc(pdf);
       onSuccess(
         lang === 'hi'
-          ? 'स्वप्रमाणित घोषणा पत्र (Self-Made PDF) तैयार हो गया!'
-          : 'Self-Declaration PDF generated & attached for portal upload!'
+          ? 'स्वप्रमाणित घोषणा पत्र PDF तैयार हो गया!'
+          : 'Self-Declaration PDF created and attached!'
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'PDF generation failed');
@@ -309,17 +490,17 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     }
     if (loaded.length > 0) {
       setExtraAttachments((prev) => [...prev, ...loaded].slice(0, 6));
-      onSuccess(`${loaded.length} attachment(s) staged for portal upload.`);
+      onSuccess(`${loaded.length} document(s) attached.`);
     }
   };
 
   const handleLaunchAutomationRun = async () => {
     if (!activeTemplate) {
-      onError('Select a portal template first.');
+      onError('Select a form first.');
       return;
     }
     if (!customerName.trim()) {
-      onError(lang === 'hi' ? 'आवेदक का नाम भरें।' : 'Enter applicant name before launching.');
+      onError(lang === 'hi' ? 'आवेदक का नाम दर्ज करें।' : 'Enter applicant name first.');
       return;
     }
     setLaunchingRun(true);
@@ -338,12 +519,19 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
         setGeneratedDoc(docPayload);
       }
 
+      const matchedBrowser = installedBrowsers.find((b) => b.id === selectedBrowserId);
       const res = await fetch(apiUrl('/api/admin/form-automation/runs'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           templateId: activeTemplate.id,
           serviceRequestId: selectedRequestId || undefined,
+          browserId: selectedBrowserId,
+          ...(selectedBrowserId === 'custom' && customBrowserPath.trim()
+            ? { browserExecutablePath: customBrowserPath.trim(), browserName: 'Custom Browser' }
+            : matchedBrowser
+            ? { browserExecutablePath: matchedBrowser.executablePath, browserName: matchedBrowser.name }
+            : {}),
           customerName,
           customerPhone,
           languageMode,
@@ -361,8 +549,8 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       if (!res.ok) throw new Error(data.error || 'Failed to launch automation run');
       onSuccess(
         lang === 'hi'
-          ? `फॉर्म ऑटोमेशन (${data.run.runCode}) PC सॉफ्टवेयर के लिए कतार में जोड़ा गया!`
-          : `Guided Automation (${data.run.runCode}) queued for your Windows PC Software!`
+          ? `ऑटो-फ़िल (${data.run.runCode}) PC पर शुरू किया गया!`
+          : `Auto-Fill (${data.run.runCode}) started on your PC!`
       );
       await loadData();
     } catch (err) {
@@ -391,16 +579,174 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       onSuccess(
         action === 'approve_submit'
           ? lang === 'hi'
-            ? 'फाइनल सबमिट की अनुमति दे दी गई!'
-            : 'Final submission approved!'
+            ? 'फाइनल सबमिट हो गया!'
+            : 'Final submit approved!'
           : lang === 'hi'
           ? 'इनपुट भेजा गया।'
-          : 'Step input submitted.'
+          : 'Submitted.'
       );
       await loadData();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Run action error');
+      onError(err instanceof Error ? err.message : 'Action failed');
     }
+  };
+
+  // 1-Click Auto-Learn (Scan URL or Open Tab -> Auto-Create Form Fields)
+  const handleStartAutoScanLearn = async (mode: 'create_new' | 'update_active') => {
+    if (!pcAgentOnline) {
+      onError(
+        lang === 'hi'
+          ? 'पहले अपने Windows PC पर PrintFlow Admin PC Software खोलें।'
+          : 'Open PrintFlow Admin PC Software on your Windows PC first.'
+      );
+      return;
+    }
+    const cleanUrl = autoLearnUrl.trim();
+    const validUrl = cleanUrl && /^https?:\/\//i.test(cleanUrl) ? cleanUrl : undefined;
+    if (mode === 'create_new' && cleanUrl && !validUrl) {
+      onError(lang === 'hi' ? 'सही वेबसाइट लिंक (https://...) डालें।' : 'Enter a valid https:// website link.');
+      return;
+    }
+
+    autoTargetModeRef.current = mode;
+    autoConsumedScanIdRef.current = '';
+    setShowAutoLearnPanel(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/form-automation/inspect'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          targetUrl: mode === 'update_active' ? activeTemplate?.portalUrl : validUrl,
+          forceNavigate: mode === 'create_new' && Boolean(validUrl),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Scan start failed');
+      setInspectPending(data.inspectPending || { requestId: 'pending' });
+      setInspectResult(null);
+      setSelectedScannedIdx({});
+      onSuccess(
+        lang === 'hi'
+          ? 'PC ब्राउज़र फॉर्म को पढ़ रहा है और उसके फ़ील्ड बना रहा है (3–5 सेकंड)...'
+          : 'Scanning form on PC & creating fields automatically (3–5 seconds)...'
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Auto-learn scan error');
+    }
+  };
+
+  // Step-by-Step Interactive Click + Form Learn Mode
+  const handleStartInteractiveLearn = async () => {
+    if (!pcAgentOnline) {
+      onError(
+        lang === 'hi'
+          ? 'पहले अपने Windows PC पर PrintFlow Admin PC Software खोलें।'
+          : 'Start PrintFlow Admin PC Software on Windows first.'
+      );
+      return;
+    }
+    const url = autoLearnUrl.trim() || activeTemplate?.portalUrl || '';
+    if (!url || !/^https?:\/\//i.test(url)) {
+      onError(lang === 'hi' ? 'सिखाने के लिए वेबसाइट लिंक (https://...) डालें।' : 'Enter a valid portal https:// URL to teach.');
+      return;
+    }
+    setLearnWorking(true);
+    try {
+      const matchedBrowser = installedBrowsers.find((b) => b.id === selectedBrowserId);
+      const res = await fetch(apiUrl('/api/admin/form-automation/learn/start'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          portalName: autoLearnName.trim() || 'Learned Form',
+          portalUrl: url,
+          browserId: selectedBrowserId,
+          ...(selectedBrowserId === 'custom' && customBrowserPath.trim()
+            ? { browserExecutablePath: customBrowserPath.trim() }
+            : matchedBrowser
+            ? { browserExecutablePath: matchedBrowser.executablePath }
+            : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not start Learn Mode');
+      setLearnSession(data.learnSession);
+      onSuccess(
+        lang === 'hi'
+          ? 'लर्निंग चालू! अब PC ब्राउज़र में लॉगिन कर फॉर्म खोलें और फिर "Finish & Create Fields" दबाएं।'
+          : 'Learning active! Open the form in PC browser, then click "Finish & Create Fields".'
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Learn start failed');
+    } finally {
+      setLearnWorking(false);
+    }
+  };
+
+  const handleFinishInteractiveLearn = async () => {
+    setLearnWorking(true);
+    try {
+      await fetch(apiUrl('/api/admin/form-automation/learn/stop'), { method: 'POST', headers: authHeaders });
+      const events = learnSession?.events || [];
+      if (events.length > 0) {
+        const res = await fetch(apiUrl('/api/admin/form-automation/learn/compile'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            templateId: learnSession?.templateId || undefined,
+            portalName: learnSession?.portalName || autoLearnName || 'Learned Form',
+            portalUrl: learnSession?.portalUrl || autoLearnUrl,
+            autoSolveCaptcha: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not save learned form');
+        setLearnSession(null);
+        if (data.template?.id) setSelectedTemplateId(data.template.id);
+
+        // If operator clicked through menus to reach the form without typing into every box yet, automatically scan the open form tab to pull ALL fields!
+        if ((data.fieldsCount || 0) < 2) {
+          autoTargetModeRef.current = 'update_active';
+          autoConsumedScanIdRef.current = '';
+          const inspRes = await fetch(apiUrl('/api/admin/form-automation/inspect'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ forceNavigate: false }),
+          });
+          if (inspRes.ok) {
+            const inspData = await inspRes.json();
+            setInspectPending(inspData.inspectPending || { requestId: 'pending' });
+            setInspectResult(null);
+            onSuccess(
+              lang === 'hi'
+                ? 'क्लिक स्टेप्स सेव हुए — अब खुले फॉर्म के सभी फ़ील्ड ऑटो-स्कैन हो रहे हैं...'
+                : 'Navigation saved — now auto-scanning all form fields on the open tab...'
+            );
+            await loadData();
+            return;
+          }
+        }
+        setShowAutoLearnPanel(false);
+        onSuccess(
+          lang === 'hi'
+            ? `फॉर्म ऑटो-लर्न पूरा! ${data.fieldsCount} फ़ील्ड बन गए हैं।`
+            : `Learned form saved with ${data.fieldsCount} field(s)!`
+        );
+        await loadData();
+      } else {
+        await fetch(apiUrl('/api/admin/form-automation/learn/clear'), { method: 'POST', headers: authHeaders }).catch(() => {});
+        setLearnSession(null);
+        await handleStartAutoScanLearn('create_new');
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Compile failed');
+    } finally {
+      setLearnWorking(false);
+    }
+  };
+
+  const handleClearLearnSession = async () => {
+    await fetch(apiUrl('/api/admin/form-automation/learn/clear'), { method: 'POST', headers: authHeaders }).catch(() => {});
+    setLearnSession(null);
   };
 
   const handleUpgradeBuiltinPack = async () => {
@@ -412,11 +758,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Upgrade failed');
-      onSuccess(
-        lang === 'hi'
-          ? `सरकारी फॉर्म पैक अपग्रेड पूरा! ${data.addedCount || 0} नए पोर्टल जोड़े गए व ${data.upgradedCount || 0} टेम्पलेट अपडेट हुए।`
-          : `Govt Form Pack upgraded! Added ${data.addedCount || 0} portals & upgraded ${data.upgradedCount || 0} templates (ID/Passwords preserved).`
-      );
+      onSuccess(`Synced Govt Presets (+${data.addedCount || 0} new, ${data.upgradedCount || 0} updated).`);
       await loadData();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Preset upgrade failed');
@@ -438,10 +780,9 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `printflow-govt-form-templates-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `printflow-form-templates-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    onSuccess('Exported portal template pack JSON (without login passwords).');
   };
 
   const handleImportPackFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -449,8 +790,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     e.target.value = '';
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
+      const parsed = JSON.parse(await file.text());
       const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.templates) ? parsed.templates : [];
       if (arr.length === 0) throw new Error('Invalid template JSON file.');
       const res = await fetch(apiUrl('/api/admin/form-automation/import'), {
@@ -460,127 +800,52 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Import failed');
-      onSuccess(`Imported / upgraded ${data.importedCount || 0} form template(s)!`);
+      onSuccess(`Imported ${data.importedCount || 0} form template(s).`);
       await loadData();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Invalid JSON pack');
     }
   };
 
-  const handleRequestDomScan = async (targetUrl?: string) => {
-    if (!pcAgentOnline) {
-      onError(
-        lang === 'hi'
-          ? 'पहले अपने Windows PC पर PrintFlow Admin PC Software खोलें ताकि लाइव ब्राउज़र स्कैन हो सके।'
-          : 'Open PrintFlow Admin PC Software on your Windows PC first to scan live browser forms.'
-      );
-      return;
-    }
+  const handleSaveBrowserChoice = async (nextId: string, nextCustomPath = customBrowserPath) => {
+    setSelectedBrowserId(nextId);
+    const matched = installedBrowsers.find((b) => b.id === nextId);
+    const payload =
+      nextId === 'auto'
+        ? { mode: 'auto' }
+        : nextId === 'custom'
+        ? { mode: 'custom_path', browserId: 'custom', browserName: 'Custom Browser', executablePath: nextCustomPath.trim() }
+        : {
+            mode: 'browser_id',
+            browserId: nextId,
+            browserName: matched?.name || nextId.toUpperCase(),
+            ...(matched?.executablePath ? { executablePath: matched.executablePath } : {}),
+          };
     try {
-      setShowScannerDrawer(true);
-      const res = await fetch(apiUrl('/api/admin/form-automation/inspect'), {
-        method: 'POST',
+      const res = await fetch(apiUrl('/api/admin/form-automation/browser'), {
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ targetUrl: targetUrl || activeTemplate?.portalUrl || undefined }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Inspect request failed');
-      setInspectPending(data.inspectPending || { requestId: 'pending' });
-      setInspectResult(null);
-      setSelectedScannedIdx({});
-      onSuccess(
-        lang === 'hi'
-          ? 'PC ब्राउज़र फॉर्म स्कैन शुरू किया गया — 3-5 सेकंड प्रतीक्षा करें...'
-          : 'Scanning active PC browser form fields — please wait 3–5 seconds...'
-      );
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Scan trigger error');
+      if (res.ok && data.browserPreference) {
+        setBrowserPreference(data.browserPreference);
+        onSuccess(`Automation browser: ${matched?.name || nextId}`);
+      }
+    } catch {
+      // Non-fatal
     }
   };
 
-  const applyScannedFieldsToEditor = (mode: 'merge_active' | 'create_new') => {
-    if (!inspectResult) return;
-    const picked: FormAutomationFieldMapping[] = inspectResult.fields
-      .filter((_, idx) => selectedScannedIdx[idx])
-      .map((sf: FormAutomationScannedField, i: number) => ({
-        id: `scan-${Date.now().toString().slice(-4)}-${i + 1}`,
-        portalLabel: sf.label || sf.nameAttr || sf.idAttr || `Field ${i + 1}`,
-        portalSelector: sf.selector,
-        sourceType:
-          sf.suggestedSourceKey === 'customerName' || sf.suggestedSourceKey === 'customerPhone'
-            ? 'customer_profile'
-            : 'service_field',
-        sourceKey: sf.suggestedSourceKey || `field_${i + 1}`,
-        language: 'both',
-        fieldType:
-          sf.tagName.toLowerCase() === 'textarea'
-            ? 'textarea'
-            : sf.tagName.toLowerCase() === 'select'
-            ? 'select'
-            : sf.inputType === 'date'
-            ? 'date'
-            : sf.inputType === 'number'
-            ? 'number'
-            : 'text',
-        placeholderHint: sf.placeholder || '',
-      }));
-
-    if (picked.length === 0) {
-      onError('Select at least one detected field.');
-      return;
+  const handleRefreshInstalledBrowsers = async () => {
+    if (!pcAgentOnline) return;
+    setScanningBrowsers(true);
+    try {
+      await fetch(apiUrl('/api/admin/form-automation/browsers/refresh'), { method: 'POST', headers: authHeaders });
+      window.setTimeout(() => void loadData().finally(() => setScanningBrowsers(false)), 2400);
+    } catch {
+      setScanningBrowsers(false);
     }
-
-    const base =
-      mode === 'merge_active' && activeTemplate
-        ? {
-            ...activeTemplate,
-            captchaSelector: inspectResult.detectedCaptchaSelector || activeTemplate.captchaSelector,
-            submitButtonSelector: inspectResult.detectedSubmitSelector || activeTemplate.submitButtonSelector,
-            selfDeclarationUploadSelector:
-              inspectResult.detectedFileSelectors?.[0] || activeTemplate.selfDeclarationUploadSelector,
-            fieldMappings: [
-              ...activeTemplate.fieldMappings,
-              ...picked.filter(
-                (p) => !activeTemplate.fieldMappings.some((ex) => ex.portalSelector === p.portalSelector)
-              ),
-            ],
-          }
-        : {
-            id: '',
-            version: 2,
-            name: inspectResult.pageTitle || 'Custom Govt / Online Form',
-            nameHi: inspectResult.pageTitle || 'नया ऑनलाइन फॉर्म',
-            category: 'Custom / Scanned Form',
-            portalType: 'custom' as const,
-            authMode: 'direct_form' as const,
-            portalUrl: inspectResult.pageUrl || 'https://',
-            loginUrl: inspectResult.pageUrl || 'https://',
-            usernameSelector: 'input[name*="user" i], input[id*="user" i]',
-            passwordSelector: 'input[type="password"]',
-            captchaSelector: inspectResult.detectedCaptchaSelector || 'img[src*="captcha" i], img[id*="captcha" i]',
-            loginSubmitSelector: inspectResult.detectedSubmitSelector || 'button[type="submit"], input[type="submit"]',
-            otpPromptKeywords: ['otp', 'verification code', 'ओटीपी'],
-            serviceSelectKeywords: [],
-            selfDeclarationUploadSelector: inspectResult.detectedFileSelectors?.[0] || 'input[type="file"]',
-            submitButtonSelector: inspectResult.detectedSubmitSelector || 'button[type="submit"], input[type="submit"]',
-            portalUsername: '',
-            portalPassword: '',
-            selfDocTitle: 'स्वप्रमाणित घोषणा पत्र (Self Declaration)',
-            selfDocBodyTemplate:
-              'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि दी गई सभी जानकारी सत्य है।',
-            fieldMappings: picked,
-            active: true,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-
-    setEditingTpl(base);
-    setShowScannerDrawer(false);
-    onSuccess(
-      lang === 'hi'
-        ? `${picked.length} ऑटो-स्कैन किए गए फ़ील्ड एडिटर में जोड़े गए! अब Save दबाएं।`
-        : `Loaded ${picked.length} live scanned fields into Template Editor! Review & Save.`
-    );
   };
 
   const startNewTemplate = () => {
@@ -590,7 +855,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       version: 2,
       name: '',
       nameHi: '',
-      category: 'e-District / CSC',
+      category: 'Custom Form',
       portalType: 'custom',
       authMode: 'login_captcha_otp',
       portalUrl: 'https://',
@@ -607,7 +872,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       portalPassword: '',
       selfDocTitle: 'स्वप्रमाणित घोषणा पत्र (Self Declaration)',
       selfDocBodyTemplate:
-        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि दी गई जानकारी सत्य है।',
+        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि दी गई सभी जानकारी सत्य है।',
       fieldMappings: [
         {
           id: 'f1',
@@ -648,7 +913,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       if (!res.ok) throw new Error(data.error || 'Failed to save template');
       setEditingTpl(null);
       setSelectedTemplateId(data.template.id);
-      onSuccess(lang === 'hi' ? 'पोर्टल ऑटोमेशन टेम्पलेट सेव/अपग्रेड हो गया।' : 'Portal Automation template saved / upgraded.');
+      onSuccess(lang === 'hi' ? 'फॉर्म टेम्पलेट सेव हो गया।' : 'Form template saved.');
       await loadData();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Save failed');
@@ -664,14 +929,13 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
         headers: authHeaders,
       });
       if (!res.ok) throw new Error('Delete failed');
-      onSuccess('Template deleted.');
+      onSuccess('Form removed.');
       await loadData();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Delete error');
     }
   };
 
-  // Dynamic fields computed from activeTemplate.fieldMappings (deduped by sourceKey, excluding customerName/customerPhone which have top cards)
   const dynamicMappingFields = useMemo(() => {
     if (!activeTemplate) return [];
     const seen = new Set<string>(['customerName', 'customerPhone']);
@@ -687,21 +951,17 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
   if (loading) {
     return (
       <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading Main Admin Form Automation Console...
+        Loading Simple Form Automation...
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
-      {/* Main Admin Security, Multi-Portal & Upgrade Header */}
-      <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-blue-50 to-slate-50 p-5 flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1.5 max-w-3xl">
+    <div className="space-y-5">
+      {/* Simple Top Bar */}
+      <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-slate-50 p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1.5 rounded-md bg-indigo-700 px-2.5 py-1 text-[11px] font-bold text-white uppercase tracking-wide">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Main Admin Exclusive</span>
-            </span>
             <span
               className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold ${
                 pcAgentOnline ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
@@ -709,984 +969,959 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
             >
               <span className={`w-2 h-2 rounded-full ${pcAgentOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
               <span>
-                {primaryShopName} PC Software: {pcAgentOnline ? 'ONLINE & READY' : 'OFFLINE (Open PC App)'}
+                {primaryShopName} PC: {pcAgentOnline ? 'ONLINE' : 'OFFLINE'}
               </span>
             </span>
-            <span className="inline-flex items-center gap-1 rounded-md bg-white border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700">
-              {templates.length} Portals Ready
+            <span className="text-[11px] font-semibold text-slate-500">
+              {templates.length} {lang === 'hi' ? 'फॉर्म तैयार' : 'Forms Ready'}
             </span>
           </div>
           <h2 className="text-lg font-bold text-slate-900">
             {lang === 'hi'
-              ? 'ऑल-इन-वन सरकारी व ऑनलाइन फॉर्म ऑटोमेशन (Upgradable · हिंदी + English)'
-              : 'All-in-One Govt & Online Form Automation Engine (Upgradable)'}
+              ? 'सरल स्मार्ट फॉर्म ऑटोमेशन (Auto-Learn + Auto-Fill)'
+              : 'Simple Form Automation (Auto-Learn & Auto-Fill)'}
           </h2>
-          <p className="text-xs text-slate-600 leading-relaxed">
+          <p className="text-xs text-slate-600">
             {lang === 'hi'
-              ? 'e-District (आय/जाति/निवास/राशन), आयुष्मान, पीएम-किसान, ई-श्रम, पैन कार्ड, ड्राइविंग लाइसेंस, स्कॉलरशिप व किसी भी नए पोर्टल के फॉर्म भरें। लाइव ब्राउज़र स्कैनर से नए वेबसाइट फ़ील्ड 1 क्लिक में जोड़ें और पैक अपग्रेड करें—CAPTCHA, OTP व Final Submit हमेशा Main Admin के नियंत्रण में रहते हैं।'
-              : 'Supports e-District, Ration Card, Ayushman, PM-KISAN, e-Shram, PAN, Sarathi DL, Birth/Death, Scholarship & any custom form. Live DOM scanner auto-discovers fields on new govt sites so templates stay upgradable. CAPTCHA, OTP & final Submit stay 100% Main Admin controlled.'}
+              ? 'कोई भी ऑनलाइन फॉर्म लिंक डालें — सिस्टम खुद फॉर्म सीखकर नीचे फ़ील्ड बना देगा, फिर 1 क्लिक में ऑटो-भर देगा।'
+              : 'Paste any form URL or open tab — PrintFlow automatically learns its fields, builds the form below, and auto-fills it on PC.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={upgradingPack}
-            onClick={() => void handleUpgradeBuiltinPack()}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold cursor-pointer border ${
-              upgradableCount > 0
-                ? 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700'
-                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+            onClick={() => setShowAutoLearnPanel((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-bold cursor-pointer shadow-sm transition ${
+              learnSession?.active || inspectPending
+                ? 'bg-rose-600 text-white animate-pulse'
+                : 'bg-indigo-700 text-white hover:bg-indigo-800'
             }`}
           >
-            <ArrowUpCircle className="w-3.5 h-3.5" />
+            {learnSession?.active ? <Radio className="w-4 h-4" /> : <Wand2 className="w-4 h-4" />}
             <span>
-              {upgradingPack
-                ? 'Upgrading...'
-                : upgradableCount > 0
-                ? `Upgrade Pack (${upgradableCount} updates)`
+              {learnSession?.active
+                ? `Learning (${learnSession.events.length})...`
+                : inspectPending
+                ? lang === 'hi'
+                  ? 'फॉर्म पढ़ा जा रहा है...'
+                  : 'Scanning Form...'
                 : lang === 'hi'
-                ? 'सरकारी पैक अपग्रेड करें'
-                : 'Sync Govt Presets'}
+                ? '+ नया फॉर्म ऑटो-लर्न करें'
+                : '+ Auto-Learn New Form'}
             </span>
           </button>
 
           <button
             type="button"
-            onClick={() => void handleRequestDomScan()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-50 cursor-pointer"
+            onClick={() => setShowAdvancedTools((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            <ScanSearch className="w-3.5 h-3.5" />
-            <span>{lang === 'hi' ? 'लाइव पेज स्कैन (Upgrade Fields)' : 'Scan Open Browser Form'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportPack}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            title="Export Templates JSON Pack"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => importFileRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            title="Import / Upgrade Templates JSON Pack"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Import</span>
-          </button>
-          <input ref={importFileRef} type="file" accept=".json,application/json" className="hidden" onChange={handleImportPackFile} />
-
-          <button
-            type="button"
-            onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={startNewTemplate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{lang === 'hi' ? 'नया पोर्टल' : 'New Portal'}</span>
+            <Settings2 className="w-3.5 h-3.5" />
+            <span>{lang === 'hi' ? 'सेटिंग्स / टूल्स' : 'Tools'}</span>
+            {showAdvancedTools ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
 
-      {/* Live Browser DOM Field Scanner Drawer */}
-      {showScannerDrawer && (
-        <div className="rounded-2xl border-2 border-sky-300 bg-white p-5 shadow-lg space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                <ScanSearch className="w-4 h-4 text-sky-600" />
-                <span>
-                  {lang === 'hi'
-                    ? 'लाइव ब्राउज़र DOM फ़ील्ड स्कैनर (किसी भी नए सरकारी/ऑनलाइन फॉर्म को ऑटो-मैप करें)'
-                    : 'Live Browser DOM Field Scanner (Auto-Discover & Upgrade Form Fields)'}
-                </span>
-              </h3>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                {inspectPending
-                  ? 'Waiting for Windows PC Software to inspect open Edge/Chrome form tab...'
-                  : inspectResult
-                  ? `Scanned: ${inspectResult.pageTitle} (${inspectResult.pageUrl})`
-                  : 'Open any govt/college/job form in the PC Automation browser window and click Scan Now.'}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
+      {/* Collapsible Advanced Tools Bar (kept tucked away by default so UI stays clean) */}
+      {showAdvancedTools && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-700">
+              {lang === 'hi' ? 'एडवांस पोर्टल व ब्राउज़र सेटिंग्स' : 'Advanced Portals, Import/Export & Browser Setup'}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleRequestDomScan(activeTemplate?.portalUrl)}
-                className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
+                disabled={upgradingPack}
+                onClick={() => void handleUpgradeBuiltinPack()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
-                {inspectPending ? 'Scanning...' : 'Re-Scan Open Tab'}
+                <ArrowUpCircle className="w-3.5 h-3.5" />
+                <span>{upgradableCount > 0 ? `Update Govt Pack (${upgradableCount})` : 'Sync Govt Presets'}</span>
               </button>
               <button
                 type="button"
-                onClick={() => setShowScannerDrawer(false)}
-                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 cursor-pointer"
+                onClick={handleExportPack}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                Close
+                <Download className="w-3.5 h-3.5" />
+                <span>Export</span>
               </button>
+              <button
+                type="button"
+                onClick={() => importFileRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import</span>
+              </button>
+              <input ref={importFileRef} type="file" accept=".json,application/json" className="hidden" onChange={handleImportPackFile} />
+              <button
+                type="button"
+                onClick={startNewTemplate}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Manual Template</span>
+              </button>
+              {activeTemplate && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTpl(activeTemplate)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 cursor-pointer"
+                  >
+                    Edit Current Selectors
+                  </button>
+                  {!activeTemplate.id.startsWith('auto-edistrict-') && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteTemplate(activeTemplate.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </div>
 
-          {inspectPending && !inspectResult && (
-            <div className="rounded-xl bg-sky-50 border border-sky-200 p-4 text-xs text-sky-800 flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin" />
-              <span>Reading live input, dropdown, captcha & file upload controls from your Windows PC browser...</span>
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center pt-2 border-t border-slate-100">
+            <div className="md:col-span-3 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+              <Globe className="w-3.5 h-3.5 text-indigo-600" />
+              <span>{lang === 'hi' ? 'PC ब्राउज़र:' : 'PC Browser:'}</span>
             </div>
-          )}
-
-          {inspectResult && (
-            <div className="space-y-3">
-              <div className="text-xs text-slate-600 flex flex-wrap gap-3">
-                <span>Detected Inputs: <strong>{inspectResult.fields.length}</strong></span>
-                {inspectResult.detectedCaptchaSelector && (
-                  <span className="font-mono text-emerald-700">CAPTCHA: {inspectResult.detectedCaptchaSelector}</span>
-                )}
-                {inspectResult.detectedSubmitSelector && (
-                  <span className="font-mono text-indigo-700">Submit: {inspectResult.detectedSubmitSelector}</span>
-                )}
-              </div>
-
-              <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
-                {inspectResult.fields.map((f, idx) => (
-                  <label key={idx} className="flex items-center gap-3 px-3 py-2 text-xs hover:bg-slate-50 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selectedScannedIdx[idx])}
-                      onChange={(e) => setSelectedScannedIdx((prev) => ({ ...prev, [idx]: e.target.checked }))}
-                    />
-                    <span className="font-semibold text-slate-800 w-44 truncate">{f.label}</span>
-                    <span className="font-mono text-[11px] text-slate-500 flex-1 truncate">{f.selector}</span>
-                    <span className="rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-mono text-indigo-700">
-                      → {f.suggestedSourceKey}
-                    </span>
-                  </label>
+            <div className="md:col-span-7">
+              <select
+                value={selectedBrowserId}
+                onChange={(e) => void handleSaveBrowserChoice(e.target.value)}
+                className="w-full h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+              >
+                <option value="auto">Auto-Detect Edge / Chrome / Brave (Recommended)</option>
+                {installedBrowsers.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} {b.version ? `(v${b.version})` : ''} — {b.cdpSupported ? 'Ready' : 'No CDP'}
+                  </option>
                 ))}
-              </div>
-
-              <div className="flex flex-wrap justify-end gap-2">
-                {activeTemplate && (
+                <option value="custom">Custom .exe Path...</option>
+              </select>
+              {selectedBrowserId === 'custom' && (
+                <div className="flex gap-1.5 mt-1.5">
+                  <input
+                    type="text"
+                    value={customBrowserPath}
+                    onChange={(e) => setCustomBrowserPath(e.target.value)}
+                    placeholder="C:\Program Files\...\chrome.exe"
+                    className="flex-1 h-8 rounded border border-slate-300 px-2 text-xs font-mono"
+                  />
                   <button
                     type="button"
-                    onClick={() => applyScannedFieldsToEditor('merge_active')}
-                    className="rounded-lg border border-indigo-300 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                    onClick={() => void handleSaveBrowserChoice('custom', customBrowserPath)}
+                    className="rounded bg-indigo-700 px-3 text-xs font-semibold text-white cursor-pointer"
                   >
-                    Upgrade "{activeTemplate.name}" with Selected Fields
+                    Save
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => applyScannedFieldsToEditor('create_new')}
-                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-                >
-                  Create New Form Template from Scan
-                </button>
-              </div>
+                </div>
+              )}
             </div>
+            <div className="md:col-span-2 flex justify-end">
+              <button
+                type="button"
+                disabled={scanningBrowsers}
+                onClick={() => void handleRefreshInstalledBrowsers()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${scanningBrowsers ? 'animate-spin' : ''}`} />
+                <span>Detect</span>
+              </button>
+            </div>
+          </div>
+          {browserPreference.mode !== 'auto' && browserPreference.browserName && (
+            <p className="text-[11px] text-slate-500">Active browser: {browserPreference.browserName}</p>
           )}
         </div>
       )}
 
-      {/* Template Editor Form Modal/Drawer */}
-      {editingTpl && (
-        <form
-          onSubmit={handleSaveTemplate}
-          className="rounded-2xl border-2 border-indigo-300 bg-white p-5 shadow-lg space-y-4"
-        >
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-bold text-slate-900">
-              {editingTpl.id ? `Edit / Upgrade Portal Template (${editingTpl.name})` : 'Create New Portal Automation Template'}
-            </h3>
+      {/* Simple Auto-Learn Panel (1-Click Scan -> Auto-Build Form Fields + Interactive Step Recorder) */}
+      {(showAutoLearnPanel || learnSession?.active || inspectPending) && (
+        <div className="rounded-2xl border-2 border-indigo-400 bg-white p-5 shadow-md space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-indigo-600" />
+                <span>
+                  {lang === 'hi'
+                    ? 'फॉर्म ऑटो-लर्न स्टूडियो (खुद फॉर्म समझकर फ़ील्ड बनाएं)'
+                    : 'Auto-Learn Form (Scan Website & Auto-Create Form Fields)'}
+                </span>
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                {lang === 'hi'
+                  ? 'वेबसाइट लिंक डालें (या PC ब्राउज़र में खुले फॉर्म को स्कैन करें) — सारे इनपुट, ड्रॉपडाउन और तारीख अपने-आप बन जाएंगे।'
+                  : 'Enter the form link below (or leave blank to scan the tab currently open on your PC) — all inputs & dropdowns will be created automatically.'}
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => setEditingTpl(null)}
+              onClick={() => setShowAutoLearnPanel(false)}
               className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
             >
               Close
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          {!learnSession ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div className="md:col-span-4">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    {lang === 'hi' ? 'फॉर्म का नाम (वैकल्पिक)' : 'Form Name (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={autoLearnName}
+                    onChange={(e) => setAutoLearnName(e.target.value)}
+                    placeholder={lang === 'hi' ? 'जैसे: स्कॉलरशिप / निवास फॉर्म' : 'e.g. Scholarship / Exam Form'}
+                    className="w-full h-10 rounded-xl border border-slate-300 px-3 text-xs"
+                  />
+                </div>
+                <div className="md:col-span-8">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    {lang === 'hi' ? 'वेबसाइट / फॉर्म लिंक (खुले टैब के लिए खाली छोड़ें)' : 'Form Website URL (leave blank to learn open PC tab)'}
+                  </label>
+                  <input
+                    type="url"
+                    value={autoLearnUrl}
+                    onChange={(e) => setAutoLearnUrl(e.target.value)}
+                    placeholder="https://example.gov.in/form"
+                    className="w-full h-10 rounded-xl border border-slate-300 px-3 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoCreateOnScan}
+                    onChange={(e) => setAutoCreateOnScan(e.target.checked)}
+                  />
+                  <span>
+                    {lang === 'hi'
+                      ? 'स्कैन पूरा होते ही फॉर्म फ़ील्ड अपने-आप बना दें (1-Click)'
+                      : 'Automatically create form & fields right after scan'}
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(inspectPending) || autoBuilding}
+                    onClick={() => void handleStartAutoScanLearn('create_new')}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer disabled:opacity-60"
+                  >
+                    <ScanSearch className="w-4 h-4" />
+                    <span>
+                      {inspectPending || autoBuilding
+                        ? lang === 'hi'
+                          ? 'स्कैन व फ़ील्ड बन रहे हैं...'
+                          : 'Scanning & Building...'
+                        : lang === 'hi'
+                        ? '⚡ 1-क्लिक: फॉर्म स्कैन करें व फ़ील्ड बनाएं'
+                        : '⚡ Scan Form & Auto-Create Fields'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={learnWorking}
+                    onClick={() => void handleStartInteractiveLearn()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-100 cursor-pointer disabled:opacity-60"
+                  >
+                    <GraduationCap className="w-4 h-4" />
+                    <span>{lang === 'hi' ? 'लॉगिन/क्लिक सिखाएं' : 'Learn Login + Clicks'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs">
+                <div className="flex items-center gap-2 text-rose-900 font-semibold">
+                  <Radio className="w-4 h-4 animate-pulse text-rose-600" />
+                  <span>
+                    {lang === 'hi'
+                      ? `रिकॉर्डिंग चालू (${learnSession.events.length} स्टेप) — PC ब्राउज़र में लॉगिन कर फॉर्म खोलें`
+                      : `Recording (${learnSession.events.length} actions) — open the form in your PC browser`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={learnWorking}
+                    onClick={() => void handleClearLearnSession()}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={learnWorking}
+                    onClick={() => void handleFinishInteractiveLearn()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3" />
+                    <span>{learnWorking ? 'Creating Fields...' : lang === 'hi' ? 'पूरा करें व फ़ील्ड बनाएं' : 'Finish & Create Fields'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {inspectPending && (
+            <div className="rounded-xl bg-sky-50 border border-sky-200 p-3 text-xs text-sky-900 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+              <span>
+                {lang === 'hi'
+                  ? 'PC सॉफ्टवेयर वेबसाइट के सभी फ़ील्ड और ड्रॉपडाउन पढ़ रहा है...'
+                  : 'Reading form inputs, dropdowns, and buttons from your PC browser...'}
+              </span>
+            </div>
+          )}
+
+          {inspectResult && !autoCreateOnScan && (
+            <div className="space-y-2.5 pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between text-xs text-slate-700">
+                <span>
+                  Found <strong>{inspectResult.fields.length}</strong> fields on <strong>{inspectResult.pageTitle}</strong>
+                </span>
+                <button
+                  type="button"
+                  disabled={autoBuilding}
+                  onClick={() => void buildAndSaveFromInspect(inspectResult, 'create_new', true)}
+                  className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                >
+                  {autoBuilding ? 'Building...' : 'Create Form Fields Now'}
+                </button>
+              </div>
+              <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                {inspectResult.fields.map((f, idx) => (
+                  <label key={idx} className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-slate-50 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedScannedIdx[idx])}
+                      onChange={(e) => setSelectedScannedIdx((prev) => ({ ...prev, [idx]: e.target.checked }))}
+                    />
+                    <span className="font-semibold text-slate-800 flex-1 truncate">{f.label}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-mono text-slate-600">
+                      {f.tagName === 'select' ? `Dropdown (${f.options?.length || 0})` : f.inputType}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Optional Raw Selector Editor (only shown when explicitly opened via Tools) */}
+      {editingTpl && (
+        <form onSubmit={handleSaveTemplate} className="rounded-2xl border-2 border-indigo-300 bg-white p-5 shadow-lg space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+            <h3 className="text-sm font-bold text-slate-900">
+              {editingTpl.id ? `Edit Form Template (${editingTpl.name})` : 'New Manual Form Template'}
+            </h3>
+            <button type="button" onClick={() => setEditingTpl(null)} className="text-xs font-semibold text-slate-500 cursor-pointer">
+              Close
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Portal / Service Name (EN)</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Form Name</label>
               <input
                 type="text"
                 required
                 value={editingTpl.name}
                 onChange={(e) => setEditingTpl({ ...editingTpl, name: e.target.value })}
-                placeholder="UP e-District Income Certificate"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs"
+                className="w-full h-9 rounded-lg border border-slate-300 px-3 text-xs"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Hindi Name (हिंदी नाम)</label>
-              <input
-                type="text"
-                value={editingTpl.nameHi || ''}
-                onChange={(e) => setEditingTpl({ ...editingTpl, nameHi: e.target.value })}
-                placeholder="आय प्रमाण पत्र"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Category</label>
-              <input
-                type="text"
-                value={editingTpl.category}
-                onChange={(e) => setEditingTpl({ ...editingTpl, category: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Login / Auth Flow Mode</label>
-              <select
-                value={editingTpl.authMode || 'login_captcha_otp'}
-                onChange={(e) =>
-                  setEditingTpl({
-                    ...editingTpl,
-                    authMode: e.target.value as FormAutomationTemplate['authMode'],
-                  })
-                }
-                className="w-full h-10 rounded-lg border border-slate-300 px-2.5 text-xs bg-white"
-              >
-                <option value="login_captcha_otp">ID + Password + CAPTCHA + OTP</option>
-                <option value="otp_only">Mobile / Aadhaar + OTP Only</option>
-                <option value="direct_form">Direct Form Auto-Fill (No Login / Already Logged In)</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Portal / Form URL</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Portal URL</label>
               <input
                 type="url"
                 required
                 value={editingTpl.portalUrl}
                 onChange={(e) => setEditingTpl({ ...editingTpl, portalUrl: e.target.value, loginUrl: e.target.value })}
-                placeholder="https://edistrict.up.gov.in/edistrictup/"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
+                className="w-full h-9 rounded-lg border border-slate-300 px-3 text-xs font-mono"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Admin Portal Login ID</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Auth Mode</label>
+              <select
+                value={editingTpl.authMode || 'login_captcha_otp'}
+                onChange={(e) => setEditingTpl({ ...editingTpl, authMode: e.target.value as FormAutomationTemplate['authMode'] })}
+                className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs bg-white"
+              >
+                <option value="login_captcha_otp">ID + Password + CAPTCHA + OTP</option>
+                <option value="otp_only">Mobile/Aadhaar + OTP</option>
+                <option value="direct_form">Direct Form Auto-Fill</option>
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Saved Login ID</label>
               <input
                 type="text"
                 value={editingTpl.portalUsername}
                 onChange={(e) => setEditingTpl({ ...editingTpl, portalUsername: e.target.value })}
-                placeholder="CSC / e-District User ID"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
+                className="w-full h-9 rounded-lg border border-slate-300 px-3 text-xs font-mono"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Admin Portal Password</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Saved Password</label>
               <input
                 type="password"
                 value={editingTpl.portalPassword}
                 onChange={(e) => setEditingTpl({ ...editingTpl, portalPassword: e.target.value })}
-                placeholder="Stored masked on server"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
+                className="w-full h-9 rounded-lg border border-slate-300 px-3 text-xs font-mono"
               />
             </div>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Service Menu Keywords (comma separated)</label>
-              <input
-                type="text"
-                value={(editingTpl.serviceSelectKeywords || []).join(', ')}
-                onChange={(e) =>
-                  setEditingTpl({
-                    ...editingTpl,
-                    serviceSelectKeywords: e.target.value
-                      .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  })
-                }
-                placeholder="आय प्रमाण पत्र, Income Certificate"
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Username CSS Selector</label>
-              <input
-                type="text"
-                value={editingTpl.usernameSelector}
-                onChange={(e) => setEditingTpl({ ...editingTpl, usernameSelector: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">CAPTCHA Image CSS Selector</label>
-              <input
-                type="text"
-                value={editingTpl.captchaSelector}
-                onChange={(e) => setEditingTpl({ ...editingTpl, captchaSelector: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
-              />
-            </div>
+          <div className="space-y-1.5 max-h-48 overflow-y-auto">
+            {editingTpl.fieldMappings.map((fm, idx) => (
+              <div key={fm.id} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2 rounded-lg">
+                <input
+                  type="text"
+                  value={fm.portalLabel}
+                  onChange={(e) => {
+                    const next = [...editingTpl.fieldMappings];
+                    next[idx] = { ...fm, portalLabel: e.target.value };
+                    setEditingTpl({ ...editingTpl, fieldMappings: next });
+                  }}
+                  className="col-span-4 h-8 rounded border border-slate-300 px-2 text-xs"
+                />
+                <input
+                  type="text"
+                  value={fm.portalSelector}
+                  onChange={(e) => {
+                    const next = [...editingTpl.fieldMappings];
+                    next[idx] = { ...fm, portalSelector: e.target.value };
+                    setEditingTpl({ ...editingTpl, fieldMappings: next });
+                  }}
+                  className="col-span-5 h-8 rounded border border-slate-300 px-2 text-xs font-mono"
+                />
+                <select
+                  value={fm.fieldType || 'text'}
+                  onChange={(e) => {
+                    const next = [...editingTpl.fieldMappings];
+                    next[idx] = { ...fm, fieldType: e.target.value as FormAutomationFieldMapping['fieldType'] };
+                    setEditingTpl({ ...editingTpl, fieldMappings: next });
+                  }}
+                  className="col-span-2 h-8 rounded border border-slate-300 px-1.5 text-xs bg-white"
+                >
+                  <option value="text">Text</option>
+                  <option value="textarea">Textarea</option>
+                  <option value="select">Dropdown</option>
+                  <option value="date">Date</option>
+                  <option value="number">Number</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setEditingTpl({ ...editingTpl, fieldMappings: editingTpl.fieldMappings.filter((_, i) => i !== idx) })}
+                  className="col-span-1 text-red-500 flex justify-center cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Login Submit Selector</label>
-              <input
-                type="text"
-                value={editingTpl.loginSubmitSelector}
-                onChange={(e) => setEditingTpl({ ...editingTpl, loginSubmitSelector: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Document File Upload Selector</label>
-              <input
-                type="text"
-                value={editingTpl.selfDeclarationUploadSelector || 'input[type="file"]'}
-                onChange={(e) => setEditingTpl({ ...editingTpl, selfDeclarationUploadSelector: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Final Submit Button Selector</label>
-              <input
-                type="text"
-                value={editingTpl.submitButtonSelector}
-                onChange={(e) => setEditingTpl({ ...editingTpl, submitButtonSelector: e.target.value })}
-                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-xs font-mono"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Self-Declaration Document Template (variables:{' '}
-              <code>{'{{customerName}}, {{fatherName}}, {{address}}, {{incomeAmount}}, {{dob}}'}</code>)
-            </label>
-            <textarea
-              rows={2}
-              value={editingTpl.selfDocBodyTemplate}
-              onChange={(e) => setEditingTpl({ ...editingTpl, selfDocBodyTemplate: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
-            />
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700">Field Mappings (CSS Selector ← Customer Data)</span>
-              <button
-                type="button"
-                onClick={() =>
-                  setEditingTpl({
-                    ...editingTpl,
-                    fieldMappings: [
-                      ...editingTpl.fieldMappings,
-                      {
-                        id: `fm-${Date.now()}`,
-                        portalLabel: 'New Field',
-                        portalSelector: 'input[name*="field"]',
-                        sourceType: 'service_field',
-                        sourceKey: 'custom_field',
-                        language: 'both',
-                        fieldType: 'text',
-                      },
-                    ],
-                  })
-                }
-                className="text-xs font-semibold text-indigo-700 hover:underline cursor-pointer"
-              >
-                + Add Field Mapping
-              </button>
-            </div>
-            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-              {editingTpl.fieldMappings.map((fm: FormAutomationFieldMapping, idx: number) => (
-                <div key={fm.id} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2 rounded-lg border border-slate-200">
-                  <input
-                    type="text"
-                    value={fm.portalLabel}
-                    onChange={(e) => {
-                      const next = [...editingTpl.fieldMappings];
-                      next[idx] = { ...fm, portalLabel: e.target.value };
-                      setEditingTpl({ ...editingTpl, fieldMappings: next });
-                    }}
-                    placeholder="Portal Label"
-                    className="col-span-3 h-8 rounded border border-slate-300 px-2 text-[11px]"
-                  />
-                  <input
-                    type="text"
-                    value={fm.portalSelector}
-                    onChange={(e) => {
-                      const next = [...editingTpl.fieldMappings];
-                      next[idx] = { ...fm, portalSelector: e.target.value };
-                      setEditingTpl({ ...editingTpl, fieldMappings: next });
-                    }}
-                    placeholder="CSS Selector"
-                    className="col-span-4 h-8 rounded border border-slate-300 px-2 text-[11px] font-mono"
-                  />
-                  <input
-                    type="text"
-                    value={fm.sourceKey}
-                    onChange={(e) => {
-                      const next = [...editingTpl.fieldMappings];
-                      next[idx] = { ...fm, sourceKey: e.target.value };
-                      setEditingTpl({ ...editingTpl, fieldMappings: next });
-                    }}
-                    placeholder="Data Key"
-                    className="col-span-2 h-8 rounded border border-slate-300 px-2 text-[11px] font-mono"
-                  />
-                  <select
-                    value={fm.fieldType || 'text'}
-                    onChange={(e) => {
-                      const next = [...editingTpl.fieldMappings];
-                      next[idx] = {
-                        ...fm,
-                        fieldType: e.target.value as FormAutomationFieldMapping['fieldType'],
-                      };
-                      setEditingTpl({ ...editingTpl, fieldMappings: next });
-                    }}
-                    className="col-span-2 h-8 rounded border border-slate-300 px-1.5 text-[11px] bg-white"
-                  >
-                    <option value="text">Text</option>
-                    <option value="textarea">Textarea</option>
-                    <option value="date">Date</option>
-                    <option value="number">Number</option>
-                    <option value="select">Select</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = editingTpl.fieldMappings.filter((_, i) => i !== idx);
-                      setEditingTpl({ ...editingTpl, fieldMappings: next });
-                    }}
-                    className="col-span-1 text-red-500 hover:text-red-700 flex justify-center cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setEditingTpl(null)}
-              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
-            >
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setEditingTpl(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold cursor-pointer">
               Cancel
             </button>
-            <button
-              type="submit"
-              disabled={savingTpl}
-              className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer disabled:opacity-60"
-            >
-              {savingTpl ? 'Saving...' : 'Save Portal Template'}
+            <button type="submit" disabled={savingTpl} className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white cursor-pointer">
+              {savingTpl ? 'Saving...' : 'Save Template'}
             </button>
           </div>
         </form>
       )}
 
-      {/* Main Split Workspace */}
+      {/* Main Clean 2-Step Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left: Portal Catalog, Customer Lookup & Dynamic Bilingual Form */}
+        {/* Left: Step 1 (Pick/Learn Form) + Step 2 (Auto-Created Fields) */}
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <Bot className="w-4 h-4 text-indigo-600" />
-              <span>{lang === 'hi' ? '1. सरकारी पोर्टल व फॉर्म डेटा चुनें' : '1. Select Portal & Applicant Data'}</span>
+              <span>{lang === 'hi' ? '1. फॉर्म चुनें व डेटा भरें' : '1. Choose Form & Fill Details'}</span>
             </h3>
             {activeTemplate && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingTpl(activeTemplate)}
-                  className="text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
-                >
-                  Edit / Upgrade
-                </button>
-                {!activeTemplate.id.startsWith('auto-edistrict-') && (
+              <button
+                type="button"
+                disabled={Boolean(inspectPending) || autoBuilding}
+                onClick={() => void handleStartAutoScanLearn('update_active')}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                title="Re-scan currently open browser tab and update this form's fields automatically"
+              >
+                <RefreshCw className={`w-3 h-3 ${inspectPending ? 'animate-spin' : ''}`} />
+                <span>{lang === 'hi' ? 'फ़ील्ड री-लर्न करें' : 'Re-Learn Fields'}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Select Form Dropdown */}
+          <div>
+            <select
+              value={activeTemplate?.id || selectedTemplateId}
+              onChange={(e) => {
+                setSelectedTemplateId(e.target.value);
+                setGeneratedDoc(null);
+              }}
+              className="w-full h-11 rounded-xl border border-slate-300 px-3 text-xs font-semibold bg-white text-slate-800"
+            >
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {lang === 'hi' && t.nameHi ? t.nameHi : t.name} ({t.fieldMappings.length} fields)
+                </option>
+              ))}
+            </select>
+            {activeTemplate && (
+              <p className="mt-1 text-[11px] font-mono text-slate-500 truncate">{activeTemplate.portalUrl}</p>
+            )}
+          </div>
+
+          {/* Compact Customer Auto-Fill Lookup */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
+              <UserSearch className="w-3.5 h-3.5 text-indigo-600" />
+              <span>{lang === 'hi' ? 'ग्राहक से ऑटो-भरें (वैकल्पिक)' : 'Quick Auto-Fill from Customer (Optional)'}</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select
+                value={selectedRequestId}
+                onChange={(e) => handleSelectServiceRequest(e.target.value)}
+                className="w-full h-9 rounded-lg border border-slate-300 px-2 text-xs bg-white"
+              >
+                <option value="">-- Service Request --</option>
+                {serviceRequests.map((sr) => (
+                  <option key={sr.id} value={sr.id}>
+                    {sr.customerName} · {sr.serviceTitle}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={customerSearch}
+                onChange={(e) => setCustomerSearch(e.target.value)}
+                placeholder={lang === 'hi' ? 'नाम या मोबाइल खोजें...' : 'Search Name / Phone...'}
+                className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs bg-white"
+              />
+            </div>
+            {matchingCustomerHints.length > 0 && (
+              <div className="rounded-lg border border-indigo-200 bg-white divide-y divide-slate-100 shadow-sm">
+                {matchingCustomerHints.map((ch) => (
                   <button
+                    key={ch.phone}
                     type="button"
-                    onClick={() => void handleDeleteTemplate(activeTemplate.id)}
-                    className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                    onClick={() => handleApplyCustomerHint(ch)}
+                    className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-indigo-50 flex items-center justify-between cursor-pointer"
                   >
-                    Delete
+                    <span className="font-semibold text-slate-800">{ch.name}</span>
+                    <span className="font-mono text-[11px] text-slate-500">{ch.phone}</span>
                   </button>
-                )}
+                ))}
               </div>
             )}
           </div>
 
-          {/* Category Filter Tabs */}
-          <div className="flex flex-wrap gap-1.5">
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => {
-                  setCategoryFilter(cat);
-                  const first = cat === 'ALL' ? templates[0] : templates.find((t) => t.category === cat);
-                  if (first) setSelectedTemplateId(first.id);
-                }}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border ${
-                  categoryFilter === cat
-                    ? 'bg-indigo-600 text-white border-indigo-700'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                }`}
-              >
-                {cat === 'ALL' ? 'All Portals' : cat}
-              </button>
-            ))}
-          </div>
-
-          <div className="space-y-3">
+          {/* Primary Name & Mobile */}
+          <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                {lang === 'hi' ? 'सरकारी वेबसाइट / फॉर्म चुनें' : 'Target Portal / Govt Form'}
-              </label>
-              <select
-                value={activeTemplate?.id || selectedTemplateId}
-                onChange={(e) => {
-                  setSelectedTemplateId(e.target.value);
-                  setGeneratedDoc(null);
-                }}
-                className="w-full h-11 rounded-xl border border-slate-300 px-3 text-xs font-medium bg-white"
-              >
-                {filteredTemplates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {lang === 'hi' && t.nameHi ? t.nameHi : t.name}
-                    {t.authMode === 'direct_form' ? ' [Direct Fill]' : t.portalUsername ? ` (${t.portalUsername})` : ''}
-                  </option>
-                ))}
-              </select>
-              {activeTemplate && (
-                <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                  <span className="truncate font-mono">{activeTemplate.portalUrl}</span>
-                  <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                    {AUTH_MODE_BADGES[activeTemplate.authMode || 'login_captcha_otp']?.[lang === 'hi' ? 'hi' : 'en']}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* Quick Customer Lookup from Service Requests & Saved Customer Accounts */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
-                <UserSearch className="w-3.5 h-3.5 text-indigo-600" />
-                <span>{lang === 'hi' ? 'ग्राहक प्रोफाइल / सर्विस रिक्वेस्ट से ऑटो-भरें' : 'Auto-Fill from Customer Vault / Request'}</span>
-              </div>
-              <select
-                value={selectedRequestId}
-                onChange={(e) => handleSelectServiceRequest(e.target.value)}
-                className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs bg-white"
-              >
-                <option value="">-- Choose Customer Service Request --</option>
-                {serviceRequests.map((sr) => (
-                  <option key={sr.id} value={sr.id}>
-                    {sr.requestCode} · {sr.customerName} ({sr.customerPhone}) — {sr.serviceTitle}
-                  </option>
-                ))}
-              </select>
-
-              <div className="relative">
-                <input
-                  type="text"
-                  value={customerSearch}
-                  onChange={(e) => setCustomerSearch(e.target.value)}
-                  placeholder={lang === 'hi' ? 'या मोबाइल नंबर / नाम से पुराना ग्राहक खोजें...' : 'Or search saved customer by Phone / Name...'}
-                  className="w-full h-8 rounded-lg border border-slate-300 px-2.5 text-xs bg-white"
-                />
-                {matchingCustomerHints.length > 0 && (
-                  <div className="mt-1 rounded-lg border border-indigo-200 bg-white divide-y divide-slate-100 shadow-sm">
-                    {matchingCustomerHints.map((ch) => (
-                      <button
-                        key={ch.phone}
-                        type="button"
-                        onClick={() => handleApplyCustomerHint(ch)}
-                        className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-indigo-50 flex items-center justify-between cursor-pointer"
-                      >
-                        <span className="font-semibold text-slate-800">{ch.name}</span>
-                        <span className="font-mono text-[11px] text-slate-500">{ch.phone}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Core Identity Fields */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Applicant Name / आवेदक नाम</label>
-                <input
-                  type="text"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="प्रार्थी का नाम / Name"
-                  className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Mobile Number / मोबाइल</label>
-                <input
-                  type="text"
-                  value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
-                  placeholder="9876543210"
-                  className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
-                />
-              </div>
-            </div>
-
-            {/* Dynamic Template-Driven Fields */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {dynamicMappingFields.map((fm) => {
-                const isTextarea = fm.fieldType === 'textarea' || fm.sourceKey === 'address';
-                return (
-                  <div key={fm.id} className={isTextarea ? 'sm:col-span-2' : ''}>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1 truncate" title={fm.portalLabel}>
-                      {fm.portalLabel}
-                    </label>
-                    {isTextarea ? (
-                      <textarea
-                        rows={2}
-                        value={preparedFields[fm.sourceKey] || ''}
-                        onChange={(e) => setPreparedFields({ ...preparedFields, [fm.sourceKey]: e.target.value })}
-                        placeholder={fm.placeholderHint || fm.portalLabel}
-                        className="w-full rounded-lg border border-slate-300 p-2 text-xs"
-                      />
-                    ) : (
-                      <input
-                        type={fm.fieldType === 'date' ? 'date' : fm.fieldType === 'number' ? 'text' : 'text'}
-                        value={preparedFields[fm.sourceKey] || ''}
-                        onChange={(e) => setPreparedFields({ ...preparedFields, [fm.sourceKey]: e.target.value })}
-                        placeholder={fm.placeholderHint || fm.portalLabel}
-                        className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                <Languages className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Form Language:</span>
-              </div>
-              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
-                {(
-                  [
-                    { id: 'both', label: 'Hindi + EN' },
-                    { id: 'hi', label: 'हिंदी' },
-                    { id: 'en', label: 'English' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setLanguageMode(opt.id)}
-                    className={`px-2.5 py-1 rounded-md cursor-pointer ${
-                      languageMode === opt.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Self-Made Declaration PDF + Multi-Document Staging */}
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
-                  <FileCheck2 className="w-4 h-4" />
-                  <span>{lang === 'hi' ? 'स्वप्रमाणित PDF व अतिरिक्त दस्तावेज़' : 'Self-Declaration PDF & Extra Docs'}</span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => extraAttachInputRef.current?.click()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-white px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
-                  >
-                    <FolderUp className="w-3 h-3" />
-                    <span>+ Docs</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={generatingPdf}
-                    onClick={() => void handleGenerateSelfMadeDoc()}
-                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    <span>{generatingPdf ? 'Building...' : generatedDoc ? 'Rebuild PDF' : 'Generate PDF'}</span>
-                  </button>
-                </div>
-              </div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Applicant Name / आवेदक नाम</label>
               <input
-                ref={extraAttachInputRef}
-                type="file"
-                multiple
-                accept=".pdf,image/*"
-                className="hidden"
-                onChange={handleExtraFilesPicked}
+                type="text"
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="प्रार्थी का नाम / Name"
+                className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs"
               />
-              {generatedDoc && (
-                <div className="flex items-center justify-between bg-white rounded-lg border border-emerald-200 px-2.5 py-1.5 text-[11px]">
-                  <span className="font-mono text-emerald-800 truncate">{generatedDoc.filename} (Ready)</span>
-                  <a
-                    href={generatedDoc.dataUrl}
-                    download={generatedDoc.filename}
-                    className="inline-flex items-center gap-1 text-blue-700 font-semibold hover:underline shrink-0"
-                  >
-                    <Download className="w-3 h-3" />
-                    <span>Preview</span>
-                  </a>
-                </div>
-              )}
-              {extraAttachments.length > 0 && (
-                <div className="space-y-1">
-                  {extraAttachments.map((att, idx) => (
-                    <div key={idx} className="flex items-center justify-between bg-white rounded-md border border-emerald-200 px-2 py-1 text-[11px]">
-                      <span className="inline-flex items-center gap-1 text-slate-700 truncate">
-                        <FilePlus2 className="w-3 h-3 text-emerald-700 shrink-0" />
-                        <span className="truncate">{att.filename}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setExtraAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                        className="text-red-500 hover:text-red-700 text-[10px] font-semibold cursor-pointer"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
-
-            <button
-              type="button"
-              disabled={launchingRun || !activeTemplate}
-              onClick={() => void handleLaunchAutomationRun()}
-              className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 transition-colors cursor-pointer disabled:opacity-60"
-            >
-              <Play className="w-4 h-4" />
-              <span>
-                {launchingRun
-                  ? 'Queueing Guided Run...'
-                  : lang === 'hi'
-                  ? 'PC सॉफ्टवेयर पर स्मार्ट फॉर्म ऑटोमेशन चलाएं'
-                  : 'Launch Guided Form Automation on Admin PC'}
-              </span>
-            </button>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Mobile / मोबाइल</label>
+              <input
+                type="text"
+                value={customerPhone}
+                onChange={(e) => setCustomerPhone(e.target.value)}
+                placeholder="9876543210"
+                className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
+              />
+            </div>
           </div>
-        </div>
 
-        {/* Right: Live Automation Runs & Human-in-the-Loop Controls */}
-        <div className="lg:col-span-7 space-y-4">
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">
-                {lang === 'hi'
-                  ? '2. लाइव ऑटोमेशन कंट्रोल (CAPTCHA / OTP व एडमिन सबमिट अनुमति)'
-                  : '2. Live Portal Run Controls (CAPTCHA, OTP & Final Submit Permission)'}
-              </h3>
-              <span className="text-[11px] font-mono text-slate-500">{runs.length} run(s)</span>
-            </div>
-
-            {runs.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
-                {lang === 'hi'
-                  ? 'बाईं ओर से कोई पोर्टल व ग्राहक विवरण चुनकर "स्मार्ट फॉर्म ऑटोमेशन चलाएं" दबाएं।'
-                  : 'Select a portal template and applicant details on the left, then click Launch Guided Form Automation.'}
+          {/* Auto-Generated Dynamic Form Fields */}
+          {dynamicMappingFields.length > 0 && (
+            <div className="space-y-2.5 pt-1 border-t border-slate-100">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-indigo-900">
+                  {lang === 'hi'
+                    ? `फॉर्म के ऑटो-बने फ़ील्ड (${dynamicMappingFields.length})`
+                    : `Auto-Learned Form Fields (${dynamicMappingFields.length})`}
+                </span>
               </div>
-            ) : (
-              <div className="space-y-4">
-                {runs.map((run) => {
-                  const stageMeta = RUN_STAGE_LABELS[run.status] || RUN_STAGE_LABELS.idle;
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {dynamicMappingFields.map((fm) => {
+                  const isTextarea = fm.fieldType === 'textarea' || fm.sourceKey === 'address';
+                  const hasDropdownOpts = fm.fieldType === 'select' && Array.isArray(fm.options) && fm.options.length > 0;
                   return (
-                    <div key={run.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono text-xs font-bold text-slate-900">{run.runCode}</span>
-                            <span className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${stageMeta.color}`}>
-                              {lang === 'hi' ? stageMeta.hi : stageMeta.en}
-                            </span>
-                            {run.requestCode && (
-                              <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-mono text-slate-700">
-                                {run.requestCode}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs font-semibold text-slate-800 mt-1">
-                            {run.templateName} · {run.customerName} ({run.customerPhone || 'No phone'})
-                          </p>
-                          <p className="text-[11px] text-slate-600 mt-0.5">{run.statusMessage}</p>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <a
-                            href={run.portalUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Portal</span>
-                          </a>
-                          {!['submitted', 'cancelled', 'error'].includes(run.status) && (
-                            <button
-                              type="button"
-                              onClick={() => void handleRunAction(run.id, 'cancel')}
-                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
-                            >
-                              <XCircle className="w-3 h-3" />
-                              <span>Stop</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {run.status === 'waiting_captcha' && (
-                        <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 space-y-2.5">
-                          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                            <KeyRound className="w-4 h-4" />
-                            <span>
-                              {lang === 'hi'
-                                ? 'पोर्टल पर दिख रहा CAPTCHA कोड देखकर यहाँ दर्ज करें:'
-                                : 'Read CAPTCHA from portal window & enter below to log in:'}
-                            </span>
-                          </div>
-                          {run.captchaPreviewBase64 && (
-                            <img
-                              src={
-                                run.captchaPreviewBase64.startsWith('data:')
-                                  ? run.captchaPreviewBase64
-                                  : `data:image/png;base64,${run.captchaPreviewBase64}`
-                              }
-                              alt="Portal CAPTCHA Preview"
-                              className="h-14 rounded-lg border border-amber-300 bg-white p-1"
-                            />
-                          )}
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              value={captchaInputs[run.id] || ''}
-                              onChange={(e) => setCaptchaInputs({ ...captchaInputs, [run.id]: e.target.value })}
-                              placeholder="Enter exact CAPTCHA characters"
-                              className="flex-1 h-10 rounded-lg border border-amber-300 bg-white px-3 text-sm font-mono"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handleRunAction(run.id, 'submit_captcha')}
-                              className="h-10 rounded-lg bg-amber-600 px-4 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer"
-                            >
-                              Submit CAPTCHA & Login
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {run.status === 'waiting_otp' && (
-                        <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 space-y-2.5">
-                          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                            <Lock className="w-4 h-4" />
-                            <span>
-                              {lang === 'hi'
-                                ? 'पोर्टल ने OTP मांगा है — मोबाइल/ईमेल पर आया OTP डालें:'
-                                : 'Portal requested OTP — enter verification code to continue:'}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              value={otpInputs[run.id] || ''}
-                              onChange={(e) => setOtpInputs({ ...otpInputs, [run.id]: e.target.value })}
-                              placeholder="Enter OTP"
-                              className="flex-1 h-10 rounded-lg border border-amber-300 bg-white px-3 text-sm font-mono"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handleRunAction(run.id, 'submit_otp')}
-                              className="h-10 rounded-lg bg-amber-600 px-4 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer"
-                            >
-                              Verify OTP & Auto-Fill
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {run.status === 'awaiting_admin_submit_permission' && (
-                        <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3.5 space-y-2.5">
-                          <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
-                            <CheckCircle2 className="w-4 h-4 text-emerald-700" />
-                            <span>
-                              {lang === 'hi'
-                                ? 'सभी विवरण और स्वप्रमाणित दस्तावेज़ पोर्टल पर भर दिए गए हैं! कृपया पोर्टल स्क्रीन जांचकर फाइनल सबमिट की अनुमति दें।'
-                                : 'All bilingual fields & self-declaration documents are staged! Inspect the portal screen and grant permission to submit.'}
-                            </span>
-                          </div>
-                          {run.stagingFolderPath && (
-                            <p className="text-[11px] font-mono text-emerald-800 flex items-center gap-1.5">
-                              <UploadCloud className="w-3.5 h-3.5 shrink-0" />
-                              <span>Staging Folder: {run.stagingFolderPath}</span>
-                            </p>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void handleRunAction(run.id, 'approve_submit')}
-                            className="w-full h-11 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                          >
-                            {lang === 'hi'
-                              ? '✓ Main Admin अनुमति: अभी फाइनल फॉर्म सबमिट करें'
-                              : '✓ Main Admin Permission: Approve & Submit Final Form'}
-                          </button>
-                        </div>
-                      )}
-
-                      {Array.isArray(run.logs) && run.logs.length > 0 && (
-                        <div className="rounded-lg bg-slate-900 text-slate-200 p-2.5 max-h-28 overflow-y-auto space-y-1 font-mono text-[10px]">
-                          {run.logs.slice(-6).map((lg, i) => (
-                            <div key={i} className="flex items-start gap-2">
-                              <span className="text-slate-500 shrink-0">
-                                {new Date(lg.timestamp).toLocaleTimeString()}
-                              </span>
-                              <span
-                                className={
-                                  lg.level === 'error'
-                                    ? 'text-red-400'
-                                    : lg.level === 'ok'
-                                    ? 'text-emerald-400'
-                                    : lg.level === 'warn'
-                                    ? 'text-amber-300'
-                                    : 'text-slate-200'
-                                }
-                              >
-                                {lg.message}
-                              </span>
-                            </div>
+                    <div key={fm.id} className={isTextarea ? 'sm:col-span-2' : ''}>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1 truncate" title={fm.portalLabel}>
+                        {fm.portalLabel}
+                      </label>
+                      {isTextarea ? (
+                        <textarea
+                          rows={2}
+                          value={preparedFields[fm.sourceKey] || ''}
+                          onChange={(e) => setPreparedFields({ ...preparedFields, [fm.sourceKey]: e.target.value })}
+                          placeholder={fm.placeholderHint || fm.portalLabel}
+                          className="w-full rounded-lg border border-slate-300 p-2 text-xs"
+                        />
+                      ) : hasDropdownOpts ? (
+                        <select
+                          value={preparedFields[fm.sourceKey] || ''}
+                          onChange={(e) => setPreparedFields({ ...preparedFields, [fm.sourceKey]: e.target.value })}
+                          className="w-full h-9 rounded-lg border border-slate-300 px-2 text-xs bg-white"
+                        >
+                          <option value="">-- Select {fm.portalLabel} --</option>
+                          {fm.options!.map((opt, oi) => (
+                            <option key={oi} value={opt}>
+                              {opt}
+                            </option>
                           ))}
-                        </div>
+                        </select>
+                      ) : (
+                        <input
+                          type={fm.fieldType === 'date' ? 'date' : 'text'}
+                          value={preparedFields[fm.sourceKey] || ''}
+                          onChange={(e) => setPreparedFields({ ...preparedFields, [fm.sourceKey]: e.target.value })}
+                          placeholder={fm.placeholderHint || fm.portalLabel}
+                          className="w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs"
+                        />
                       )}
                     </div>
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Compact Language + Self-Declaration PDF + Launch */}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+              <Languages className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Language:</span>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
+              {(
+                [
+                  { id: 'both', label: 'Hindi + EN' },
+                  { id: 'hi', label: 'हिंदी' },
+                  { id: 'en', label: 'English' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setLanguageMode(opt.id)}
+                  className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                    languageMode === opt.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                <FileCheck2 className="w-4 h-4" />
+                <span>{lang === 'hi' ? 'दस्तावेज़ व PDF' : 'Documents & Self-PDF'}</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => extraAttachInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                >
+                  <FolderUp className="w-3 h-3" />
+                  <span>+ Attach Files</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingPdf}
+                  onClick={() => void handleGenerateSelfMadeDoc()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>{generatingPdf ? 'Building...' : generatedDoc ? 'PDF Ready' : 'Make PDF'}</span>
+                </button>
+              </div>
+            </div>
+            <input
+              ref={extraAttachInputRef}
+              type="file"
+              multiple
+              accept=".pdf,image/*"
+              className="hidden"
+              onChange={handleExtraFilesPicked}
+            />
+            {generatedDoc && (
+              <div className="flex items-center justify-between bg-white rounded-lg border border-emerald-200 px-2.5 py-1.5 text-[11px]">
+                <span className="font-mono text-emerald-800 truncate">{generatedDoc.filename}</span>
+                <a href={generatedDoc.dataUrl} download={generatedDoc.filename} className="inline-flex items-center gap-1 text-blue-700 font-semibold hover:underline shrink-0">
+                  <Download className="w-3 h-3" />
+                  <span>Preview</span>
+                </a>
+              </div>
+            )}
+            {extraAttachments.length > 0 && (
+              <div className="space-y-1">
+                {extraAttachments.map((att, idx) => (
+                  <div key={idx} className="flex items-center justify-between bg-white rounded-md border border-emerald-200 px-2 py-1 text-[11px]">
+                    <span className="inline-flex items-center gap-1 text-slate-700 truncate">
+                      <FilePlus2 className="w-3 h-3 text-emerald-700 shrink-0" />
+                      <span className="truncate">{att.filename}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setExtraAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-red-500 text-[10px] font-semibold cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
+
+          <button
+            type="button"
+            disabled={launchingRun || !activeTemplate}
+            onClick={() => void handleLaunchAutomationRun()}
+            className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <Play className="w-4 h-4" />
+            <span>
+              {launchingRun
+                ? 'Starting...'
+                : lang === 'hi'
+                ? 'PC पर फॉर्म ऑटो-भरना शुरू करें'
+                : 'Start Auto-Fill on Windows PC'}
+            </span>
+          </button>
+        </div>
+
+        {/* Right: Step 2 Live CAPTCHA / OTP & Final Submit Control */}
+        <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900">
+              {lang === 'hi' ? '2. लाइव कंट्रोल (CAPTCHA / OTP व फाइनल सबमिट)' : '2. Live Controls (CAPTCHA, OTP & Submit Approval)'}
+            </h3>
+            <span className="text-[11px] font-mono text-slate-500">{runs.length} run(s)</span>
+          </div>
+
+          {runs.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 p-10 text-center text-xs text-slate-500">
+              {lang === 'hi'
+                ? 'बाईं ओर कोई फॉर्म चुनें (या "+ नया फॉर्म ऑटो-लर्न करें" दबाएं), विवरण भरें और Start Auto-Fill दबाएं।'
+                : 'Choose a form on the left (or click "+ Auto-Learn New Form"), fill details, and click Start Auto-Fill.'}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {runs.map((run) => {
+                const stageMeta = RUN_STAGE_LABELS[run.status] || RUN_STAGE_LABELS.idle;
+                const logsOpen = Boolean(expandedLogsRunIds[run.id]);
+                return (
+                  <div key={run.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono text-xs font-bold text-slate-900">{run.runCode}</span>
+                          <span className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${stageMeta.color}`}>
+                            {lang === 'hi' ? stageMeta.hi : stageMeta.en}
+                          </span>
+                          {run.aiSolvedCaptchaText && (
+                            <span className="rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-purple-900">
+                              AI CAPTCHA: {run.aiSolvedCaptchaText}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs font-semibold text-slate-800 mt-1">
+                          {run.templateName} · {run.customerName}
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">{run.statusMessage}</p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <a
+                          href={run.portalUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Open Site</span>
+                        </a>
+                        {!['submitted', 'cancelled', 'error'].includes(run.status) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRunAction(run.id, 'cancel')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            <span>Stop</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {run.status === 'waiting_captcha' && (
+                      <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 space-y-2.5">
+                        <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                          <KeyRound className="w-4 h-4" />
+                          <span>{lang === 'hi' ? 'CAPTCHA कोड दर्ज करें:' : 'Enter CAPTCHA code to continue:'}</span>
+                        </div>
+                        {run.captchaPreviewBase64 && (
+                          <img
+                            src={
+                              run.captchaPreviewBase64.startsWith('data:')
+                                ? run.captchaPreviewBase64
+                                : `data:image/png;base64,${run.captchaPreviewBase64}`
+                            }
+                            alt="CAPTCHA Preview"
+                            className="h-14 rounded-lg border border-amber-300 bg-white p-1"
+                          />
+                        )}
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={captchaInputs[run.id] || ''}
+                            onChange={(e) => setCaptchaInputs({ ...captchaInputs, [run.id]: e.target.value })}
+                            placeholder="CAPTCHA"
+                            className="flex-1 h-10 rounded-lg border border-amber-300 bg-white px-3 text-sm font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleRunAction(run.id, 'submit_captcha')}
+                            className="h-10 rounded-lg bg-amber-600 px-4 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer"
+                          >
+                            Submit CAPTCHA
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {run.status === 'waiting_otp' && (
+                      <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 space-y-2.5">
+                        <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                          <Lock className="w-4 h-4" />
+                          <span>{lang === 'hi' ? 'मोबाइल OTP डालें:' : 'Enter OTP code:'}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={otpInputs[run.id] || ''}
+                            onChange={(e) => setOtpInputs({ ...otpInputs, [run.id]: e.target.value })}
+                            placeholder="OTP"
+                            className="flex-1 h-10 rounded-lg border border-amber-300 bg-white px-3 text-sm font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleRunAction(run.id, 'submit_otp')}
+                            className="h-10 rounded-lg bg-amber-600 px-4 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer"
+                          >
+                            Verify OTP
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {run.status === 'awaiting_admin_submit_permission' && (
+                      <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3.5 space-y-2.5">
+                        <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                          <span>
+                            {lang === 'hi'
+                              ? 'फॉर्म भर दिया गया है! जांच कर फाइनल सबमिट अनुमति दें।'
+                              : 'Form fields & docs filled! Review the browser window and approve final submit.'}
+                          </span>
+                        </div>
+                        {run.stagingFolderPath && (
+                          <p className="text-[11px] font-mono text-emerald-800 flex items-center gap-1.5">
+                            <UploadCloud className="w-3.5 h-3.5 shrink-0" />
+                            <span>Docs Folder: {run.stagingFolderPath}</span>
+                          </p>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleRunAction(run.id, 'approve_submit')}
+                          className="w-full h-11 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                        >
+                          {lang === 'hi' ? '✓ अभी फाइनल सबमिट करें' : '✓ Approve & Final Submit'}
+                        </button>
+                      </div>
+                    )}
+
+                    {Array.isArray(run.logs) && run.logs.length > 0 && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedLogsRunIds((prev) => ({ ...prev, [run.id]: !prev[run.id] }))
+                          }
+                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          {logsOpen ? 'Hide step details' : `View step details (${run.logs.length})`}
+                        </button>
+                        {logsOpen && (
+                          <div className="mt-1.5 rounded-lg bg-slate-900 text-slate-200 p-2.5 max-h-28 overflow-y-auto space-y-1 font-mono text-[10px]">
+                            {run.logs.slice(-6).map((lg, i) => (
+                              <div key={i} className="flex items-start gap-2">
+                                <span className="text-slate-500 shrink-0">
+                                  {new Date(lg.timestamp).toLocaleTimeString()}
+                                </span>
+                                <span
+                                  className={
+                                    lg.level === 'error'
+                                      ? 'text-red-400'
+                                      : lg.level === 'ok'
+                                      ? 'text-emerald-400'
+                                      : lg.level === 'warn'
+                                      ? 'text-amber-300'
+                                      : 'text-slate-200'
+                                  }
+                                >
+                                  {lg.message}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>

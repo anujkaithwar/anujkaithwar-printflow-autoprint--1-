@@ -55,12 +55,88 @@ export async function renderResumeToCanvases(
   let ctx: CanvasRenderingContext2D;
   let curY = margin;
 
-  const palette =
-    data.template === 'modern'
-      ? { accent: '#1d4ed8', headerBg: '#0f172a', headerFg: '#ffffff', subFg: '#cbd5e1', rule: '#cbd5e1' }
-      : data.template === 'compact'
-      ? { accent: '#0f766e', headerBg: '#f0fdfa', headerFg: '#0f172a', subFg: '#334155', rule: '#99f6e4' }
-      : { accent: '#0f172a', headerBg: '#ffffff', headerFg: '#0f172a', subFg: '#475569', rule: '#cbd5e1' };
+  const customAccent =
+    data.accentColor && /^#[0-9a-f]{3,8}$/i.test(data.accentColor.trim())
+      ? data.accentColor.trim()
+      : '';
+
+  const palette = (() => {
+    switch (data.template) {
+      case 'modern':
+        return {
+          accent: customAccent || '#1d4ed8',
+          headerBg: '#0f172a',
+          headerFg: '#ffffff',
+          subFg: '#cbd5e1',
+          rule: '#cbd5e1',
+          hasHeaderBand: true,
+        };
+      case 'compact':
+        return {
+          accent: customAccent || '#0f766e',
+          headerBg: '#f0fdfa',
+          headerFg: '#0f172a',
+          subFg: '#334155',
+          rule: '#99f6e4',
+          hasHeaderBand: true,
+        };
+      case 'executive':
+        return {
+          accent: customAccent || '#7c2d12',
+          headerBg: '#1c1917',
+          headerFg: '#fafaf9',
+          subFg: '#d6d3d1',
+          rule: '#d6d3d1',
+          hasHeaderBand: true,
+        };
+      case 'minimal':
+        return {
+          accent: customAccent || '#334155',
+          headerBg: '#ffffff',
+          headerFg: '#0f172a',
+          subFg: '#64748b',
+          rule: '#e2e8f0',
+          hasHeaderBand: false,
+        };
+      case 'creative':
+        return {
+          accent: customAccent || '#7e22ce',
+          headerBg: '#faf5ff',
+          headerFg: '#3b0764',
+          subFg: '#6b21a8',
+          rule: '#e9d5ff',
+          hasHeaderBand: true,
+        };
+      case 'govt_biodata':
+        return {
+          accent: customAccent || '#b45309',
+          headerBg: '#fffbeb',
+          headerFg: '#78350f',
+          subFg: '#92400e',
+          rule: '#fde68a',
+          hasHeaderBand: true,
+        };
+      case 'tech_grid':
+        return {
+          accent: customAccent || '#0284c7',
+          headerBg: '#0c4a6e',
+          headerFg: '#f0f9ff',
+          subFg: '#bae6fd',
+          rule: '#bae6fd',
+          hasHeaderBand: true,
+        };
+      case 'classic':
+      default:
+        return {
+          accent: customAccent || '#0f172a',
+          headerBg: '#ffffff',
+          headerFg: '#0f172a',
+          subFg: '#475569',
+          rule: '#cbd5e1',
+          hasHeaderBand: false,
+        };
+    }
+  })();
 
   const startNewPage = () => {
     const c = document.createElement('canvas');
@@ -70,6 +146,14 @@ export async function renderResumeToCanvases(
     if (!context) throw new Error('Canvas unavailable');
     context.fillStyle = '#ffffff';
     context.fillRect(0, 0, pageW, pageH);
+    if (data.template === 'govt_biodata') {
+      context.strokeStyle = palette.accent;
+      context.lineWidth = Math.max(2, s(1.5));
+      context.strokeRect(s(14), s(14), pageW - s(28), pageH - s(28));
+    } else if (data.template === 'tech_grid') {
+      context.fillStyle = palette.accent;
+      context.fillRect(0, 0, s(6), pageH);
+    }
     canvases.push(c);
     currentCanvas = c;
     ctx = context;
@@ -89,7 +173,7 @@ export async function renderResumeToCanvases(
   const photoBox = hasPhoto ? Math.round(28 * pxPerMm) : 0;
   const headerTextW = hasPhoto ? contentW - photoBox - s(14) : contentW;
 
-  if (data.template === 'modern' || data.template === 'compact') {
+  if (palette.hasHeaderBand) {
     const bandH = Math.max(Math.round(34 * pxPerMm), photoBox + s(18));
     ctx!.fillStyle = palette.headerBg;
     ctx!.fillRect(0, 0, pageW, margin + bandH);
@@ -121,7 +205,9 @@ export async function renderResumeToCanvases(
   }
 
   if (data.headline.trim()) {
-    ctx!.fillStyle = data.template === 'modern' ? '#93c5fd' : palette.accent;
+    const darkHeader =
+      data.template === 'modern' || data.template === 'executive' || data.template === 'tech_grid';
+    ctx!.fillStyle = darkHeader ? '#93c5fd' : palette.accent;
     ctx!.font = `600 ${Math.round(s(11))}px "Inter", "Segoe UI", Arial, sans-serif`;
     const headLines = wrapLines(ctx!, data.headline.trim(), headerTextW);
     for (const line of headLines) {
@@ -147,7 +233,7 @@ export async function renderResumeToCanvases(
     }
   }
 
-  if (data.template === 'modern' || data.template === 'compact') {
+  if (palette.hasHeaderBand) {
     curY = Math.max(curY, margin + Math.round(34 * pxPerMm), margin + photoBox + s(18)) + s(14);
   } else {
     curY = Math.max(curY, hasPhoto ? margin + photoBox + s(8) : curY) + s(6);

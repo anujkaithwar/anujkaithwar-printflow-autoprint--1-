@@ -7,7 +7,132 @@ export type ColorMode = 'bw' | 'color';
 export type PaperSize = 'A4' | 'A3' | 'Letter' | 'Legal' | 'Photo_4x6';
 export type PaperType = 'normal' | 'gsm_80' | 'gsm_100' | 'glossy';
 export type PhotoApprovalStatus = 'not_required' | 'pending_approval' | 'approved' | 'rejected';
+export type BlankPageApprovalStatus = 'not_required' | 'pending_approval' | 'approved' | 'rejected';
+export type BlankPageFlagType = 'none' | 'all_white' | 'all_black' | 'solid_color';
 export type PrinterPropertyProfile = 'standard_bw' | 'standard_color' | 'high_photo_glossy';
+
+export interface BlankPageInspection {
+  inspectedAt: string;
+  isBlankOrSolidColor: boolean;
+  flagType: BlankPageFlagType;
+  flaggedPages: number[];
+  totalPagesScanned: number;
+  dominantColorHex?: string;
+  textCharCount?: number;
+  aiVerified?: boolean;
+  summary: string;
+}
+
+export type WebsiteTemplateId =
+  | 'modern_glass'
+  | 'classic_ledger'
+  | 'vibrant_kiosk'
+  | 'minimal_mono'
+  | 'emerald_print';
+
+export type WebsiteHeaderStyle = 'light' | 'dark' | 'brand';
+
+export type MotionGraphicsTemplateId =
+  | 'none'
+  | 'ae_kinetic_prism'
+  | 'ae_aurora_waves'
+  | 'ae_cyber_blueprint'
+  | 'ae_spotlight_reel'
+  | 'ae_minimal_flip';
+
+export type MotionIntensityLevel = 'subtle' | 'balanced' | 'dynamic';
+
+export interface ShopWebsiteTheme {
+  templateId: WebsiteTemplateId;
+  headerStyle: WebsiteHeaderStyle;
+  primaryColor: string;
+  accentColor: string;
+  surfaceColor: string;
+  bannerText?: string;
+  motionEnabled?: boolean;
+  motionTemplateId?: MotionGraphicsTemplateId;
+  motionIntensity?: MotionIntensityLevel;
+  motionParticles?: boolean;
+  motionShowInteractiveCards?: boolean;
+  motionShowcaseHeadline?: string;
+  motionShowcaseSubtext?: string;
+}
+
+export interface ShopAccessPermissions {
+  apiSettings: boolean;
+  formAutomation: boolean;
+  resumeBuilder: boolean;
+  digitalServices: boolean;
+  whatsapp: boolean;
+  analytics: boolean;
+  websiteTheme: boolean;
+  printerSettings: boolean;
+  chatSystem: boolean;
+  voiceCall: boolean;
+}
+
+export type ResumeTemplateId =
+  | 'classic'
+  | 'modern'
+  | 'compact'
+  | 'executive'
+  | 'minimal'
+  | 'creative'
+  | 'govt_biodata'
+  | 'tech_grid';
+
+export type MessageToneId = 'chime' | 'bell' | 'soft' | 'mute';
+export type ChatChannelType = 'admin_shop' | 'shop_customer';
+export type ChatSenderRole = 'super_admin' | 'shop_owner' | 'customer';
+
+export interface ChatAttachmentMeta {
+  id: string;
+  originalFilename: string;
+  storedFilename: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  channel: ChatChannelType;
+  shopId: string;
+  shopName: string;
+  deviceId?: string;
+  senderRole: ChatSenderRole;
+  senderName: string;
+  senderPhone?: string;
+  isRegisteredCustomer?: boolean;
+  text: string;
+  attachment?: ChatAttachmentMeta;
+  createdAt: string;
+  readByAdmin?: boolean;
+  readByShop?: boolean;
+  readByCustomer?: boolean;
+}
+
+export type CallSignalType = 'offer' | 'answer' | 'ice' | 'ringing' | 'hangup' | 'reject';
+
+export interface CallSignalEvent {
+  id: string;
+  callId: string;
+  channel: ChatChannelType;
+  shopId: string;
+  deviceId?: string;
+  fromRole: ChatSenderRole;
+  fromName: string;
+  fromPhone?: string;
+  isRegisteredCustomer?: boolean;
+  toRole: ChatSenderRole;
+  type: CallSignalType;
+  payload: unknown;
+  createdAt: string;
+}
+
+export interface VoiceCallSettings {
+  enabled: boolean;
+  updatedAt?: string;
+}
 export type PrintSides = 'single' | 'double';
 export type PrintOrientation = 'auto' | 'portrait' | 'landscape';
 export type JobSource = 'kiosk_qr' | 'web_upload' | 'whatsapp';
@@ -119,12 +244,75 @@ export interface CustomerProfile {
   serviceRequests?: ServiceRequestItem[];
 }
 
+export type AdPlacementType = 'top' | 'bottom' | 'post_inline' | 'form_sidebar';
+export type ManualAdType = 'banner_image' | 'custom_card' | 'html_snippet';
+
+export interface ManualAdItem {
+  id: string;
+  title: string;
+  placement: AdPlacementType;
+  adType: ManualAdType;
+  imageUrl?: string;
+  headline?: string;
+  description?: string;
+  ctaText?: string;
+  targetUrl?: string;
+  htmlCode?: string;
+  active: boolean;
+  views?: number;
+  clicks?: number;
+  createdAt?: string;
+}
+
 export interface AdSenseSettings {
   enabled: boolean;
   publisherId: string;
   topBannerSlotId: string;
   bottomBannerSlotId: string;
+  postInlineSlotId?: string;
+  formSidebarSlotId?: string;
   adFormat: 'auto' | 'horizontal' | 'rectangle';
+  manualAdsEnabled?: boolean;
+  manualAds?: ManualAdItem[];
+}
+
+export type PortalPostLanguage = 'hi' | 'en' | 'bilingual';
+
+export interface PortalPostDateItem {
+  label: string;
+  value: string;
+}
+
+export interface PortalPostLinkItem {
+  label: string;
+  url: string;
+}
+
+export interface PortalPostItem {
+  id: string;
+  shopId: string;
+  scope: 'global' | 'shop';
+  title: string;
+  titleHi?: string;
+  category: string;
+  language: PortalPostLanguage;
+  summary: string;
+  content: string;
+  highlights?: string[];
+  importantDates?: PortalPostDateItem[];
+  importantLinks?: PortalPostLinkItem[];
+  tags?: string[];
+  sourceUrl?: string;
+  linkedServiceId?: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  coverImageUrl?: string;
+  featured?: boolean;
+  published: boolean;
+  aiGenerated?: boolean;
+  createdByRole?: AdminRole;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface PrintOptions {
@@ -159,6 +347,7 @@ export interface PricingBreakdown {
 export type PrintDispatchStage =
   | 'awaiting_payment'
   | 'awaiting_admin_approval'
+  | 'awaiting_blank_approval'
   | 'waiting_for_pc'
   | 'sent_to_pc'
   | 'printing_on_network'
@@ -216,6 +405,11 @@ export interface PrintJob {
   photoApprovalStatus?: PhotoApprovalStatus;
   photoApprovedAt?: string;
   photoApprovalNote?: string;
+  blankPageCheck?: BlankPageInspection;
+  blankApprovalStatus?: BlankPageApprovalStatus;
+  blankApprovedAt?: string;
+  blankApprovalNote?: string;
+  deviceId?: string;
   printerProfile?: PrinterPropertyProfile;
   fulfillmentMode?: FulfillmentMode;
   deliveryAddress?: DeliveryAddress;
@@ -270,6 +464,9 @@ export interface PrintStatusSnapshot {
   printerProfile?: PrinterPropertyProfile;
   photoApprovalStatus?: PhotoApprovalStatus;
   photoApprovalNote?: string;
+  blankPageCheck?: BlankPageInspection;
+  blankApprovalStatus?: BlankPageApprovalStatus;
+  blankApprovalNote?: string;
   networkEndpoint?: string;
   pcAgentOnline: boolean;
   agentDeviceName: string | null;
@@ -353,6 +550,7 @@ export interface BusinessSettings {
     commissionPercent: number;
     autoPrintOnPayment: boolean;
     requirePhotoAdminApproval?: boolean;
+    requireBlankPageAdminApproval?: boolean;
     requireCustomerPhone?: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
@@ -389,6 +587,7 @@ export interface BusinessSettings {
   };
   delivery?: DeliverySettings;
   serviceAutoFee?: ServiceAutoFeeSettings;
+  websiteTheme?: ShopWebsiteTheme;
   adsense: AdSenseSettings;
 }
 
@@ -406,6 +605,7 @@ export interface ShopConfig {
   createdAt: string;
   agentKey: string;
   ownerPasswordConfigured?: boolean;
+  accessPermissions?: ShopAccessPermissions;
   settings: BusinessSettings;
   reportedPrinters?: SystemPrinterInfo[];
   registeredPrinters?: SystemPrinterInfo[];
@@ -438,6 +638,7 @@ export interface PublicConfig {
     upiQrEnabled: boolean;
     autoPrintOnPayment: boolean;
     requirePhotoAdminApproval?: boolean;
+    requireBlankPageAdminApproval?: boolean;
     requireCustomerPhone?: boolean;
     sandboxInstantPayEnabled: boolean;
     activeGateway: PaymentGatewayProvider;
@@ -469,9 +670,13 @@ export interface PublicConfig {
   formats: BusinessSettings['formats'];
   loyalty: BusinessSettings['loyalty'];
   delivery?: DeliverySettings;
+  websiteTheme?: ShopWebsiteTheme;
+  accessPermissions?: ShopAccessPermissions;
+  voiceCallEnabled?: boolean;
   adsense?: AdSenseSettings;
   announcements?: AnnouncementItem[];
   services?: DigitalServiceItem[];
+  posts?: PortalPostItem[];
   shops: PublicShopSummary[];
   platformPublic?: PlatformPublicIntegrations;
 }
@@ -864,7 +1069,20 @@ export interface AdminAnalyticsResponse {
   peakHours: PeakHourPoint[];
 }
 
-export type ServiceFieldType = 'text' | 'number' | 'tel' | 'date' | 'textarea' | 'select' | 'file';
+export type ServiceFieldType =
+  | 'text'
+  | 'number'
+  | 'tel'
+  | 'email'
+  | 'url'
+  | 'date'
+  | 'time'
+  | 'textarea'
+  | 'select'
+  | 'radio'
+  | 'checkbox'
+  | 'file'
+  | 'section';
 
 export interface ServiceFormField {
   id: string;
@@ -873,7 +1091,30 @@ export interface ServiceFormField {
   type: ServiceFieldType;
   required: boolean;
   placeholder?: string;
+  helpText?: string;
+  defaultValue?: string;
   options?: string[];
+}
+
+export type FormIntegrationPreset =
+  | 'custom_rest'
+  | 'google_sheets'
+  | 'supabase'
+  | 'firebase_rest'
+  | 'n8n_zapier'
+  | 'airtable';
+
+export interface FormIntegrationConfig {
+  saveToDatabase: boolean;
+  webhookEnabled: boolean;
+  webhookPreset: FormIntegrationPreset;
+  webhookUrl: string;
+  httpMethod: 'POST' | 'PUT' | 'PATCH';
+  authHeaderName?: string;
+  authHeaderValue?: string;
+  authHeaderConfigured?: boolean;
+  customHeadersJson?: string;
+  notifyOnPaymentUpdate?: boolean;
 }
 
 export interface DigitalServiceItem {
@@ -884,11 +1125,15 @@ export interface DigitalServiceItem {
   titleHi?: string;
   category: string;
   description: string;
-  pricingMode: 'fixed' | 'auto_plus_fee' | 'quote_later';
+  pricingMode: 'fixed' | 'auto_plus_fee' | 'quote_later' | 'free';
   basePrice: number;
   serviceFeeFlat?: number;
   serviceFeePercent?: number;
   autoFeeSourceFieldId?: string;
+  allowGuestSubmit?: boolean;
+  aiGenerated?: boolean;
+  sourceUrl?: string;
+  integrations?: FormIntegrationConfig;
   active: boolean;
   isDefault?: boolean;
   fields: ServiceFormField[];
@@ -917,6 +1162,15 @@ export interface ServiceRequestAttachment {
   uploadedAt?: string;
 }
 
+export interface ServiceIntegrationDeliveryLog {
+  id: string;
+  target: string;
+  ok: boolean;
+  statusCode: number;
+  message: string;
+  timestamp: string;
+}
+
 export interface ServiceRequestItem {
   id: string;
   requestCode: string;
@@ -927,11 +1181,14 @@ export interface ServiceRequestItem {
   shopName: string;
   customerPhone: string;
   customerName: string;
+  isGuestSubmission?: boolean;
+  sourcePostId?: string;
   formValues: Record<string, string>;
   attachments: ServiceRequestAttachment[];
   baseAmount?: number;
   serviceFeeAmount?: number;
   quotedAmount: number | null;
+  paymentWaived?: boolean;
   paymentStatus: PaymentStatus;
   paymentMethod?: PaymentMethodType;
   utrNumber?: string;
@@ -942,6 +1199,7 @@ export interface ServiceRequestItem {
   resultAttachments?: ServiceRequestAttachment[];
   linkedPrintJobId?: string;
   upiUri?: string;
+  integrationLogs?: ServiceIntegrationDeliveryLog[];
   createdAt: string;
   updatedAt: string;
 }
@@ -978,7 +1236,8 @@ export interface ResumeExperienceEntry {
 }
 
 export interface ResumeData {
-  template: 'classic' | 'modern' | 'compact';
+  template: ResumeTemplateId;
+  accentColor?: string;
   fullName: string;
   headline: string;
   email: string;
@@ -1028,6 +1287,7 @@ export interface OfflineSyncSnapshot {
   jobs: PrintJob[];
   batches: PrintBatch[];
   services: DigitalServiceItem[];
+  posts?: PortalPostItem[];
   serviceRequests: ServiceRequestItem[];
   announcements: AnnouncementItem[];
   customers: AdminCustomerSummary[];
@@ -1052,6 +1312,69 @@ export interface FormAutomationFieldMapping {
   fieldType?: 'text' | 'textarea' | 'select' | 'date' | 'number' | 'checkbox' | 'radio';
   placeholderHint?: string;
   staticValue?: string;
+  options?: string[];
+}
+
+export interface FormAutomationLearnedStep {
+  id: string;
+  order: number;
+  action: 'goto' | 'click' | 'fill' | 'select' | 'wait' | 'upload';
+  stage: 'gateway' | 'login' | 'service_nav' | 'form_fill' | 'upload' | 'submit';
+  label: string;
+  selector?: string;
+  fallbackText?: string;
+  url?: string;
+  sourceKey?: string;
+  staticValue?: string;
+  fieldType?: FormAutomationFieldMapping['fieldType'];
+}
+
+export interface FormAutomationRecordedEvent {
+  id: string;
+  timestamp: string;
+  action: 'goto' | 'click' | 'input' | 'select' | 'file';
+  pageUrl: string;
+  pageTitle?: string;
+  selector: string;
+  fallbackText?: string;
+  tagName?: string;
+  inputType?: string;
+  label?: string;
+  sampleValue?: string;
+  suggestedSourceKey?: string;
+  isSensitive?: boolean;
+}
+
+export interface InstalledBrowserInfo {
+  id: string;
+  name: string;
+  engine: 'edge' | 'chrome' | 'brave' | 'vivaldi' | 'opera' | 'chromium' | 'firefox' | 'custom';
+  executablePath: string;
+  version?: string;
+  cdpSupported: boolean;
+  isDefault?: boolean;
+  source?: 'system' | 'registry' | 'custom';
+}
+
+export interface AutomationBrowserPreference {
+  mode: 'auto' | 'browser_id' | 'custom_path';
+  browserId?: string;
+  browserName?: string;
+  executablePath?: string;
+  updatedAt?: string;
+}
+
+export interface FormAutomationLearnSession {
+  id: string;
+  templateId?: string;
+  portalName: string;
+  portalUrl: string;
+  browserId?: string;
+  browserExecutablePath?: string;
+  active: boolean;
+  startedAt: string;
+  updatedAt: string;
+  events: FormAutomationRecordedEvent[];
 }
 
 export interface FormAutomationTemplate {
@@ -1065,9 +1388,12 @@ export interface FormAutomationTemplate {
   authMode?: 'login_captcha_otp' | 'otp_only' | 'direct_form';
   portalUrl: string;
   loginUrl: string;
+  loginGatewaySelector?: string;
+  loginGatewayKeywords?: string[];
   usernameSelector: string;
   passwordSelector: string;
   captchaSelector: string;
+  autoSolveCaptcha?: boolean;
   loginSubmitSelector: string;
   otpPromptKeywords: string[];
   serviceSelectKeywords: string[];
@@ -1079,6 +1405,10 @@ export interface FormAutomationTemplate {
   selfDocTitle: string;
   selfDocBodyTemplate: string;
   fieldMappings: FormAutomationFieldMapping[];
+  learnedSteps?: FormAutomationLearnedStep[];
+  learnedVerified?: boolean;
+  lastLearnedAt?: string;
+  preferredBrowserId?: string;
   active: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1088,10 +1418,13 @@ export type FormAutomationRunStatus =
   | 'idle'
   | 'queued_for_pc'
   | 'opening_portal'
+  | 'analyzing_page'
   | 'filling_login'
+  | 'solving_captcha'
   | 'waiting_captcha'
   | 'waiting_otp'
   | 'selecting_service'
+  | 'playing_learned_steps'
   | 'filling_fields'
   | 'staging_documents'
   | 'awaiting_admin_submit_permission'
@@ -1121,6 +1454,7 @@ export interface FormAutomationScannedField {
   nameAttr?: string;
   idAttr?: string;
   placeholder?: string;
+  options?: string[];
   suggestedSourceKey: string;
 }
 
@@ -1130,9 +1464,13 @@ export interface FormAutomationInspectResult {
   pageUrl: string;
   scannedAt: string;
   fields: FormAutomationScannedField[];
+  detectedGatewaySelector?: string;
+  detectedGatewayLabel?: string;
+  detectedLoginPage?: boolean;
   detectedCaptchaSelector?: string;
   detectedSubmitSelector?: string;
   detectedFileSelectors?: string[];
+  aiSummary?: string;
 }
 
 export interface FormAutomationRun {
@@ -1141,6 +1479,9 @@ export interface FormAutomationRun {
   templateId: string;
   templateName: string;
   portalUrl: string;
+  browserId?: string;
+  browserName?: string;
+  browserExecutablePath?: string;
   serviceRequestId?: string;
   requestCode?: string;
   customerName: string;
@@ -1151,6 +1492,9 @@ export interface FormAutomationRun {
   captchaInput?: string;
   otpInput?: string;
   captchaPreviewBase64?: string;
+  autoCaptchaAttempts?: number;
+  aiSolvedCaptchaText?: string;
+  analyzedGatewayInfo?: string;
   preparedData: Record<string, string>;
   generatedDocName?: string;
   generatedDocBase64?: string;

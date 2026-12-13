@@ -86,7 +86,7 @@ export const copy = {
     adminTabs: {
       queue: 'प्रिंट कतार',
       portal: 'फ्री शॉप प्रिंट',
-      services: 'सेवाएं व सूचनाएं',
+      services: 'पोस्ट, फॉर्म व विज्ञापन',
       customers: 'शॉप ग्राहक',
       commission: 'कमीशन हिसाब',
       stats: 'आंकड़े व रिपोर्ट',
@@ -95,6 +95,7 @@ export const copy = {
       clients: 'Windows व Android ऐप',
       automation: 'फॉर्म ऑटोमेशन (Admin)',
       integrations: 'API व होस्टिंग',
+      messages: 'चैट व कॉल',
     },
     saveSettings: 'शॉप सेटिंग्स सेव करें',
     settingsSaved: 'सेटिंग्स सफलतापूर्वक सेव हो गईं।',
@@ -184,7 +185,7 @@ export const copy = {
     adminTabs: {
       queue: 'Print Queue',
       portal: 'Print Portal',
-      services: 'Services & Notices',
+      services: 'Posts, Forms & Ads',
       customers: 'Customers',
       commission: 'Commission',
       stats: 'Stats',
@@ -193,6 +194,7 @@ export const copy = {
       clients: 'Windows & Android',
       automation: 'Form Automation',
       integrations: 'API & Hosting',
+      messages: 'Messages & Calls',
     },
     saveSettings: 'Save Shop Settings',
     settingsSaved: 'Shop settings saved.',
@@ -215,6 +217,7 @@ export function getDispatchStageLabel(stage: string | undefined, lang: Language)
   const map: Record<string, { hi: string; en: string }> = {
     awaiting_payment: { hi: 'पेमेंट प्रतीक्षारत', en: 'Awaiting Payment' },
     awaiting_admin_approval: { hi: 'एडमिन फोटो अप्रूवल प्रतीक्षारत', en: 'Awaiting Admin Approval' },
+    awaiting_blank_approval: { hi: 'ब्लैंक/सॉलिड पेज अप्रूवल प्रतीक्षारत', en: 'Awaiting Blank/Solid Page Approval' },
     waiting_for_pc: { hi: 'PC / प्रिंटर को भेजा जा रहा है...', en: 'Sending to PC / Printer...' },
     sent_to_pc: { hi: 'PC पर पहुँच गया · प्रिंट हो रहा है', en: 'Sent to PC · Printing Now' },
     printing_on_network: { hi: 'नेटवर्क प्रिंटर को भेजा गया', en: 'Sent to Network Printer' },

@@ -6,11 +6,13 @@ import {
   Loader2,
   LogIn,
   Minus,
+  Palette,
   Plus,
   Printer,
   Save,
   Sparkles,
   Trash2,
+  Upload,
   UserCheck,
 } from 'lucide-react';
 import type {
@@ -21,9 +23,12 @@ import type {
   ResumeData,
   ResumeEducationEntry,
   ResumeExperienceEntry,
+  ResumeTemplateId,
   SavedResumeRecord,
 } from '../types';
 import { apiUrl } from '../utils/api';
+import { renderPdfPagesAsImages } from '../utils/documentStudioUtils';
+import { extractPlainTextFromPdf } from '../utils/pageContentAnalyzer';
 import { buildResumePrintPdfFile, renderResumePreviewUrls } from '../utils/resumeRenderer';
 
 interface ResumeBuilderProps {
@@ -92,12 +97,14 @@ export const ResumeBuilder: React.FC<ResumeBuilderProps> = ({
   onPayAndPrintResume,
 }) => {
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfImportRef = useRef<HTMLInputElement | null>(null);
   const [editingResumeId, setEditingResumeId] = useState<string | null>(null);
   const [resumeTitle, setResumeTitle] = useState<string>('My Resume');
   const [formData, setFormData] = useState<ResumeData>(() => createEmptyResume(customerProfile));
 
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   const [previewRendering, setPreviewRendering] = useState<boolean>(false);
+  const [parsingPdf, setParsingPdf] = useState<boolean>(false);
 
   const [printColorMode, setPrintColorMode] = useState<ColorMode>('bw');
   const [printCopies, setPrintCopies] = useState<number>(1);
@@ -169,6 +176,74 @@ export const ResumeBuilder: React.FC<ResumeBuilderProps> = ({
     setFormData(createEmptyResume(customerProfile));
     setStatusMsg('');
     setErrorMsg('');
+  }
+
+  async function handlePdfAutoBuild(file: File | null) {
+    if (!file) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    setParsingPdf(true);
+    try {
+      const extracted = await extractPlainTextFromPdf(file);
+      const extractedText = extracted.text || '';
+      let pageOneImageBase64 = extracted.pageOneImageBase64 || '';
+      if (!pageOneImageBase64 && extractedText.trim().length < 40) {
+        try {
+          const imgs = await renderPdfPagesAsImages(file, undefined, 1);
+          if (imgs[0]) {
+            pageOneImageBase64 = imgs[0].replace(/^data:image\/[^;]+;base64,/i, '');
+          }
+        } catch {
+          // Proceed with whatever text is available
+        }
+      }
+      const res = await fetch(apiUrl('/api/resume/parse-pdf'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name,
+          text: extractedText,
+          pageOneImageBase64,
+        }),
+      });
+      const data = (await res.json()) as {
+        aiParsed?: boolean;
+        suggestedTemplate?: ResumeTemplateId;
+        suggestedAccentColor?: string;
+        resumeData?: ResumeData;
+        error?: string;
+      };
+      if (!res.ok || !data.resumeData) {
+        setErrorMsg(data.error || 'Could not parse resume PDF.');
+        return;
+      }
+      const parsed = data.resumeData;
+      setEditingResumeId(null);
+      setResumeTitle(parsed.fullName ? `${parsed.fullName} Resume` : file.name.replace(/\.pdf$/i, ''));
+      setFormData({
+        ...createEmptyResume(customerProfile),
+        ...parsed,
+        template: data.suggestedTemplate || parsed.template || 'modern',
+        accentColor: data.suggestedAccentColor || parsed.accentColor || '#1d4ed8',
+        education:
+          parsed.education && parsed.education.length > 0
+            ? parsed.education
+            : [{ id: 'edu_1', degree: '', institution: '', year: '', score: '' }],
+        experience:
+          parsed.experience && parsed.experience.length > 0
+            ? parsed.experience
+            : [{ id: 'exp_1', role: '', organization: '', duration: '', details: '' }],
+      });
+      setStatusMsg(
+        lang === 'hi'
+          ? `PDF से नया "${data.suggestedTemplate || parsed.template}" रेज़्यूमे टेम्पलेट ऑटो-बनाया गया!`
+          : `Auto-built "${data.suggestedTemplate || parsed.template}" resume template from your PDF!`
+      );
+    } catch {
+      setErrorMsg(lang === 'hi' ? 'रेज़्यूमे PDF पढ़ने में समस्या आई।' : 'Unable to parse uploaded PDF.');
+    } finally {
+      setParsingPdf(false);
+    }
   }
 
   function handlePhotoSelected(file: File | null) {
@@ -515,41 +590,125 @@ export const ResumeBuilder: React.FC<ResumeBuilderProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Form Builder */}
         <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
-          {/* Template + Save Title */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-100">
+          {/* PDF Auto-Template Builder */}
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                <span>
+                  {lang === 'hi'
+                    ? 'पुराने Resume PDF से नया डिज़ाइन ऑटो-बनाएँ'
+                    : 'Auto-Build New Template from Resume PDF'}
+                </span>
+              </p>
+              <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                {lang === 'hi'
+                  ? 'PDF अपलोड करें — सभी जानकारी व उपयुक्त टेम्पलेट अपने-आप भर जाएंगे।'
+                  : 'Upload your existing resume PDF to auto-fill all sections and pick the matching style.'}
+              </p>
+            </div>
+            <div>
+              <input
+                ref={pdfImportRef}
+                type="file"
+                accept=".pdf,application/pdf"
+                className="hidden"
+                onChange={(e) => {
+                  void handlePdfAutoBuild(e.target.files?.[0] || null);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={parsingPdf}
+                onClick={() => pdfImportRef.current?.click()}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+              >
+                {parsingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                <span>{parsingPdf ? (lang === 'hi' ? 'पढ़ रहा है...' : 'Building...') : lang === 'hi' ? 'PDF अपलोड करें' : 'Upload Resume PDF'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 8 Templates + Accent Color + Save Title */}
+          <div className="space-y-3 pb-4 border-b border-slate-100">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                {lang === 'hi' ? 'डिज़ाइन टेम्पलेट चुनें' : 'Choose Resume Template'}
+                {lang === 'hi' ? 'डिज़ाइन टेम्पलेट चुनें (8 स्टाइल)' : 'Choose Resume Template (8 Styles)'}
               </label>
-              <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs">
-                {(['classic', 'modern', 'compact'] as const).map((tpl) => (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-100 p-1.5 rounded-xl text-xs">
+                {(
+                  [
+                    { id: 'classic', label: 'Classic' },
+                    { id: 'modern', label: 'Modern' },
+                    { id: 'compact', label: 'Compact' },
+                    { id: 'executive', label: 'Executive' },
+                    { id: 'minimal', label: 'Minimal' },
+                    { id: 'creative', label: 'Creative' },
+                    { id: 'govt_biodata', label: 'Govt Biodata' },
+                    { id: 'tech_grid', label: 'Tech Grid' },
+                  ] as Array<{ id: ResumeTemplateId; label: string }>
+                ).map((tpl) => (
                   <button
-                    key={tpl}
+                    key={tpl.id}
                     type="button"
-                    onClick={() => setFormData((p) => ({ ...p, template: tpl }))}
-                    className={`min-h-[34px] rounded-lg font-semibold capitalize cursor-pointer ${
-                      formData.template === tpl
+                    onClick={() => setFormData((p) => ({ ...p, template: tpl.id }))}
+                    className={`min-h-[34px] rounded-lg font-semibold cursor-pointer px-2 ${
+                      formData.template === tpl.id
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {tpl}
+                    {tpl.label}
                   </button>
                 ))}
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                {lang === 'hi' ? 'प्रोफाइल सेव नाम (Title)' : 'Save Name (in Profile)'}
-              </label>
-              <input
-                type="text"
-                value={resumeTitle}
-                onChange={(e) => setResumeTitle(e.target.value)}
-                placeholder="e.g. Office Job Resume"
-                className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-xs text-slate-900"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                  <Palette className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>{lang === 'hi' ? 'टेम्पलेट रंग (Accent Color)' : 'Template Color'}</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {['#1d4ed8', '#0f172a', '#047857', '#7c2d12', '#7e22ce', '#be123c', '#0284c7', '#b45309'].map(
+                    (hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setFormData((p) => ({ ...p, accentColor: hex }))}
+                        style={{ backgroundColor: hex }}
+                        className={`w-6 h-6 rounded-full border-2 cursor-pointer transition ${
+                          (formData.accentColor || '#1d4ed8') === hex
+                            ? 'border-slate-900 scale-110'
+                            : 'border-white shadow-xs'
+                        }`}
+                        title={hex}
+                      />
+                    )
+                  )}
+                  <input
+                    type="color"
+                    value={formData.accentColor || '#1d4ed8'}
+                    onChange={(e) => setFormData((p) => ({ ...p, accentColor: e.target.value }))}
+                    className="w-7 h-7 rounded cursor-pointer border border-slate-300 bg-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  {lang === 'hi' ? 'प्रोफाइल सेव नाम (Title)' : 'Save Name (in Profile)'}
+                </label>
+                <input
+                  type="text"
+                  value={resumeTitle}
+                  onChange={(e) => setResumeTitle(e.target.value)}
+                  placeholder="e.g. Office Job Resume"
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs text-slate-900"
+                />
+              </div>
             </div>
           </div>
 

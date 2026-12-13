@@ -298,6 +298,53 @@ function requireSuperAdmin(): array
     return $session;
 }
 
+function defaultShopAccessPermissionsPhp(): array
+{
+    return [
+        'apiSettings' => false,
+        'formAutomation' => false,
+        'resumeBuilder' => true,
+        'digitalServices' => true,
+        'whatsapp' => true,
+        'analytics' => true,
+        'websiteTheme' => true,
+        'printerSettings' => true,
+        'chatSystem' => true,
+        'voiceCall' => true,
+    ];
+}
+
+function sanitizeShopAccessPermissionsPhp($raw): array
+{
+    $def = defaultShopAccessPermissionsPhp();
+    if (!is_array($raw)) {
+        return $def;
+    }
+    foreach ($def as $k => $v) {
+        if (array_key_exists($k, $raw)) {
+            $def[$k] = (bool) $raw[$k];
+        }
+    }
+    return $def;
+}
+
+function getEffectiveShopPermissionsPhp(array $shop): array
+{
+    return sanitizeShopAccessPermissionsPhp($shop['accessPermissions'] ?? null);
+}
+
+function assertShopOwnerPermissionPhp(array $session, array $state, string $permKey): void
+{
+    if (($session['role'] ?? '') === 'super_admin') {
+        return;
+    }
+    $shop = resolveShop($state, (string) ($session['shopId'] ?? ''));
+    $perms = getEffectiveShopPermissionsPhp($shop);
+    if (empty($perms[$permKey])) {
+        sendJson(['error' => "Access restricted: Main Admin disabled {$permKey} permission for this shop."], 403);
+    }
+}
+
 function resolveAuthorizedShopScopePhp(array $session, array $state, string $requestedShopParam): string
 {
     $cleaned = trim($requestedShopParam);
@@ -322,6 +369,15 @@ function resolveAuthorizedShopScopePhp(array $session, array $state, string $req
     }
     $shop = resolveShop($state, $cleaned);
     return (string) $shop['id'];
+}
+
+function assertFormAutomationAccessPhp(array $state): array
+{
+    $session = requireAdmin();
+    if (($session['role'] ?? '') === 'shop_owner') {
+        assertShopOwnerPermissionPhp($session, $state, 'formAutomation');
+    }
+    return $session;
 }
 
 function defaultPlatformSettingsPhp(): array
@@ -567,40 +623,412 @@ function sanitizeServiceFieldsPhp($rawFields): array
     if (!is_array($rawFields)) {
         return [];
     }
-    $allowed = ['text', 'number', 'tel', 'date', 'textarea', 'select', 'file'];
+    $allowed = ['text', 'number', 'tel', 'email', 'url', 'date', 'time', 'textarea', 'select', 'radio', 'checkbox', 'file', 'section'];
     $out = [];
-    foreach (array_slice($rawFields, 0, 25) as $i => $f) {
+    foreach (array_slice($rawFields, 0, 40) as $i => $f) {
         if (!is_array($f)) {
             continue;
         }
-        $label = substr(trim((string) ($f['label'] ?? '')), 0, 80);
+        $label = substr(trim((string) ($f['label'] ?? '')), 0, 100);
         if ($label === '') {
             continue;
         }
         $type = in_array((string) ($f['type'] ?? ''), $allowed, true) ? (string) $f['type'] : 'text';
-        $rawId = substr(preg_replace('/[^a-z0-9_]/', '_', strtolower(trim((string) ($f['id'] ?? '')))), 0, 40);
+        $rawId = substr(preg_replace('/[^a-z0-9_]/', '_', strtolower(trim((string) ($f['id'] ?? '')))), 0, 48);
         $id = $rawId !== '' ? $rawId : ('field_' . ($i + 1));
         $row = [
             'id' => $id,
             'label' => $label,
             'type' => $type,
-            'required' => !empty($f['required']),
+            'required' => $type === 'section' ? false : !empty($f['required']),
         ];
         if (!empty($f['labelHi']) && is_string($f['labelHi'])) {
-            $row['labelHi'] = substr(trim($f['labelHi']), 0, 80);
+            $row['labelHi'] = substr(trim($f['labelHi']), 0, 100);
         }
         if (!empty($f['placeholder']) && is_string($f['placeholder'])) {
-            $row['placeholder'] = substr(trim($f['placeholder']), 0, 80);
+            $row['placeholder'] = substr(trim($f['placeholder']), 0, 100);
         }
-        if ($type === 'select' && is_array($f['options'] ?? null)) {
-            $opts = array_values(array_filter(array_map(static fn($o) => substr(trim((string) $o), 0, 60), $f['options'])));
+        if (!empty($f['helpText']) && is_string($f['helpText'])) {
+            $row['helpText'] = substr(trim($f['helpText']), 0, 160);
+        }
+        if (!empty($f['defaultValue']) && is_string($f['defaultValue'])) {
+            $row['defaultValue'] = substr(trim($f['defaultValue']), 0, 100);
+        }
+        if (in_array($type, ['select', 'radio', 'checkbox'], true) && is_array($f['options'] ?? null)) {
+            $opts = array_values(array_filter(array_map(static fn($o) => substr(trim((string) $o), 0, 80), $f['options'])));
             if (count($opts) > 0) {
-                $row['options'] = array_slice($opts, 0, 25);
+                $row['options'] = array_slice($opts, 0, 30);
             }
         }
         $out[] = $row;
     }
     return $out;
+}
+
+function sanitizeFormIntegrationsPhp($raw, ?array $existing = null): ?array
+{
+    if (!is_array($raw)) {
+        return $existing;
+    }
+    $validPresets = ['custom_rest', 'google_sheets', 'supabase', 'firebase_rest', 'n8n_zapier', 'airtable'];
+    $preset = in_array((string) ($raw['webhookPreset'] ?? ''), $validPresets, true)
+        ? (string) $raw['webhookPreset']
+        : (string) ($existing['webhookPreset'] ?? 'custom_rest');
+    $httpMethod = in_array((string) ($raw['httpMethod'] ?? ''), ['PUT', 'PATCH'], true)
+        ? (string) $raw['httpMethod']
+        : 'POST';
+    $authVal = substr(resolveSecretValue($raw['authHeaderValue'] ?? null, (string) ($existing['authHeaderValue'] ?? '')), 0, 500);
+    return [
+        'saveToDatabase' => !array_key_exists('saveToDatabase', $raw) || !empty($raw['saveToDatabase']),
+        'webhookEnabled' => !empty($raw['webhookEnabled']),
+        'webhookPreset' => $preset,
+        'webhookUrl' => substr(trim((string) ($raw['webhookUrl'] ?? $existing['webhookUrl'] ?? '')), 0, 600),
+        'httpMethod' => $httpMethod,
+        'authHeaderName' => substr(trim((string) ($raw['authHeaderName'] ?? $existing['authHeaderName'] ?? 'Authorization')), 0, 80) ?: 'Authorization',
+        'authHeaderValue' => $authVal,
+        'customHeadersJson' => substr(trim((string) ($raw['customHeadersJson'] ?? $existing['customHeadersJson'] ?? '')), 0, 1200),
+        'notifyOnPaymentUpdate' => array_key_exists('notifyOnPaymentUpdate', $raw)
+            ? !empty($raw['notifyOnPaymentUpdate'])
+            : !empty($existing['notifyOnPaymentUpdate']),
+    ];
+}
+
+function maskServiceForAdminPhp(array $svc): array
+{
+    if (empty($svc['integrations']) || !is_array($svc['integrations'])) {
+        return $svc;
+    }
+    $intg = $svc['integrations'];
+    $hasVal = !empty($intg['authHeaderValue']);
+    $intg['authHeaderConfigured'] = $hasVal;
+    $intg['authHeaderValue'] = $hasVal ? PF_SECRET_MASK : '';
+    $svc['integrations'] = $intg;
+    return $svc;
+}
+
+function maskServiceForPublicPhp(array $svc): array
+{
+    unset($svc['integrations']);
+    return $svc;
+}
+
+function sanitizeAdImageUrlPhp($raw): string
+{
+    $val = trim((string) $raw);
+    if ($val === '') {
+        return '';
+    }
+    if (preg_match('/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+\/=]+$/i', $val) && strlen($val) <= 550000) {
+        return $val;
+    }
+    if (isSafeExternalHttpUrlPhp($val)) {
+        return substr($val, 0, 600);
+    }
+    return '';
+}
+
+function sanitizeAdSenseAndManualAdsPhp($rawAd, array $current): array
+{
+    $src = is_array($rawAd) ? $rawAd : $current;
+    $pubId = substr(trim((string) ($src['publisherId'] ?? $current['publisherId'] ?? '')), 0, 32);
+    $topSlot = substr(trim((string) ($src['topBannerSlotId'] ?? $current['topBannerSlotId'] ?? '')), 0, 24);
+    $botSlot = substr(trim((string) ($src['bottomBannerSlotId'] ?? $current['bottomBannerSlotId'] ?? '')), 0, 24);
+    $postInlineSlot = substr(trim((string) ($src['postInlineSlotId'] ?? $current['postInlineSlotId'] ?? '')), 0, 24);
+    $formSidebarSlot = substr(trim((string) ($src['formSidebarSlotId'] ?? $current['formSidebarSlotId'] ?? '')), 0, 24);
+    $enabled = array_key_exists('enabled', $src) ? !empty($src['enabled']) : !empty($current['enabled']);
+    $fmt = in_array((string) ($src['adFormat'] ?? $current['adFormat'] ?? ''), ['horizontal', 'rectangle'], true)
+        ? (string) ($src['adFormat'] ?? $current['adFormat'])
+        : 'auto';
+    $manualAdsEnabled = array_key_exists('manualAdsEnabled', $src)
+        ? !empty($src['manualAdsEnabled'])
+        : !empty($current['manualAdsEnabled']);
+
+    $existingMap = [];
+    foreach ((array) ($current['manualAds'] ?? []) as $ea) {
+        if (is_array($ea) && !empty($ea['id'])) {
+            $existingMap[(string) $ea['id']] = $ea;
+        }
+    }
+    $validPlacements = ['top', 'bottom', 'post_inline', 'form_sidebar'];
+    $validAdTypes = ['banner_image', 'custom_card', 'html_snippet'];
+    $rawList = is_array($src['manualAds'] ?? null) ? $src['manualAds'] : (is_array($current['manualAds'] ?? null) ? $current['manualAds'] : []);
+    $manualAds = [];
+    foreach (array_slice($rawList, 0, 20) as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $title = substr(trim((string) ($item['title'] ?? $item['headline'] ?? '')), 0, 80);
+        if ($title === '') {
+            continue;
+        }
+        $id = substr(trim((string) ($item['id'] ?? '')), 0, 60) ?: ('ad-' . substr(uuidv4(), 0, 8));
+        $prev = $existingMap[$id] ?? null;
+        $placement = in_array((string) ($item['placement'] ?? ''), $validPlacements, true) ? (string) $item['placement'] : 'top';
+        $adType = in_array((string) ($item['adType'] ?? ''), $validAdTypes, true) ? (string) $item['adType'] : 'custom_card';
+        $imageUrl = sanitizeAdImageUrlPhp($item['imageUrl'] ?? '');
+        $targetCheck = normalizeAnnouncementLinkUrlPhp($item['targetUrl'] ?? '');
+        $htmlCode = $adType === 'html_snippet'
+            ? substr((string) preg_replace('/<script[\s\S]*?>[\s\S]*?<\/script>/i', '', (string) ($item['htmlCode'] ?? '')), 0, 4000)
+            : '';
+        $entry = [
+            'id' => $id,
+            'title' => $title,
+            'placement' => $placement,
+            'adType' => $adType,
+            'active' => ($item['active'] ?? true) !== false,
+            'views' => max(0, (int) ($prev['views'] ?? $item['views'] ?? 0)),
+            'clicks' => max(0, (int) ($prev['clicks'] ?? $item['clicks'] ?? 0)),
+            'createdAt' => (string) ($prev['createdAt'] ?? $item['createdAt'] ?? gmdate('c')),
+        ];
+        if ($imageUrl !== '') {
+            $entry['imageUrl'] = $imageUrl;
+        }
+        if (!empty($item['headline']) && is_string($item['headline'])) {
+            $entry['headline'] = substr(trim($item['headline']), 0, 120);
+        }
+        if (!empty($item['description']) && is_string($item['description'])) {
+            $entry['description'] = substr(trim($item['description']), 0, 260);
+        }
+        if (!empty($item['ctaText']) && is_string($item['ctaText'])) {
+            $entry['ctaText'] = substr(trim($item['ctaText']), 0, 40);
+        }
+        if (!empty($targetCheck['valid']) && !empty($targetCheck['value'])) {
+            $entry['targetUrl'] = $targetCheck['value'];
+        }
+        if ($htmlCode !== '') {
+            $entry['htmlCode'] = $htmlCode;
+        }
+        $manualAds[] = $entry;
+    }
+
+    return [
+        'enabled' => $enabled,
+        'publisherId' => $pubId,
+        'topBannerSlotId' => $topSlot,
+        'bottomBannerSlotId' => $botSlot,
+        'postInlineSlotId' => $postInlineSlot,
+        'formSidebarSlotId' => $formSidebarSlot,
+        'adFormat' => $fmt,
+        'manualAdsEnabled' => $manualAdsEnabled,
+        'manualAds' => $manualAds,
+    ];
+}
+
+function fetchPublicUrlReadableTextPhp(string $rawUrl): array
+{
+    $clean = trim($rawUrl);
+    if (!isSafeExternalHttpUrlPhp($clean)) {
+        return ['ok' => false, 'error' => 'Please provide a valid public http:// or https:// URL.'];
+    }
+    $resp = httpJsonRequest('GET', $clean, [
+        'User-Agent' => 'Mozilla/5.0 (compatible; PrintFlowBot/1.0)',
+        'Accept' => 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+    ]);
+    $html = (string) ($resp['raw'] ?? '');
+    if (empty($resp['ok']) || $html === '') {
+        $st = (int) ($resp['status'] ?? 0);
+        return ['ok' => false, 'error' => $st > 0 ? "Link returned HTTP {$st}. You can still describe the topic manually." : ($resp['error'] ?? 'Unable to fetch link content.')];
+    }
+    $title = '';
+    if (preg_match('/<title[^>]*>([\s\S]*?)<\/title>/i', $html, $tm)) {
+        $title = substr(trim((string) preg_replace('/\s+/', ' ', strip_tags($tm[1]))), 0, 180);
+    }
+    $cleanHtml = preg_replace('/<(script|style|noscript|svg)[\s\S]*?<\/\1>/i', ' ', $html);
+    $cleanHtml = preg_replace('/<\/(p|div|li|tr|h1|h2|h3|h4|h5|h6|br)>/i', "\n", (string) $cleanHtml);
+    $text = html_entity_decode(strip_tags((string) $cleanHtml), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = preg_replace('/[ \t]+/', ' ', $text);
+    $text = preg_replace('/\n{3,}/', "\n\n", (string) $text);
+    return ['ok' => true, 'title' => $title, 'text' => substr(trim((string) $text), 0, 14000)];
+}
+
+function dispatchServiceFormIntegrationPhp(array &$state, array $service, array &$reqItem, string $eventName): ?array
+{
+    $cfg = $service['integrations'] ?? null;
+    if (!is_array($cfg) || (empty($cfg['webhookEnabled']) && $eventName !== 'test_webhook')) {
+        return null;
+    }
+    $targetUrl = trim((string) ($cfg['webhookUrl'] ?? ''));
+    $timestamp = gmdate('c');
+    $id = uuidv4();
+    $targetName = (string) ($cfg['webhookPreset'] ?? 'custom_rest');
+    if ($targetUrl === '' || !isSafeExternalHttpUrlPhp($targetUrl)) {
+        $log = [
+            'id' => $id,
+            'target' => $targetName,
+            'ok' => false,
+            'statusCode' => 0,
+            'message' => 'Invalid or non-public Webhook / Database URL.',
+            'timestamp' => $timestamp,
+        ];
+        if ($eventName !== 'test_webhook') {
+            $logs = is_array($reqItem['integrationLogs'] ?? null) ? $reqItem['integrationLogs'] : [];
+            array_unshift($logs, $log);
+            $reqItem['integrationLogs'] = array_slice($logs, 0, 10);
+        }
+        return $log;
+    }
+
+    $headers = [
+        'Content-Type' => 'application/json',
+        'X-PrintFlow-Event' => $eventName,
+    ];
+    if ($targetName === 'supabase') {
+        $headers['Prefer'] = 'return=minimal';
+    }
+    if (!empty($cfg['customHeadersJson']) && is_string($cfg['customHeadersJson'])) {
+        $parsedHdr = json_decode($cfg['customHeadersJson'], true);
+        if (is_array($parsedHdr)) {
+            foreach ($parsedHdr as $k => $v) {
+                $ck = trim((string) $k);
+                if ($ck !== '' && is_string($v) && !preg_match('/[\r\n]/', $ck) && !preg_match('/[\r\n]/', $v)) {
+                    $headers[$ck] = $v;
+                }
+            }
+        }
+    }
+    $hName = str_replace([':', "\r", "\n"], '', trim((string) ($cfg['authHeaderName'] ?? 'Authorization')));
+    $hVal = str_replace(["\r", "\n"], '', trim((string) ($cfg['authHeaderValue'] ?? '')));
+    if ($hName !== '' && $hVal !== '') {
+        $headers[$hName] = $hVal;
+    }
+
+    $attPayload = [];
+    foreach ((array) ($reqItem['attachments'] ?? []) as $a) {
+        $attPayload[] = [
+            'fieldId' => $a['fieldId'] ?? '',
+            'fieldLabel' => $a['fieldLabel'] ?? '',
+            'originalFilename' => $a['originalFilename'] ?? '',
+            'sizeBytes' => (int) ($a['sizeBytes'] ?? 0),
+        ];
+    }
+
+    $basePayload = [
+        'event' => $eventName,
+        'app' => 'PrintFlow',
+        'timestamp' => $timestamp,
+        'requestId' => $reqItem['id'],
+        'requestCode' => $reqItem['requestCode'],
+        'serviceId' => $service['id'],
+        'serviceTitle' => $service['title'],
+        'category' => $service['category'],
+        'shopId' => $reqItem['shopId'],
+        'shopName' => $reqItem['shopName'],
+        'customerName' => $reqItem['customerName'],
+        'customerPhone' => $reqItem['customerPhone'],
+        'sourcePostId' => $reqItem['sourcePostId'] ?? null,
+        'status' => $reqItem['status'],
+        'paymentStatus' => $reqItem['paymentStatus'],
+        'paymentWaived' => !empty($reqItem['paymentWaived']),
+        'quotedAmount' => $reqItem['quotedAmount'],
+        'formValues' => $reqItem['formValues'] ?? [],
+        'attachments' => $attPayload,
+    ];
+
+    $bodyObj = ($targetName === 'airtable')
+        ? [
+            'records' => [[
+                'fields' => [
+                    'RequestCode' => $reqItem['requestCode'],
+                    'Service' => $service['title'],
+                    'CustomerName' => $reqItem['customerName'],
+                    'CustomerPhone' => $reqItem['customerPhone'],
+                    'Status' => $reqItem['status'],
+                    'PaymentStatus' => $reqItem['paymentStatus'],
+                    'QuotedAmount' => $reqItem['quotedAmount'] ?? 0,
+                    'FormDataJson' => json_encode($reqItem['formValues'] ?? [], JSON_UNESCAPED_UNICODE),
+                ],
+            ]],
+        ]
+        : $basePayload;
+
+    $httpMethod = in_array((string) ($cfg['httpMethod'] ?? ''), ['PUT', 'PATCH'], true) ? (string) $cfg['httpMethod'] : 'POST';
+    $resp = httpJsonRequest($httpMethod, $targetUrl, $headers, (string) json_encode($bodyObj, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    $status = (int) ($resp['status'] ?? 0);
+    $ok = !empty($resp['ok']);
+    $log = [
+        'id' => $id,
+        'target' => $targetName,
+        'ok' => $ok,
+        'statusCode' => $status,
+        'message' => $status > 0 ? ($ok ? "HTTP {$status} Synced" : "HTTP {$status} Error") : ($resp['error'] ?? 'Network failure'),
+        'timestamp' => $timestamp,
+    ];
+    if ($eventName !== 'test_webhook') {
+        $logs = is_array($reqItem['integrationLogs'] ?? null) ? $reqItem['integrationLogs'] : [];
+        array_unshift($logs, $log);
+        $reqItem['integrationLogs'] = array_slice($logs, 0, 10);
+    }
+    $whEntry = [
+        'id' => $id,
+        'event' => 'form_' . $eventName,
+        'target' => ($service['code'] ?? 'SVC') . " ({$targetName})",
+        'urlPreview' => substr((string) preg_replace('/([?&](token|key|secret)=)[^&]+/i', '$1****', $targetUrl), 0, 90),
+        'ok' => $ok,
+        'statusCode' => $status,
+        'message' => $log['message'],
+        'timestamp' => $timestamp,
+    ];
+    array_unshift($state['webhookLogs'], $whEntry);
+    $state['webhookLogs'] = array_slice($state['webhookLogs'], 0, 50);
+    return $log;
+}
+
+function canCustomerAccessServiceRequestPhp(array $item, array $body): array
+{
+    $token = getBearerToken();
+    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
+    if ($phoneKey !== null && normalizeTenDigitPhone((string) ($item['customerPhone'] ?? '')) === $phoneKey) {
+        return ['authorized' => true, 'phoneKey' => $phoneKey];
+    }
+    $qPhone = normalizeTenDigitPhone((string) ($body['customerPhone'] ?? $_GET['phone'] ?? ''));
+    $qCode = strtoupper(trim((string) ($body['requestCode'] ?? $_GET['code'] ?? '')));
+    if (
+        $qPhone !== ''
+        && $qCode !== ''
+        && normalizeTenDigitPhone((string) ($item['customerPhone'] ?? '')) === $qPhone
+        && strtoupper((string) ($item['requestCode'] ?? '')) === $qCode
+    ) {
+        return ['authorized' => true, 'phoneKey' => $qPhone];
+    }
+    return ['authorized' => false, 'phoneKey' => null];
+}
+
+function sanitizePortalPostDatesPhp($raw): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $out = [];
+    foreach (array_slice($raw, 0, 12) as $d) {
+        if (!is_array($d)) {
+            continue;
+        }
+        $label = substr(trim((string) ($d['label'] ?? '')), 0, 80);
+        $val = substr(trim((string) ($d['value'] ?? '')), 0, 80);
+        if ($label !== '' && $val !== '') {
+            $out[] = ['label' => $label, 'value' => $val];
+        }
+    }
+    return count($out) > 0 ? $out : null;
+}
+
+function sanitizePortalPostLinksPhp($raw): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $out = [];
+    foreach (array_slice($raw, 0, 12) as $l) {
+        if (!is_array($l)) {
+            continue;
+        }
+        $label = substr(trim((string) ($l['label'] ?? '')), 0, 80);
+        $check = normalizeAnnouncementLinkUrlPhp($l['url'] ?? '');
+        if ($label !== '' && !empty($check['valid']) && !empty($check['value'])) {
+            $out[] = ['label' => $label, 'url' => $check['value']];
+        }
+    }
+    return count($out) > 0 ? $out : null;
 }
 
 function refreshServiceRequestUpiPhp(array &$item, array $settings): void
@@ -667,6 +1095,89 @@ function syncBatchTotalsPhp(array &$state, int $batchIdx, array $settings): arra
     return $jobsOut;
 }
 
+function defaultWebsiteThemePhp(): array
+{
+    return [
+        'templateId' => 'modern_glass',
+        'headerStyle' => 'light',
+        'primaryColor' => '#2563eb',
+        'accentColor' => '#059669',
+        'surfaceColor' => '#f8fafc',
+        'bannerText' => '',
+        'motionEnabled' => true,
+        'motionTemplateId' => 'ae_kinetic_prism',
+        'motionIntensity' => 'balanced',
+        'motionParticles' => true,
+        'motionShowInteractiveCards' => true,
+        'motionShowcaseHeadline' => '',
+        'motionShowcaseSubtext' => '',
+    ];
+}
+
+function sanitizeWebsiteThemePhp($raw, ?array $fallback = null): array
+{
+    $base = $fallback ?? defaultWebsiteThemePhp();
+    if (!is_array($raw)) {
+        return $base;
+    }
+    $validTpls = ['modern_glass', 'classic_ledger', 'vibrant_kiosk', 'minimal_mono', 'emerald_print'];
+    $validHeaders = ['light', 'dark', 'brand'];
+    $validMotionTpls = ['none', 'ae_kinetic_prism', 'ae_aurora_waves', 'ae_cyber_blueprint', 'ae_spotlight_reel', 'ae_minimal_flip'];
+    $validMotionIntensity = ['subtle', 'balanced', 'dynamic'];
+    $pickHex = static fn($v, string $fb): string => (is_string($v) && preg_match('/^#[0-9a-f]{3,8}$/i', trim($v))) ? trim($v) : $fb;
+    return [
+        'templateId' => in_array((string) ($raw['templateId'] ?? ''), $validTpls, true) ? (string) $raw['templateId'] : $base['templateId'],
+        'headerStyle' => in_array((string) ($raw['headerStyle'] ?? ''), $validHeaders, true) ? (string) $raw['headerStyle'] : $base['headerStyle'],
+        'primaryColor' => $pickHex($raw['primaryColor'] ?? '', (string) $base['primaryColor']),
+        'accentColor' => $pickHex($raw['accentColor'] ?? '', (string) $base['accentColor']),
+        'surfaceColor' => $pickHex($raw['surfaceColor'] ?? '', (string) $base['surfaceColor']),
+        'bannerText' => array_key_exists('bannerText', $raw)
+            ? substr(trim((string) $raw['bannerText']), 0, 160)
+            : (string) ($base['bannerText'] ?? ''),
+        'motionEnabled' => array_key_exists('motionEnabled', $raw)
+            ? (bool) $raw['motionEnabled']
+            : (($base['motionEnabled'] ?? true) !== false),
+        'motionTemplateId' => in_array((string) ($raw['motionTemplateId'] ?? ''), $validMotionTpls, true)
+            ? (string) $raw['motionTemplateId']
+            : (string) ($base['motionTemplateId'] ?? 'ae_kinetic_prism'),
+        'motionIntensity' => in_array((string) ($raw['motionIntensity'] ?? ''), $validMotionIntensity, true)
+            ? (string) $raw['motionIntensity']
+            : (string) ($base['motionIntensity'] ?? 'balanced'),
+        'motionParticles' => array_key_exists('motionParticles', $raw)
+            ? (bool) $raw['motionParticles']
+            : (($base['motionParticles'] ?? true) !== false),
+        'motionShowInteractiveCards' => array_key_exists('motionShowInteractiveCards', $raw)
+            ? (bool) $raw['motionShowInteractiveCards']
+            : (($base['motionShowInteractiveCards'] ?? true) !== false),
+        'motionShowcaseHeadline' => array_key_exists('motionShowcaseHeadline', $raw)
+            ? substr(trim((string) $raw['motionShowcaseHeadline']), 0, 120)
+            : (string) ($base['motionShowcaseHeadline'] ?? ''),
+        'motionShowcaseSubtext' => array_key_exists('motionShowcaseSubtext', $raw)
+            ? substr(trim((string) $raw['motionShowcaseSubtext']), 0, 200)
+            : (string) ($base['motionShowcaseSubtext'] ?? ''),
+    ];
+}
+
+function sanitizeBlankPageInspectionPhp($raw): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $flagged = array_values(array_slice(array_filter(array_map('intval', (array) ($raw['flaggedPages'] ?? [])), static fn($n) => $n > 0), 0, 25));
+    $ftRaw = (string) ($raw['flagType'] ?? '');
+    $flagType = in_array($ftRaw, ['all_white', 'all_black', 'solid_color'], true) ? $ftRaw : 'none';
+    $domColor = trim((string) ($raw['dominantColorHex'] ?? ''));
+    return [
+        'checked' => !empty($raw['checked']),
+        'hasBlankOrSolidPage' => !empty($raw['hasBlankOrSolidPage']),
+        'flagType' => $flagType,
+        'flaggedPages' => $flagged,
+        'dominantColorHex' => preg_match('/^#[0-9a-f]{3,8}$/i', $domColor) ? $domColor : null,
+        'aiVerified' => !empty($raw['aiVerified']),
+        'summary' => substr(trim((string) ($raw['summary'] ?? '')), 0, 240) ?: 'Page check completed.',
+    ];
+}
+
 function defaultSettings(): array
 {
     return [
@@ -693,6 +1204,7 @@ function defaultSettings(): array
             'commissionPercent' => 0,
             'autoPrintOnPayment' => true,
             'requirePhotoAdminApproval' => true,
+            'requireBlankPageAdminApproval' => true,
             'requireCustomerPhone' => false,
             'sandboxInstantPayEnabled' => true,
             'activeGateway' => 'upi_qr',
@@ -732,7 +1244,11 @@ function defaultSettings(): array
             'publisherId' => '',
             'topBannerSlotId' => '',
             'bottomBannerSlotId' => '',
+            'postInlineSlotId' => '',
+            'formSidebarSlotId' => '',
             'adFormat' => 'auto',
+            'manualAdsEnabled' => false,
+            'manualAds' => [],
         ],
         'delivery' => [
             'enabled' => false,
@@ -747,6 +1263,7 @@ function defaultSettings(): array
             'percentFee' => 0,
             'autoApplyToNewServices' => true,
         ],
+        'websiteTheme' => defaultWebsiteThemePhp(),
     ];
 }
 
@@ -781,6 +1298,7 @@ function mergeSettings(?array $raw): array
             'commissionPercent' => min(50.0, max(0.0, round((float) ($rp['commissionPercent'] ?? 0), 2))),
             'autoPrintOnPayment' => (bool) ($rp['autoPrintOnPayment'] ?? $def['payment']['autoPrintOnPayment']),
             'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $rp) ? (bool) $rp['requirePhotoAdminApproval'] : true,
+            'requireBlankPageAdminApproval' => array_key_exists('requireBlankPageAdminApproval', $rp) ? (bool) $rp['requireBlankPageAdminApproval'] : true,
             'requireCustomerPhone' => !empty($rp['requireCustomerPhone']),
             'sandboxInstantPayEnabled' => (bool) ($rp['sandboxInstantPayEnabled'] ?? $def['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => (string) ($rp['activeGateway'] ?? $def['payment']['activeGateway']),
@@ -794,7 +1312,7 @@ function mergeSettings(?array $raw): array
         'whatsapp' => array_merge($def['whatsapp'], is_array($raw['whatsapp'] ?? null) ? $raw['whatsapp'] : []),
         'formats' => array_merge($def['formats'], is_array($raw['formats'] ?? null) ? $raw['formats'] : []),
         'loyalty' => array_merge($def['loyalty'], is_array($raw['loyalty'] ?? null) ? $raw['loyalty'] : []),
-        'adsense' => array_merge($def['adsense'], is_array($raw['adsense'] ?? null) ? $raw['adsense'] : []),
+        'adsense' => sanitizeAdSenseAndManualAdsPhp($raw['adsense'] ?? null, $def['adsense']),
         'delivery' => [
             'enabled' => !empty($rd['enabled']),
             'minPages' => max(1, min(5000, (int) ($rd['minPages'] ?? 100))),
@@ -814,6 +1332,7 @@ function mergeSettings(?array $raw): array
             'percentFee' => max(0.0, min(100.0, round((float) ($rSaf['percentFee'] ?? 0), 2))),
             'autoApplyToNewServices' => array_key_exists('autoApplyToNewServices', $rSaf) ? (bool) $rSaf['autoApplyToNewServices'] : true,
         ],
+        'websiteTheme' => sanitizeWebsiteThemePhp($raw['websiteTheme'] ?? null, defaultWebsiteThemePhp()),
     ];
 }
 
@@ -826,6 +1345,7 @@ function createDefaultShop(?array $overrides = null): array
         'createdAt' => gmdate('c'),
         'agentKey' => bin2hex(random_bytes(24)),
         'ownerAuth' => null,
+        'accessPermissions' => defaultShopAccessPermissionsPhp(),
         'settings' => mergeSettings($overrides),
     ];
 }
@@ -1362,6 +1882,7 @@ function normalizeState(array $parsed): array
             $s['createdAt'] = (string) ($s['createdAt'] ?? gmdate('c'));
             $s['agentKey'] = (string) ($s['agentKey'] ?? bin2hex(random_bytes(24)));
             $s['ownerAuth'] = is_array($s['ownerAuth'] ?? null) ? $s['ownerAuth'] : null;
+            $s['accessPermissions'] = sanitizeShopAccessPermissionsPhp($s['accessPermissions'] ?? null);
             $s['settings'] = mergeSettings(is_array($s['settings'] ?? null) ? $s['settings'] : null);
             return $s;
         }, $parsed['shops']))
@@ -1378,6 +1899,7 @@ function normalizeState(array $parsed): array
         'services' => $services,
         'serviceRequests' => is_array($parsed['serviceRequests'] ?? null) ? array_values($parsed['serviceRequests']) : [],
         'announcements' => is_array($parsed['announcements'] ?? null) ? array_values($parsed['announcements']) : [],
+        'posts' => is_array($parsed['posts'] ?? null) ? array_values($parsed['posts']) : [],
         'whatsappLogs' => is_array($parsed['whatsappLogs'] ?? null) ? array_values($parsed['whatsappLogs']) : [],
         'loyaltyAccounts' => is_array($parsed['loyaltyAccounts'] ?? null) ? $parsed['loyaltyAccounts'] : [],
         'customerAccounts' => is_array($parsed['customerAccounts'] ?? null) ? $parsed['customerAccounts'] : [],
@@ -1387,15 +1909,36 @@ function normalizeState(array $parsed): array
         'platformIntegrations' => mergePlatformIntegrationsPhp(is_array($parsed['platformIntegrations'] ?? null) ? $parsed['platformIntegrations'] : null),
         'crashLogs' => is_array($parsed['crashLogs'] ?? null) ? array_slice(array_values($parsed['crashLogs']), 0, 50) : [],
         'webhookLogs' => is_array($parsed['webhookLogs'] ?? null) ? array_slice(array_values($parsed['webhookLogs']), 0, 50) : [],
-        'formAutomationTemplates' => is_array($parsed['formAutomationTemplates'] ?? null)
-            ? array_values($parsed['formAutomationTemplates'])
-            : defaultFormAutomationTemplatesPhp(),
+        'formAutomationTemplates' => upgradeFormAutomationTemplatesPhp(
+            is_array($parsed['formAutomationTemplates'] ?? null)
+                ? array_values($parsed['formAutomationTemplates'])
+                : defaultFormAutomationTemplatesPhp(),
+            true
+        )['templates'],
         'formAutomationRuns' => is_array($parsed['formAutomationRuns'] ?? null)
             ? array_slice(array_values($parsed['formAutomationRuns']), 0, 40)
             : [],
+        'installedAutomationBrowsers' => is_array($parsed['installedAutomationBrowsers'] ?? null)
+            ? array_slice(array_values($parsed['installedAutomationBrowsers']), 0, 20)
+            : [],
+        'automationBrowserPreference' => is_array($parsed['automationBrowserPreference'] ?? null)
+            ? $parsed['automationBrowserPreference']
+            : ['mode' => 'auto'],
         'processedMutationIds' => is_array($parsed['processedMutationIds'] ?? null)
             ? array_slice(array_values($parsed['processedMutationIds']), -300)
             : [],
+        'chatMessages' => is_array($parsed['chatMessages'] ?? null)
+            ? array_slice(array_values($parsed['chatMessages']), -1000)
+            : [],
+        'callSignals' => is_array($parsed['callSignals'] ?? null)
+            ? array_slice(array_values($parsed['callSignals']), -200)
+            : [],
+        'voiceCallSettings' => is_array($parsed['voiceCallSettings'] ?? null)
+            ? [
+                'enabled' => array_key_exists('enabled', $parsed['voiceCallSettings']) ? (bool) $parsed['voiceCallSettings']['enabled'] : true,
+                'updatedAt' => (string) ($parsed['voiceCallSettings']['updatedAt'] ?? gmdate('c')),
+            ]
+            : ['enabled' => true, 'updatedAt' => gmdate('c')],
     ];
 }
 
@@ -1574,6 +2117,7 @@ function maskShopForAdmin(array $shop): array
     $ownerAuth = $shop['ownerAuth'] ?? null;
     unset($shop['ownerAuth']);
     $shop['ownerPasswordConfigured'] = is_array($ownerAuth) && !empty($ownerAuth['hash']);
+    $shop['accessPermissions'] = getEffectiveShopPermissionsPhp($shop);
     $shop['settings'] = maskSettingsForAdmin($shop['settings']);
     $shop['pcAgentOnline'] = isShopPcAgentOnlinePhp($shop);
     return $shop;
@@ -1588,6 +2132,7 @@ function buildPublicPaymentConfig(array $settings): array
         'upiQrEnabled' => array_key_exists('upiQrEnabled', $p) ? (bool) $p['upiQrEnabled'] : true,
         'autoPrintOnPayment' => (bool) $p['autoPrintOnPayment'],
         'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $p) ? (bool) $p['requirePhotoAdminApproval'] : true,
+        'requireBlankPageAdminApproval' => array_key_exists('requireBlankPageAdminApproval', $p) ? (bool) $p['requireBlankPageAdminApproval'] : true,
         'requireCustomerPhone' => !empty($p['requireCustomerPhone']),
         'sandboxInstantPayEnabled' => (bool) $p['sandboxInstantPayEnabled'],
         'activeGateway' => $p['activeGateway'] ?? 'upi_qr',
@@ -1764,7 +2309,10 @@ function sanitizeResumeDataPhp($raw): ?array
     if ($fullName === '') {
         return null;
     }
-    $tpl = in_array((string) ($raw['template'] ?? ''), ['modern', 'compact'], true) ? (string) $raw['template'] : 'classic';
+    $validResTpls = ['classic', 'modern', 'compact', 'executive', 'minimal', 'creative', 'govt_biodata', 'tech_grid'];
+    $tpl = in_array((string) ($raw['template'] ?? ''), $validResTpls, true) ? (string) $raw['template'] : 'classic';
+    $rawAccent = trim((string) ($raw['accentColor'] ?? ''));
+    $accentColor = preg_match('/^#[0-9a-f]{3,8}$/i', $rawAccent) ? $rawAccent : null;
     $rawPhoto = (string) ($raw['photoDataUrl'] ?? '');
     $photo = (str_starts_with($rawPhoto, 'data:image/') && strlen($rawPhoto) <= 750000) ? $rawPhoto : null;
     $eduOut = [];
@@ -1806,6 +2354,9 @@ function sanitizeResumeDataPhp($raw): ?array
         'languages' => substr(trim((string) ($raw['languages'] ?? '')), 0, 300),
         'certifications' => substr(trim((string) ($raw['certifications'] ?? '')), 0, 600),
     ];
+    if ($accentColor !== null) {
+        $res['accentColor'] = $accentColor;
+    }
     if (!empty($raw['linkedinOrWebsite'])) {
         $res['linkedinOrWebsite'] = substr(trim((string) $raw['linkedinOrWebsite']), 0, 160);
     }
@@ -2212,6 +2763,10 @@ function canDispatchOrPrintJobPhp(array $job): bool
 {
     $appSt = (string) ($job['photoApprovalStatus'] ?? '');
     if ($appSt === 'pending_approval' || $appSt === 'rejected') {
+        return false;
+    }
+    $blankSt = (string) ($job['blankApprovalStatus'] ?? '');
+    if ($blankSt === 'pending_approval' || $blankSt === 'rejected') {
         return false;
     }
     return (($job['paymentStatus'] ?? '') === 'paid') || (($job['paymentMethod'] ?? '') === 'cod');
@@ -2694,6 +3249,18 @@ function completeAutoPrintPhp(array &$state, int $jobIdx): void
         $job['dispatchMessage'] = (string) ($job['photoApprovalNote'] ?? 'Photo print rejected by Shop Admin');
         return;
     }
+    if (($job['blankApprovalStatus'] ?? '') === 'pending_approval') {
+        $job['printStatus'] = 'queued';
+        $job['dispatchStage'] = 'awaiting_blank_approval';
+        $job['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
+        return;
+    }
+    if (($job['blankApprovalStatus'] ?? '') === 'rejected') {
+        $job['printStatus'] = 'cancelled';
+        $job['dispatchStage'] = 'dispatch_failed';
+        $job['dispatchMessage'] = (string) ($job['blankApprovalNote'] ?? 'Blank/solid page print rejected by Shop Admin');
+        return;
+    }
     if (!canDispatchOrPrintJobPhp($job)) {
         return;
     }
@@ -2857,32 +3424,43 @@ function evaluatePrinterReadinessPhp(array $printer, bool $pcOnline = true, ?boo
 function defaultFormAutomationTemplatesPhp(): array
 {
     $now = gmdate('c');
+    $ver = 3;
     return [
         [
             'id' => 'auto-edistrict-income',
-            'name' => 'UP e-District — Income Certificate',
-            'nameHi' => 'ई-डिस्ट्रिक्ट — आय प्रमाण पत्र (Income Certificate)',
+            'presetKey' => 'edistrict_income_up',
+            'version' => $ver,
+            'name' => 'UP e-District — Income Certificate (आय प्रमाण पत्र)',
+            'nameHi' => 'UP e-District — आय प्रमाण पत्र (Income Certificate)',
             'category' => 'e-District / CSC',
+            'portalType' => 'govt_csc',
+            'authMode' => 'login_captcha_otp',
             'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
             'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
-            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'loginGatewaySelector' => 'a[href*="login" i], a:has-text("e-District Login"), a:has-text("Citizen Login")',
+            'loginGatewayKeywords' => ['e-District Login', 'CSC / e-District', 'Citizen Login', 'लॉगिन', 'Login'],
+            'usernameSelector' => 'input[name*="user" i], input[id*="user" i], input[name*="login" i]',
             'passwordSelector' => 'input[type="password"]',
-            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
-            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i], img[alt*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"], button[id*="login" i]',
             'otpPromptKeywords' => ['otp', 'one time password', 'verification code', 'ओटीपी'],
-            'serviceSelectKeywords' => ['आय प्रमाण पत्र', 'Income Certificate', 'Aay Praman'],
-            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'serviceSelectKeywords' => ['आय प्रमाण पत्र', 'Income Certificate', 'Aay Praman Patra'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"], button[id*="submit" i]',
             'portalUsername' => '',
             'portalPassword' => '',
             'portalPasswordConfigured' => false,
-            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Income Certificate)',
-            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि मेरी वार्षिक पारिवारिक आय ₹{{incomeAmount}} है तथा आवेदन में दी गई सभी जानकारी सत्य है।',
+            'selfDocTitle' => 'आय प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि मेरे परिवार की कुल वार्षिक आय ₹{{incomeAmount}} है एवं समस्त विवरण सत्य है।',
             'fieldMappings' => [
-                ['id' => 'fm-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
-                ['id' => 'fm-father', 'portalLabel' => 'Father / Husband Name / पिता/पति का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
-                ['id' => 'fm-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
-                ['id' => 'fm-address', 'portalLabel' => 'Address / पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
-                ['id' => 'fm-income', 'portalLabel' => 'Annual Income / वार्षिक आय', 'portalSelector' => 'input[name*="income" i]', 'sourceType' => 'service_field', 'sourceKey' => 'annual_income', 'language' => 'en'],
+                ['id' => 'inc-1', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i], input[id*="applicant" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'inc-2', 'portalLabel' => 'Father / Husband Name (पिता/पति का नाम)', 'portalSelector' => 'input[name*="father" i], input[id*="father" i], input[name*="husband" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'inc-3', 'portalLabel' => 'Mother Name (माता का नाम)', 'portalSelector' => 'input[name*="mother" i], input[id*="mother" i]', 'sourceType' => 'service_field', 'sourceKey' => 'mother_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'inc-4', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i], input[id*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'inc-5', 'portalLabel' => 'Annual Income (वार्षिक आय ₹)', 'portalSelector' => 'input[name*="income" i], input[id*="income" i], input[name*="aay" i]', 'sourceType' => 'service_field', 'sourceKey' => 'annual_income', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'inc-6', 'portalLabel' => 'Permanent Address / स्थाई पता', 'portalSelector' => 'textarea[name*="addr" i], textarea[id*="addr" i], input[name*="mohalla" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
+                ['id' => 'inc-7', 'portalLabel' => 'Reason (आवेदन का कारण)', 'portalSelector' => 'input[name*="reason" i], textarea[name*="reason" i]', 'sourceType' => 'service_field', 'sourceKey' => 'reason', 'language' => 'both', 'fieldType' => 'text', 'placeholderHint' => 'छात्रवृत्ति / आवश्यक कार्य हेतु'],
             ],
             'active' => true,
             'createdAt' => $now,
@@ -2890,28 +3468,38 @@ function defaultFormAutomationTemplatesPhp(): array
         ],
         [
             'id' => 'auto-edistrict-caste',
-            'name' => 'UP e-District — Caste Certificate',
-            'nameHi' => 'ई-डिस्ट्रिक्ट — जाति प्रमाण पत्र (Caste Certificate)',
+            'presetKey' => 'edistrict_caste_up',
+            'version' => $ver,
+            'name' => 'UP e-District — Caste Certificate (जाति प्रमाण पत्र)',
+            'nameHi' => 'UP e-District — जाति प्रमाण पत्र (Caste Certificate)',
             'category' => 'e-District / CSC',
+            'portalType' => 'govt_csc',
+            'authMode' => 'login_captcha_otp',
             'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
             'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
-            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'loginGatewaySelector' => 'a[href*="login" i], a:has-text("e-District Login")',
+            'loginGatewayKeywords' => ['e-District Login', 'CSC / e-District', 'Citizen Login', 'Login'],
+            'usernameSelector' => 'input[name*="user" i], input[id*="user" i]',
             'passwordSelector' => 'input[type="password"]',
-            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
             'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
-            'otpPromptKeywords' => ['otp', 'one time password', 'ओटीपी'],
-            'serviceSelectKeywords' => ['जाति प्रमाण पत्र', 'Caste Certificate', 'Jati Praman'],
-            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'verification code', 'ओटीपी'],
+            'serviceSelectKeywords' => ['जाति प्रमाण पत्र', 'Caste Certificate', 'Jati Praman Patra'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"]',
             'portalUsername' => '',
             'portalPassword' => '',
             'portalPasswordConfigured' => false,
-            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Caste Certificate)',
-            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरी जाति {{casteName}} है एवं संलग्न दस्तावेज़ पूर्णतः सत्य हैं।',
+            'selfDocTitle' => 'जाति प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरी जाति {{casteName}} है एवं समस्त विवरण सत्य है।',
             'fieldMappings' => [
-                ['id' => 'fc-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
-                ['id' => 'fc-father', 'portalLabel' => 'Father / Husband Name / पिता/पति का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
-                ['id' => 'fc-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
-                ['id' => 'fc-address', 'portalLabel' => 'Address / पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
+                ['id' => 'cas-1', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i], input[id*="applicant" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'cas-2', 'portalLabel' => 'Father / Husband Name (पिता/पति)', 'portalSelector' => 'input[name*="father" i], input[id*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'cas-3', 'portalLabel' => 'Mother Name (माता का नाम)', 'portalSelector' => 'input[name*="mother" i]', 'sourceType' => 'service_field', 'sourceKey' => 'mother_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'cas-4', 'portalLabel' => 'Caste / Sub-Caste (जाति / उपजाति)', 'portalSelector' => 'select[name*="caste" i], input[name*="caste" i], input[name*="jati" i]', 'sourceType' => 'service_field', 'sourceKey' => 'casteName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'cas-5', 'portalLabel' => 'Mobile Number / मोबाइल', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'cas-6', 'portalLabel' => 'Full Address / पता', 'portalSelector' => 'textarea[name*="addr" i], textarea[id*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
             ],
             'active' => true,
             'createdAt' => $now,
@@ -2919,34 +3507,489 @@ function defaultFormAutomationTemplatesPhp(): array
         ],
         [
             'id' => 'auto-edistrict-domicile',
-            'name' => 'UP e-District — Domicile Certificate',
-            'nameHi' => 'ई-डिस्ट्रिक्ट — निवास प्रमाण पत्र (Domicile Certificate)',
+            'presetKey' => 'edistrict_domicile_up',
+            'version' => $ver,
+            'name' => 'UP e-District — Domicile / Residence (निवास प्रमाण पत्र)',
+            'nameHi' => 'UP e-District — निवास प्रमाण पत्र (Domicile)',
             'category' => 'e-District / CSC',
+            'portalType' => 'govt_csc',
+            'authMode' => 'login_captcha_otp',
             'portalUrl' => 'https://edistrict.up.gov.in/edistrictup/',
             'loginUrl' => 'https://edistrict.up.gov.in/edistrictup/',
-            'usernameSelector' => 'input[name*="user"], input[id*="user"]',
+            'loginGatewaySelector' => 'a[href*="login" i], a:has-text("e-District Login")',
+            'loginGatewayKeywords' => ['e-District Login', 'CSC / e-District', 'Citizen Login', 'Login'],
+            'usernameSelector' => 'input[name*="user" i], input[id*="user" i]',
             'passwordSelector' => 'input[type="password"]',
-            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
             'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
-            'otpPromptKeywords' => ['otp', 'one time password', 'ओटीपी'],
-            'serviceSelectKeywords' => ['निवास प्रमाण पत्र', 'Domicile Certificate', 'Niwas Praman'],
+            'otpPromptKeywords' => ['otp', 'verification code', 'ओटीपी'],
+            'serviceSelectKeywords' => ['निवास प्रमाण पत्र', 'Domicile Certificate', 'Niwas Praman Patra'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'निवास प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, स्थाई निवासी {{address}} यह घोषणा करता/करती हूँ कि मैं उत्तर प्रदेश का/की मूल निवासी हूँ।',
+            'fieldMappings' => [
+                ['id' => 'dom-1', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i], input[id*="applicant" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'dom-2', 'portalLabel' => 'Father / Husband Name (पिता/पति)', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'dom-3', 'portalLabel' => 'Date of Birth / जन्म तिथि', 'portalSelector' => 'input[name*="dob" i], input[id*="dob" i]', 'sourceType' => 'service_field', 'sourceKey' => 'dob', 'language' => 'en', 'fieldType' => 'date'],
+                ['id' => 'dom-4', 'portalLabel' => 'Birth Place (जन्म स्थान)', 'portalSelector' => 'input[name*="birth" i]', 'sourceType' => 'service_field', 'sourceKey' => 'birthPlace', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'dom-5', 'portalLabel' => 'Mobile Number / मोबाइल', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'dom-6', 'portalLabel' => 'Permanent Address / स्थाई पता', 'portalSelector' => 'textarea[name*="addr" i], textarea[id*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-ration-nfsa',
+            'presetKey' => 'ration_card_nfsa',
+            'version' => $ver,
+            'name' => 'Ration Card — UP FCS / NFSA Portal (राशन कार्ड)',
+            'nameHi' => 'राशन कार्ड — UP FCS / NFSA आवेदन व संशोधन',
+            'category' => 'e-District / CSC',
+            'portalType' => 'govt_csc',
+            'authMode' => 'login_captcha_otp',
+            'portalUrl' => 'https://fcs.up.gov.in/',
+            'loginUrl' => 'https://fcs.up.gov.in/',
+            'loginGatewaySelector' => 'a:has-text("NFSA"), a[href*="login" i], a:has-text("Login")',
+            'loginGatewayKeywords' => ['NFSA Login', 'e-District', 'Official Login', 'Login'],
+            'usernameSelector' => 'input[name*="user" i], input[id*="user" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'ओटीपी'],
+            'serviceSelectKeywords' => ['NFSA', 'राशन कार्ड', 'Ration Card', 'नई प्रविष्टि'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
             'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
             'portalUsername' => '',
             'portalPassword' => '',
             'portalPasswordConfigured' => false,
-            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र (Self Declaration - Domicile)',
-            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, जन्मस्थान/स्थायी पता {{address}} यह घोषणा करता/करती हूँ कि मैं उपरोक्त पते का मूल निवासी हूँ।',
+            'selfDocTitle' => 'राशन कार्ड स्वप्रमाणित घोषणा पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} (मुखिया), पिता/पति {{fatherName}}, निवासी {{address}} यह घोषणा करती/करता हूँ कि मेरा परिवार राशन कार्ड पात्रता मानदंड पूर्ण करता है।',
             'fieldMappings' => [
-                ['id' => 'fd-name', 'portalLabel' => 'Applicant Name / प्रार्थी का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both'],
-                ['id' => 'fd-father', 'portalLabel' => 'Father Name / पिता का नाम', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both'],
-                ['id' => 'fd-phone', 'portalLabel' => 'Mobile Number / मोबाइल नंबर', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en'],
-                ['id' => 'fd-address', 'portalLabel' => 'Permanent Address / स्थायी पता', 'portalSelector' => 'textarea[name*="address" i], input[name*="address" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both'],
+                ['id' => 'rat-1', 'portalLabel' => 'Head of Family (मुखिया का नाम)', 'portalSelector' => 'input[name*="head" i], input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'rat-2', 'portalLabel' => 'Father / Husband Name (पिता/पति)', 'portalSelector' => 'input[name*="father" i], input[name*="husband" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'rat-3', 'portalLabel' => 'Aadhaar Number (आधार नंबर)', 'portalSelector' => 'input[name*="aadhar" i], input[name*="aadhaar" i], input[name*="uid" i]', 'sourceType' => 'service_field', 'sourceKey' => 'aadhaar_number', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'rat-4', 'portalLabel' => 'Bank Account No (खाता संख्या)', 'portalSelector' => 'input[name*="account" i], input[name*="bank" i]', 'sourceType' => 'service_field', 'sourceKey' => 'bank_account', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'rat-5', 'portalLabel' => 'IFSC Code (बैंक IFSC)', 'portalSelector' => 'input[name*="ifsc" i]', 'sourceType' => 'service_field', 'sourceKey' => 'ifsc_code', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'rat-6', 'portalLabel' => 'Full Address / पता', 'portalSelector' => 'textarea[name*="addr" i], input[name*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-ayushman-pmjay',
+            'presetKey' => 'ayushman_pmjay',
+            'version' => $ver,
+            'name' => 'Ayushman Bharat — PMJAY Card (आयुष्मान कार्ड)',
+            'nameHi' => 'आयुष्मान भारत कार्ड — PMJAY (Beneficiary / Operator)',
+            'category' => 'Central Schemes (केंद्रीय योजना)',
+            'portalType' => 'govt_central',
+            'authMode' => 'otp_only',
+            'portalUrl' => 'https://beneficiary.nha.gov.in/',
+            'loginUrl' => 'https://beneficiary.nha.gov.in/',
+            'loginGatewaySelector' => 'button:has-text("Operator"), button:has-text("Beneficiary"), input[value*="Operator"]',
+            'loginGatewayKeywords' => ['Operator', 'Beneficiary', 'Login'],
+            'usernameSelector' => 'input[name*="mobile" i], input[id*="mobile" i], input[placeholder*="Mobile" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button:has-text("Verify"), button[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'aadhaar otp', 'mobile otp', 'verify otp'],
+            'serviceSelectKeywords' => ['e-KYC', 'Search', 'Ayushman', 'PMJAY'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'button[type="submit"], button:has-text("Submit")',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'Ayushman PMJAY e-KYC Consent',
+            'selfDocBodyTemplate' => 'I {{customerName}}, S/o W/o D/o {{fatherName}}, R/o {{address}} hereby provide consent for Ayushman Bharat PMJAY card verification.',
+            'fieldMappings' => [
+                ['id' => 'ayu-1', 'portalLabel' => 'Beneficiary Name / लाभार्थी नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'ayu-2', 'portalLabel' => 'Mobile Number / मोबाइल', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'ayu-3', 'portalLabel' => 'Aadhaar / Family ID (राशन / आधार)', 'portalSelector' => 'input[name*="aadhaar" i], input[name*="family" i], input[id*="search" i]', 'sourceType' => 'service_field', 'sourceKey' => 'aadhaar_number', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'ayu-4', 'portalLabel' => 'District (जिला)', 'portalSelector' => 'select[name*="district" i], input[name*="district" i]', 'sourceType' => 'service_field', 'sourceKey' => 'district', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'ayu-5', 'portalLabel' => 'PIN Code (पिन कोड)', 'portalSelector' => 'input[name*="pin" i]', 'sourceType' => 'service_field', 'sourceKey' => 'pincode', 'language' => 'en', 'fieldType' => 'number'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-pm-kisan',
+            'presetKey' => 'pm_kisan_central',
+            'version' => $ver,
+            'name' => 'PM-KISAN — New Farmer Registration / e-KYC',
+            'nameHi' => 'पीएम किसान सम्मान निधि — नया किसान पंजीकरण',
+            'category' => 'Central Schemes (केंद्रीय योजना)',
+            'portalType' => 'govt_central',
+            'authMode' => 'direct_form',
+            'portalUrl' => 'https://pmkisan.gov.in/RegistrationFormupdated.aspx',
+            'loginUrl' => 'https://pmkisan.gov.in/RegistrationFormupdated.aspx',
+            'loginGatewaySelector' => 'a:has-text("New Farmer Registration"), a[href*="Registration" i]',
+            'loginGatewayKeywords' => ['New Farmer Registration', 'CSC Login', 'Farmer Corner'],
+            'usernameSelector' => 'input[id*="Aadhar" i], input[name*="Aadhaar" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="Captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'input[type="submit"], button[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'get otp'],
+            'serviceSelectKeywords' => ['New Farmer Registration'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[id*="Submit" i]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'PM-KISAN Farmer Self Declaration',
+            'selfDocBodyTemplate' => 'I {{customerName}} S/o {{fatherName}}, Resident of {{address}}, declare that I own cultivable agricultural land and am eligible under PM-KISAN.',
+            'fieldMappings' => [
+                ['id' => 'pmk-1', 'portalLabel' => 'Farmer Name / किसान नाम', 'portalSelector' => 'input[id*="Farmer" i], input[name*="Farmer" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pmk-2', 'portalLabel' => 'Father / Husband Name', 'portalSelector' => 'input[id*="Father" i], input[name*="Father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pmk-3', 'portalLabel' => 'Aadhaar Number (आधार)', 'portalSelector' => 'input[id*="Aadhar" i], input[name*="Aadhar" i]', 'sourceType' => 'service_field', 'sourceKey' => 'aadhaar_number', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'pmk-4', 'portalLabel' => 'Mobile Number (मोबाइल)', 'portalSelector' => 'input[id*="Mobile" i], input[name*="Mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'pmk-5', 'portalLabel' => 'Khata / Khasra No (खतौनी नं.)', 'portalSelector' => 'input[id*="Khata" i], input[name*="Khasra" i]', 'sourceType' => 'service_field', 'sourceKey' => 'khasra_number', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pmk-6', 'portalLabel' => 'Address / Village (पता / ग्राम)', 'portalSelector' => 'input[id*="Address" i], textarea[id*="Address" i], input[id*="Village" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'en', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-eshram',
+            'presetKey' => 'eshram_uan',
+            'version' => $ver,
+            'name' => 'e-Shram Card Registration (ई-श्रम कार्ड)',
+            'nameHi' => 'ई-श्रम कार्ड पंजीकरण (Unorganised Worker UAN)',
+            'category' => 'Central Schemes (केंद्रीय योजना)',
+            'portalType' => 'govt_central',
+            'authMode' => 'otp_only',
+            'portalUrl' => 'https://register.eshram.gov.in/',
+            'loginUrl' => 'https://register.eshram.gov.in/',
+            'loginGatewaySelector' => 'a:has-text("Register on eShram"), a[href*="register" i]',
+            'loginGatewayKeywords' => ['Register on eShram', 'Self Registration', 'Login'],
+            'usernameSelector' => 'input[id*="mobile" i], input[name*="mobile" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button:has-text("Send OTP"), button[type="submit"]',
+            'otpPromptKeywords' => ['enter otp', 'aadhaar otp'],
+            'serviceSelectKeywords' => ['Register', 'Self Registration'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'button[type="submit"], button:has-text("Save & Continue")',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'e-Shram Worker Self Declaration',
+            'selfDocBodyTemplate' => 'I {{customerName}}, S/o {{fatherName}}, R/o {{address}}, declare that I am an unorganised sector worker.',
+            'fieldMappings' => [
+                ['id' => 'esh-1', 'portalLabel' => 'Worker Name / श्रमिक का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'esh-2', 'portalLabel' => 'Father / Husband Name', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'esh-3', 'portalLabel' => 'Mobile Number (Aadhaar Linked)', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'esh-4', 'portalLabel' => 'Bank Account No', 'portalSelector' => 'input[name*="account" i]', 'sourceType' => 'service_field', 'sourceKey' => 'bank_account', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'esh-5', 'portalLabel' => 'IFSC Code', 'portalSelector' => 'input[name*="ifsc" i]', 'sourceType' => 'service_field', 'sourceKey' => 'ifsc_code', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'esh-6', 'portalLabel' => 'Occupation / Work (व्यवसाय)', 'portalSelector' => 'input[name*="occupation" i], input[id*="occupation" i]', 'sourceType' => 'service_field', 'sourceKey' => 'occupation', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'esh-7', 'portalLabel' => 'Current Address / पता', 'portalSelector' => 'textarea[name*="addr" i], input[name*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'en', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-pan-nsdl',
+            'presetKey' => 'pan_nsdl_protean',
+            'version' => $ver,
+            'name' => 'PAN Card — New / Correction (Protean / NSDL)',
+            'nameHi' => 'पैन कार्ड — नया / सुधार आवेदन (Form 49A)',
+            'category' => 'Banking & Tax (पैन / टैक्स)',
+            'portalType' => 'banking_tax',
+            'authMode' => 'direct_form',
+            'portalUrl' => 'https://www.onlineservices.nsdl.com/paam/endUserRegisterContact.html',
+            'loginUrl' => 'https://www.onlineservices.nsdl.com/paam/endUserRegisterContact.html',
+            'loginGatewaySelector' => 'a:has-text("Apply Online"), button:has-text("Continue")',
+            'loginGatewayKeywords' => ['Apply Online', 'Registered User', 'Continue'],
+            'usernameSelector' => 'input[name*="email" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['token', 'otp'],
+            'serviceSelectKeywords' => ['New PAN', '49A'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'PAN Form 49A Declaration (Annexure)',
+            'selfDocBodyTemplate' => 'I {{customerName}}, S/o D/o W/o {{fatherName}}, DOB {{dob}}, resident of {{address}}, declare that the details given for PAN Application Form 49A are true.',
+            'fieldMappings' => [
+                ['id' => 'pan-1', 'portalLabel' => 'First / Given Name', 'portalSelector' => 'input[name*="firstName" i], input[id*="first" i]', 'sourceType' => 'service_field', 'sourceKey' => 'first_name', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pan-2', 'portalLabel' => 'Last Name / Surname', 'portalSelector' => 'input[name*="lastName" i], input[id*="last" i], input[name*="surname" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pan-3', 'portalLabel' => 'Date of Birth (DD/MM/YYYY)', 'portalSelector' => 'input[name*="dob" i], input[id*="dob" i]', 'sourceType' => 'service_field', 'sourceKey' => 'dob', 'language' => 'en', 'fieldType' => 'date'],
+                ['id' => 'pan-4', 'portalLabel' => 'Email ID (ईमेल)', 'portalSelector' => 'input[name*="email" i], input[id*="email" i]', 'sourceType' => 'service_field', 'sourceKey' => 'email', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'pan-5', 'portalLabel' => 'Mobile Number', 'portalSelector' => 'input[name*="mobile" i], input[id*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'pan-6', 'portalLabel' => 'Father Name (पिता का नाम)', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'en', 'fieldType' => 'text'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-sarathi-dl',
+            'presetKey' => 'parivahan_sarathi_dl',
+            'version' => $ver,
+            'name' => 'Parivahan Sarathi — Learner / Driving Licence',
+            'nameHi' => 'परिवहन सारथी — लर्निंग व ड्राइविंग लाइसेंस',
+            'category' => 'Transport & Identity (परिवहन / पहचान)',
+            'portalType' => 'transport_id',
+            'authMode' => 'otp_only',
+            'portalUrl' => 'https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do',
+            'loginUrl' => 'https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do',
+            'loginGatewaySelector' => 'a:has-text("Apply for Learner"), a:has-text("Apply for Driving")',
+            'loginGatewayKeywords' => ['Apply for Learner Licence', 'Apply for Driving Licence', 'Select State'],
+            'usernameSelector' => 'input[name*="mobile" i], input[id*="mobile" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'input[type="submit"], button[type="submit"]',
+            'otpPromptKeywords' => ['otp', 'generate otp'],
+            'serviceSelectKeywords' => ['Apply for Learner Licence', 'Apply for Driving Licence'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'Form 1 — Physical Fitness Self Declaration (Sarathi)',
+            'selfDocBodyTemplate' => 'I {{customerName}}, S/o W/o D/o {{fatherName}}, DOB {{dob}}, R/o {{address}}, declare my physical fitness for Driving Licence under Motor Vehicles Act.',
+            'fieldMappings' => [
+                ['id' => 'dl-1', 'portalLabel' => 'Applicant Full Name', 'portalSelector' => 'input[name*="fname" i], input[id*="applicantName" i], input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'dl-2', 'portalLabel' => 'Father / Guardian Name', 'portalSelector' => 'input[name*="swdfname" i], input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'dl-3', 'portalLabel' => 'Date of Birth', 'portalSelector' => 'input[name*="dob" i], input[id*="dob" i]', 'sourceType' => 'service_field', 'sourceKey' => 'dob', 'language' => 'en', 'fieldType' => 'date'],
+                ['id' => 'dl-4', 'portalLabel' => 'Blood Group', 'portalSelector' => 'select[name*="blood" i], input[name*="blood" i]', 'sourceType' => 'service_field', 'sourceKey' => 'blood_group', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'dl-5', 'portalLabel' => 'Mobile Number', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'dl-6', 'portalLabel' => 'Present Address', 'portalSelector' => 'textarea[name*="pres" i], textarea[name*="addr" i], input[name*="vill" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'en', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-crs-birth-death',
+            'presetKey' => 'crs_birth_death',
+            'version' => $ver,
+            'name' => 'CRS Civil Registration — Birth / Death Form',
+            'nameHi' => 'जन्म / मृत्यु प्रमाण पत्र (CRS Portal)',
+            'category' => 'e-District / CSC',
+            'portalType' => 'govt_csc',
+            'authMode' => 'login_captcha_otp',
+            'portalUrl' => 'https://dc.crsorgi.gov.in/crs/',
+            'loginUrl' => 'https://dc.crsorgi.gov.in/crs/',
+            'loginGatewaySelector' => 'a:has-text("General Public"), a:has-text("Login"), button:has-text("Login")',
+            'loginGatewayKeywords' => ['General Public', 'Registrar Login', 'Sign In', 'Login'],
+            'usernameSelector' => 'input[name*="user" i], input[id*="login" i], input[name*="email" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp'],
+            'serviceSelectKeywords' => ['Birth', 'Death', 'Add Birth', 'जन्म'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'जन्म / मृत्यु पंजीकरण स्वप्रमाणित शपथ पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि जन्म/मृत्यु पंजीकरण हेतु प्रस्तुत विवरण एवं तिथि {{dob}} पूर्णतः सत्य है।',
+            'fieldMappings' => [
+                ['id' => 'crs-1', 'portalLabel' => 'Child / Person Name (नाम)', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'crs-2', 'portalLabel' => 'Father Name (पिता का नाम)', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'crs-3', 'portalLabel' => 'Mother Name (माता का नाम)', 'portalSelector' => 'input[name*="mother" i]', 'sourceType' => 'service_field', 'sourceKey' => 'mother_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'crs-4', 'portalLabel' => 'Date of Birth / Event Date', 'portalSelector' => 'input[name*="dob" i], input[name*="date" i]', 'sourceType' => 'service_field', 'sourceKey' => 'dob', 'language' => 'en', 'fieldType' => 'date'],
+                ['id' => 'crs-5', 'portalLabel' => 'Hospital / Place of Event', 'portalSelector' => 'input[name*="place" i], input[name*="hospital" i]', 'sourceType' => 'service_field', 'sourceKey' => 'birthPlace', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'crs-6', 'portalLabel' => 'Address / पता', 'portalSelector' => 'textarea[name*="addr" i], input[name*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-scholarship-up',
+            'presetKey' => 'scholarship_up_nsp',
+            'version' => $ver,
+            'name' => 'UP / NSP Scholarship — Student Form',
+            'nameHi' => 'छात्रवृत्ति आवेदन (UP Scholarship / NSP)',
+            'category' => 'Education & Jobs (शिक्षा / भर्ती)',
+            'portalType' => 'education_job',
+            'authMode' => 'login_captcha_otp',
+            'portalUrl' => 'https://scholarship.up.gov.in/',
+            'loginUrl' => 'https://scholarship.up.gov.in/',
+            'loginGatewaySelector' => 'a:has-text("Student"), a:has-text("Fresh Login"), a:has-text("Renewal Login")',
+            'loginGatewayKeywords' => ['Student', 'Fresh Login', 'Renewal Login', 'Login'],
+            'usernameSelector' => 'input[name*="reg" i], input[id*="txtReg" i], input[name*="user" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[id*="captcha" i], img[src*="Captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'input[type="submit"], button[type="submit"]',
+            'otpPromptKeywords' => ['otp'],
+            'serviceSelectKeywords' => ['Scholarship', 'Student', 'Postmatric', 'Prematric'],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'input[type="submit"], button[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'छात्रवृत्ति स्वप्रमाणित घोषणा पत्र',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} (संस्थान: {{instituteName}}), पिता {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरे परिवार की वार्षिक आय ₹{{incomeAmount}} है।',
+            'fieldMappings' => [
+                ['id' => 'sch-1', 'portalLabel' => 'Student Name / छात्र का नाम', 'portalSelector' => 'input[name*="name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'sch-2', 'portalLabel' => 'Father Name (पिता का नाम)', 'portalSelector' => 'input[name*="father" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'sch-3', 'portalLabel' => 'School / College Name', 'portalSelector' => 'input[name*="school" i], input[name*="inst" i], select[name*="inst" i]', 'sourceType' => 'service_field', 'sourceKey' => 'instituteName', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'sch-4', 'portalLabel' => 'Enrollment / Roll Number', 'portalSelector' => 'input[name*="roll" i], input[name*="enroll" i]', 'sourceType' => 'service_field', 'sourceKey' => 'roll_number', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'sch-5', 'portalLabel' => 'Annual Income (वार्षिक आय)', 'portalSelector' => 'input[name*="income" i]', 'sourceType' => 'service_field', 'sourceKey' => 'annual_income', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'sch-6', 'portalLabel' => 'Bank Account No', 'portalSelector' => 'input[name*="account" i]', 'sourceType' => 'service_field', 'sourceKey' => 'bank_account', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'sch-7', 'portalLabel' => 'IFSC Code', 'portalSelector' => 'input[name*="ifsc" i]', 'sourceType' => 'service_field', 'sourceKey' => 'ifsc_code', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'sch-8', 'portalLabel' => 'Mobile Number', 'portalSelector' => 'input[name*="mobile" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+            ],
+            'active' => true,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ],
+        [
+            'id' => 'auto-universal-direct',
+            'presetKey' => 'universal_direct_form',
+            'version' => $ver,
+            'name' => 'Universal Direct Form (Any Website — Auto Smart Match)',
+            'nameHi' => 'यूनिवर्सल डायरेक्ट फॉर्म (कोई भी वेबसाइट खुद भरें)',
+            'category' => 'Universal / Custom',
+            'portalType' => 'custom',
+            'authMode' => 'direct_form',
+            'portalUrl' => 'https://www.google.com',
+            'loginUrl' => 'https://www.google.com',
+            'loginGatewaySelector' => 'a[href*="login" i], button:has-text("Login"), button:has-text("Sign In")',
+            'loginGatewayKeywords' => ['Login', 'Sign In', 'लॉगिन', 'Candidate Login'],
+            'usernameSelector' => 'input[name*="user" i]',
+            'passwordSelector' => 'input[type="password"]',
+            'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+            'autoSolveCaptcha' => true,
+            'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+            'otpPromptKeywords' => ['otp'],
+            'serviceSelectKeywords' => [],
+            'selfDeclarationUploadSelector' => 'input[type="file"]',
+            'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+            'portalUsername' => '',
+            'portalPassword' => '',
+            'portalPasswordConfigured' => false,
+            'selfDocTitle' => 'स्वप्रमाणित घोषणा पत्र / Self Declaration',
+            'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि फॉर्म में दी गई सभी जानकारी मेरी जानकारी के अनुसार सत्य है।',
+            'fieldMappings' => [
+                ['id' => 'uni-1', 'portalLabel' => 'Full Name / पूरा नाम', 'portalSelector' => 'input[name*="name" i], input[id*="name" i], input[placeholder*="Name" i]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerName', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'uni-2', 'portalLabel' => 'Father / Guardian Name', 'portalSelector' => 'input[name*="father" i], input[id*="father" i], input[name*="guardian" i]', 'sourceType' => 'service_field', 'sourceKey' => 'father_name', 'language' => 'both', 'fieldType' => 'text'],
+                ['id' => 'uni-3', 'portalLabel' => 'Mobile Number', 'portalSelector' => 'input[name*="mobile" i], input[name*="phone" i], input[type="tel"]', 'sourceType' => 'customer_profile', 'sourceKey' => 'customerPhone', 'language' => 'en', 'fieldType' => 'number'],
+                ['id' => 'uni-4', 'portalLabel' => 'Email Address', 'portalSelector' => 'input[type="email"], input[name*="email" i]', 'sourceType' => 'service_field', 'sourceKey' => 'email', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'uni-5', 'portalLabel' => 'Date of Birth', 'portalSelector' => 'input[type="date"], input[name*="dob" i], input[name*="birth" i]', 'sourceType' => 'service_field', 'sourceKey' => 'dob', 'language' => 'en', 'fieldType' => 'date'],
+                ['id' => 'uni-6', 'portalLabel' => 'Aadhaar / ID Number', 'portalSelector' => 'input[name*="aadhar" i], input[name*="aadhaar" i], input[name*="id_no" i]', 'sourceType' => 'service_field', 'sourceKey' => 'aadhaar_number', 'language' => 'en', 'fieldType' => 'text'],
+                ['id' => 'uni-7', 'portalLabel' => 'Full Address / पता', 'portalSelector' => 'textarea[name*="addr" i], input[name*="addr" i]', 'sourceType' => 'service_field', 'sourceKey' => 'address', 'language' => 'both', 'fieldType' => 'textarea'],
+                ['id' => 'uni-8', 'portalLabel' => 'PIN Code', 'portalSelector' => 'input[name*="pin" i], input[name*="zip" i]', 'sourceType' => 'service_field', 'sourceKey' => 'pincode', 'language' => 'en', 'fieldType' => 'number'],
             ],
             'active' => true,
             'createdAt' => $now,
             'updatedAt' => $now,
         ],
     ];
+}
+
+function upgradeFormAutomationTemplatesPhp(array $existingList, bool $onlyAutoLegacy = false): array
+{
+    $presets = defaultFormAutomationTemplatesPhp();
+    $next = [];
+    foreach ($existingList as $t) {
+        if (!is_array($t)) {
+            continue;
+        }
+        $t['fieldMappings'] = is_array($t['fieldMappings'] ?? null) ? array_values($t['fieldMappings']) : [];
+        $next[] = $t;
+    }
+    $addedCount = 0;
+    $upgradedCount = 0;
+
+    foreach ($presets as $preset) {
+        $matchIdx = -1;
+        $pId = (string) ($preset['id'] ?? '');
+        $pKey = (string) ($preset['presetKey'] ?? '');
+        foreach ($next as $idx => $t) {
+            if (($t['id'] ?? '') === $pId || ($pKey !== '' && ($t['presetKey'] ?? '') === $pKey)) {
+                $matchIdx = $idx;
+                break;
+            }
+        }
+        if ($matchIdx < 0) {
+            if (!$onlyAutoLegacy || count($existingList) <= 4) {
+                $next[] = $preset;
+                $addedCount++;
+            }
+            continue;
+        }
+        $cur = $next[$matchIdx];
+        $curVer = (int) ($cur['version'] ?? 1);
+        $targetVer = (int) ($preset['version'] ?? 3);
+        if ($curVer < $targetVer || !$onlyAutoLegacy) {
+            $mergedMappings = is_array($cur['fieldMappings'] ?? null) ? $cur['fieldMappings'] : [];
+            foreach ($preset['fieldMappings'] as $pm) {
+                $pmId = (string) ($pm['id'] ?? '');
+                $pmSrc = (string) ($pm['sourceKey'] ?? '');
+                $foundCmIdx = -1;
+                foreach ($mergedMappings as $cIdx => $cm) {
+                    if (($cm['id'] ?? '') === $pmId || ($pmSrc !== '' && ($cm['sourceKey'] ?? '') === $pmSrc)) {
+                        $foundCmIdx = $cIdx;
+                        break;
+                    }
+                }
+                if ($foundCmIdx < 0) {
+                    $mergedMappings[] = $pm;
+                } else {
+                    $mergedMappings[$foundCmIdx]['portalSelector'] = $pm['portalSelector'];
+                    if (empty($mergedMappings[$foundCmIdx]['fieldType']) && !empty($pm['fieldType'])) {
+                        $mergedMappings[$foundCmIdx]['fieldType'] = $pm['fieldType'];
+                    }
+                    if (empty($mergedMappings[$foundCmIdx]['placeholderHint']) && !empty($pm['placeholderHint'])) {
+                        $mergedMappings[$foundCmIdx]['placeholderHint'] = $pm['placeholderHint'];
+                    }
+                }
+            }
+            $curLg = is_array($cur['loginGatewayKeywords'] ?? null) ? $cur['loginGatewayKeywords'] : [];
+            $preLg = is_array($preset['loginGatewayKeywords'] ?? null) ? $preset['loginGatewayKeywords'] : [];
+            $curSvc = is_array($cur['serviceSelectKeywords'] ?? null) ? $cur['serviceSelectKeywords'] : [];
+            $preSvc = is_array($preset['serviceSelectKeywords'] ?? null) ? $preset['serviceSelectKeywords'] : [];
+
+            $next[$matchIdx] = array_merge($cur, [
+                'presetKey' => $preset['presetKey'],
+                'version' => $targetVer,
+                'category' => $preset['category'],
+                'portalType' => $preset['portalType'],
+                'authMode' => !empty($cur['authMode']) ? $cur['authMode'] : $preset['authMode'],
+                'loginGatewaySelector' => !empty($cur['loginGatewaySelector']) ? $cur['loginGatewaySelector'] : $preset['loginGatewaySelector'],
+                'loginGatewayKeywords' => count($curLg) > 0 ? array_values(array_unique(array_merge($curLg, $preLg))) : $preLg,
+                'autoSolveCaptcha' => ($cur['autoSolveCaptcha'] ?? true) !== false,
+                'usernameSelector' => $preset['usernameSelector'],
+                'passwordSelector' => $preset['passwordSelector'],
+                'captchaSelector' => $preset['captchaSelector'],
+                'loginSubmitSelector' => $preset['loginSubmitSelector'],
+                'otpPromptKeywords' => $preset['otpPromptKeywords'],
+                'serviceSelectKeywords' => count($curSvc) > 0 ? array_values(array_unique(array_merge($curSvc, $preSvc))) : $preSvc,
+                'selfDeclarationUploadSelector' => !empty($cur['selfDeclarationUploadSelector']) ? $cur['selfDeclarationUploadSelector'] : $preset['selfDeclarationUploadSelector'],
+                'submitButtonSelector' => $preset['submitButtonSelector'],
+                'fieldMappings' => $mergedMappings,
+                'updatedAt' => gmdate('c'),
+            ]);
+            $upgradedCount++;
+        }
+    }
+
+    return ['templates' => $next, 'addedCount' => $addedCount, 'upgradedCount' => $upgradedCount];
 }
 
 function maskAutomationTemplatePhp(array $tpl): array
@@ -2972,6 +4015,9 @@ function buildAdminOfflineSnapshotPhp(array $state, string $role, string $effect
     $scopedServiceRequests = array_slice(array_values(array_filter($state['serviceRequests'] ?? [], static fn($sr) => isset($allowedIds[$sr['shopId'] ?? '']))), 0, 180);
     $scopedAnnouncements = array_values(array_filter($state['announcements'] ?? [], static function ($a) use ($role, $allowedIds) {
         return ($role === 'super_admin' && ($a['scope'] ?? '') === 'global') || isset($allowedIds[$a['shopId'] ?? '']);
+    }));
+    $scopedPosts = array_values(array_filter($state['posts'] ?? [], static function ($p) use ($role, $allowedIds) {
+        return ($role === 'super_admin' && ($p['scope'] ?? '') === 'global') || isset($allowedIds[$p['shopId'] ?? '']);
     }));
 
     $custMap = [];
@@ -3005,6 +4051,7 @@ function buildAdminOfflineSnapshotPhp(array $state, string $role, string $effect
         'services' => $scopedServices,
         'serviceRequests' => $scopedServiceRequests,
         'announcements' => $scopedAnnouncements,
+        'posts' => $scopedPosts,
         'customers' => array_slice(array_values($custMap), 0, 200),
     ];
     if ($role === 'super_admin') {
@@ -3014,21 +4061,37 @@ function buildAdminOfflineSnapshotPhp(array $state, string $role, string $effect
     return $snap;
 }
 
+function getWebBundleVersionPhp(): string
+{
+    $distIndex = BASE_DIR . '/dist/index.html';
+    $rootIndex = BASE_DIR . '/index.html';
+    $target = file_exists($distIndex) ? $distIndex : (file_exists($rootIndex) ? $rootIndex : '');
+    if ($target !== '') {
+        $mt = @filemtime($target) ?: 0;
+        $sz = @filesize($target) ?: 0;
+        $md = substr((string) (@md5_file($target) ?: ''), 0, 10);
+        return "{$mt}-{$sz}-{$md}";
+    }
+    return 'php';
+}
+
 function streamOfflineWebDistZipPhp(): void
 {
     if (!class_exists('ZipArchive')) {
         sendJson(['error' => 'PHP ZipArchive extension is not enabled.'], 501);
     }
     $distDir = BASE_DIR . '/dist';
-    if (!file_exists($distDir . '/index.html')) {
-        sendJson(['error' => 'Frontend dist/ bundle not found.'], 404);
+    $hasDist = file_exists($distDir . '/index.html');
+    $hasRootIndex = file_exists(BASE_DIR . '/index.html');
+    if (!$hasDist && !$hasRootIndex) {
+        sendJson(['error' => 'Frontend web bundle not found.'], 404);
     }
     $tmpZip = tempnam(sys_get_temp_dir(), 'pfdist_');
     $zip = new ZipArchive();
     if ($zip->open($tmpZip, ZipArchive::OVERWRITE) !== true) {
         sendJson(['error' => 'Unable to build offline ZIP.'], 500);
     }
-    $addDist = static function (string $dir, string $rel = '') use ($zip, &$addDist): void {
+    $addDirRecursive = static function (string $dir, string $rel = '') use ($zip, &$addDirRecursive): void {
         foreach (scandir($dir) ?: [] as $item) {
             if ($item === '.' || $item === '..') {
                 continue;
@@ -3036,17 +4099,37 @@ function streamOfflineWebDistZipPhp(): void
             $full = $dir . '/' . $item;
             $rp = $rel !== '' ? $rel . '/' . $item : $item;
             if (is_dir($full)) {
-                $addDist($full, $rp);
+                $addDirRecursive($full, $rp);
             } elseif (is_file($full)) {
                 $zip->addFile($full, $rp);
             }
         }
     };
-    $addDist($distDir);
+    if ($hasDist) {
+        $addDirRecursive($distDir);
+    } else {
+        $allowedRootExts = ['html', 'js', 'css', 'webmanifest', 'png', 'jpg', 'jpeg', 'svg', 'ico', 'webp', 'woff', 'woff2', 'txt'];
+        foreach (scandir(BASE_DIR) ?: [] as $item) {
+            if ($item === '.' || $item === '..' || $item[0] === '.') {
+                continue;
+            }
+            $full = BASE_DIR . '/' . $item;
+            if (is_dir($full) && $item === 'assets') {
+                $addDirRecursive($full, 'assets');
+            } elseif (is_file($full) && strtolower($item) !== 'index.php') {
+                $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
+                if (in_array($ext, $allowedRootExts, true)) {
+                    $zip->addFile($full, $item);
+                }
+            }
+        }
+    }
     $zip->close();
     $bytes = (string) file_get_contents($tmpZip);
     @unlink($tmpZip);
     header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    header('X-Web-Bundle-Version: ' . getWebBundleVersionPhp());
     header('Content-Type: application/zip');
     header('Content-Length: ' . strlen($bytes));
     echo $bytes;
@@ -3209,17 +4292,41 @@ if ($route === '/api/public/config' && $method === 'GET') {
             'publisherId' => (string) ($s['adsense']['publisherId'] ?? ''),
             'topBannerSlotId' => (string) ($s['adsense']['topBannerSlotId'] ?? ''),
             'bottomBannerSlotId' => (string) ($s['adsense']['bottomBannerSlotId'] ?? ''),
+            'postInlineSlotId' => (string) ($s['adsense']['postInlineSlotId'] ?? ''),
+            'formSidebarSlotId' => (string) ($s['adsense']['formSidebarSlotId'] ?? ''),
             'adFormat' => (string) ($s['adsense']['adFormat'] ?? 'auto'),
+            'manualAdsEnabled' => !empty($s['adsense']['manualAdsEnabled']),
+            'manualAds' => !empty($s['adsense']['manualAdsEnabled'])
+                ? array_values(array_filter((array) ($s['adsense']['manualAds'] ?? []), static fn($a) => !empty($a['active'])))
+                : [],
         ],
         'delivery' => $s['delivery'] ?? defaultSettings()['delivery'],
+        'websiteTheme' => $s['websiteTheme'] ?? defaultWebsiteThemePhp(),
+        'accessPermissions' => getEffectiveShopPermissionsPhp($shop),
+        'voiceCallEnabled' => ($state['voiceCallSettings']['enabled'] ?? true) !== false,
         'announcements' => array_values(array_filter(
             is_array($state['announcements'] ?? null) ? $state['announcements'] : [],
             static fn($a) => !empty($a['active']) && (($a['scope'] ?? '') === 'global' || ($a['shopId'] ?? '') === $shop['id'])
         )),
-        'services' => array_values(array_filter(
+        'posts' => (static function () use ($state, $shop): array {
+            $filtered = array_values(array_filter(
+                is_array($state['posts'] ?? null) ? $state['posts'] : [],
+                static fn($p) => !empty($p['published']) && (($p['scope'] ?? '') === 'global' || ($p['shopId'] ?? '') === $shop['id'])
+            ));
+            usort($filtered, static function ($a, $b) {
+                $fa = !empty($a['featured']) ? 1 : 0;
+                $fb = !empty($b['featured']) ? 1 : 0;
+                if ($fb !== $fa) {
+                    return $fb - $fa;
+                }
+                return strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? ''));
+            });
+            return $filtered;
+        })(),
+        'services' => array_values(array_map('maskServiceForPublicPhp', array_filter(
             is_array($state['services'] ?? null) ? $state['services'] : [],
             static fn($sv) => !empty($sv['active']) && ($sv['shopId'] ?? '') === $shop['id']
-        )),
+        ))),
         'shops' => $publicShops,
         'platformPublic' => buildPublicPlatformIntegrationsPhp($state['platformIntegrations'] ?? defaultPlatformIntegrationsPhp()),
     ]);
@@ -3630,6 +4737,14 @@ if ($route === '/api/jobs' && $method === 'POST') {
     $needsPhotoApproval = isPhotoPrintApprovalNeededPhp($options, $settings, $jobMime, $ext);
     $printerProfile = resolvePrinterProfilePhp($options, $jobMime, $ext);
 
+    $rawBlankJson = $_POST['blankPageCheckJson'] ?? null;
+    $parsedBlank = is_string($rawBlankJson) ? sanitizeBlankPageInspectionPhp(json_decode($rawBlankJson, true)) : null;
+    $requireBlankApproval = array_key_exists('requireBlankPageAdminApproval', $settings['payment'] ?? [])
+        ? (bool) $settings['payment']['requireBlankPageAdminApproval']
+        : true;
+    $needsBlankApproval = $requireBlankApproval && $parsedBlank !== null && !empty($parsedBlank['hasBlankOrSolidPage']);
+    $clientDeviceId = substr(trim((string) ($_POST['deviceId'] ?? ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? ''))), 0, 80);
+
     $id = uuidv4();
     $code = 'PF-' . random_int(1000, 9999);
     $pin = (string) random_int(100000, 999999);
@@ -3662,11 +4777,18 @@ if ($route === '/api/jobs' && $method === 'POST') {
         'assignedPrinter' => pickAssignedPrinter($options, $settings, $jobMime, $ext),
         'printerProfile' => $printerProfile,
         'photoApprovalStatus' => $needsPhotoApproval ? 'pending_approval' : 'not_required',
+        'blankApprovalStatus' => $needsBlankApproval ? 'pending_approval' : 'not_required',
         'createdAt' => gmdate('c'),
         'notes' => substr(trim((string) ($_POST['notes'] ?? '')), 0, 200),
         'loyaltyPointsEarned' => computeJobLoyaltyPoints($printablePages, $copies, (float) $pricing['totalAmount'], $settings['loyalty']),
         'loyaltyAwarded' => false,
     ];
+    if ($clientDeviceId !== '') {
+        $job['deviceId'] = $clientDeviceId;
+    }
+    if ($parsedBlank !== null) {
+        $job['blankPageCheck'] = $parsedBlank;
+    }
 
     array_unshift($state['jobs'], $job);
     linkCustomerPhoneToShopPhp($state, $rawCustomerPhone, (string) $shop['id']);
@@ -3869,6 +4991,18 @@ if (preg_match('#^/api/jobs/([^/]+)/replace-file$#', $route, $m) && $method === 
     $state['jobs'][$jobIdx]['photoApprovalStatus'] = isPhotoPrintApprovalNeededPhp($opts, $settings, $jMime, $ext)
         ? 'pending_approval'
         : 'not_required';
+    $rawRepBlank = $_POST['blankPageCheckJson'] ?? null;
+    $repBlank = is_string($rawRepBlank) ? sanitizeBlankPageInspectionPhp(json_decode($rawRepBlank, true)) : null;
+    $reqRepBlank = array_key_exists('requireBlankPageAdminApproval', $settings['payment'] ?? [])
+        ? (bool) $settings['payment']['requireBlankPageAdminApproval']
+        : true;
+    $needsRepBlank = $reqRepBlank && $repBlank !== null && !empty($repBlank['hasBlankOrSolidPage']);
+    if ($repBlank !== null) {
+        $state['jobs'][$jobIdx]['blankPageCheck'] = $repBlank;
+    } else {
+        unset($state['jobs'][$jobIdx]['blankPageCheck']);
+    }
+    $state['jobs'][$jobIdx]['blankApprovalStatus'] = $needsRepBlank ? 'pending_approval' : 'not_required';
     $state['jobs'][$jobIdx]['loyaltyPointsEarned'] = computeJobLoyaltyPoints($printablePages, (int) $opts['copies'], (float) $pricing['totalAmount'], $settings['loyalty']);
     $bId = (string) ($state['jobs'][$jobIdx]['batchId'] ?? '');
     if ($bId !== '') {
@@ -4024,6 +5158,14 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
     if (!is_array($perOpts)) {
         $perOpts = [];
     }
+    $perBlanks = json_decode((string) ($_POST['blankChecksJson'] ?? '[]'), true);
+    if (!is_array($perBlanks)) {
+        $perBlanks = [];
+    }
+    $batchDeviceId = substr(trim((string) ($_POST['deviceId'] ?? ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? ''))), 0, 80);
+    $requireBatchBlank = array_key_exists('requireBlankPageAdminApproval', $settings['payment'] ?? [])
+        ? (bool) $settings['payment']['requireBlankPageAdminApproval']
+        : true;
     $allowedPapers = ['A4', 'A3', 'Letter', 'Legal', 'Photo_4x6'];
     for ($i = 0; $i < $count; $i++) {
         $origName = basename((string) $names[$i]);
@@ -4059,6 +5201,8 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
         $pricing = computePricing($printable, $opts, $settings, 'pickup');
         $needsPhotoApproval = isPhotoPrintApprovalNeededPhp($opts, $settings, $mime, $ext);
         $printerProfile = resolvePrinterProfilePhp($opts, $mime, $ext);
+        $bCheck = sanitizeBlankPageInspectionPhp($perBlanks[$i] ?? null);
+        $needsBlankItem = $requireBatchBlank && $bCheck !== null && !empty($bCheck['hasBlankOrSolidPage']);
         $id = uuidv4();
         $code = 'PF-' . random_int(1000, 9999);
         $job = [
@@ -4085,6 +5229,7 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
             'assignedPrinter' => pickAssignedPrinter($opts, $settings, $mime, $ext),
             'printerProfile' => $printerProfile,
             'photoApprovalStatus' => $needsPhotoApproval ? 'pending_approval' : 'not_required',
+            'blankApprovalStatus' => $needsBlankItem ? 'pending_approval' : 'not_required',
             'createdAt' => gmdate('c'),
             'notes' => "Batch {$batchCode} ({$origName})",
             'batchId' => $batchId,
@@ -4092,6 +5237,12 @@ if ($route === '/api/jobs/batch' && $method === 'POST') {
             'loyaltyPointsEarned' => computeJobLoyaltyPoints($printable, $copies, (float) $pricing['totalAmount'], $settings['loyalty']),
             'loyaltyAwarded' => false,
         ];
+        if ($batchDeviceId !== '') {
+            $job['deviceId'] = $batchDeviceId;
+        }
+        if ($bCheck !== null) {
+            $job['blankPageCheck'] = $bCheck;
+        }
         array_unshift($state['jobs'], $job);
         $state['batches'][$batchIdx]['jobIds'][] = $id;
     }
@@ -4225,9 +5376,12 @@ if (preg_match('#^/api/batches/([^/]+)/pay$#', $route, $m) && $method === 'POST'
                 if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
                     $state['jobs'][$jIdx]['dispatchMessage'] = 'COD Placed · Waiting for Shop Admin Photo Approval before printing';
+                } elseif (($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_blank_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
                 }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'COD Batch placed');
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
             }
@@ -4253,10 +5407,13 @@ if (preg_match('#^/api/batches/([^/]+)/pay$#', $route, $m) && $method === 'POST'
                 if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
                     $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+                } elseif (($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_blank_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
                 }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Batch paid & queued');
                 applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
             }
@@ -4327,10 +5484,13 @@ if (preg_match('#^/api/batches/([^/]+)/pay-loyalty$#', $route, $m) && $method ==
             if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                 $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
                 $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+            } elseif (($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+                $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_blank_approval';
+                $state['jobs'][$jIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
             }
             ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Paid via Loyalty Points');
             applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-            if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+            if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
                 completeAutoPrintPhp($state, $jIdx);
             }
             $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
@@ -4379,10 +5539,13 @@ if (preg_match('#^/api/batches/([^/]+)/gateway/(checkout|verify)$#', $route, $m)
                 if (($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
                     $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_admin_approval';
                     $state['jobs'][$jIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+                } elseif (($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+                    $state['jobs'][$jIdx]['dispatchStage'] = 'awaiting_blank_approval';
+                    $state['jobs'][$jIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
                 }
                 ensureDeliveryOrderInitializedPhp($state['jobs'][$jIdx], $shop, 'Verified & queued');
                 applyJobCommissionPhp($state['jobs'][$jIdx], $shop);
-                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+                if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
                     completeAutoPrintPhp($state, $jIdx);
                 }
                 $jobsOut[] = sanitizeJobForPublic($state['jobs'][$jIdx]);
@@ -4609,9 +5772,12 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
         if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
             $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
             $state['jobs'][$jobIdx]['dispatchMessage'] = 'COD Placed · Waiting for Shop Admin Photo Approval before printing';
+        } elseif (($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_blank_approval';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
         }
         ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Cash on Delivery (COD) order placed');
-        if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+        if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
             completeAutoPrintPhp($state, $jobIdx);
         }
         saveState($pdo, $state);
@@ -4635,10 +5801,13 @@ if (preg_match('#^/api/jobs/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
     if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
         $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    } elseif (($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_blank_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
     }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Order paid & queued for printing');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -4718,10 +5887,13 @@ if (preg_match('#^/api/jobs/([^/]+)/pay-loyalty$#', $route, $m) && $method === '
     if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
         $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    } elseif (($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_blank_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
     }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Paid via Loyalty Points & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -5003,10 +6175,13 @@ if (preg_match('#^/api/jobs/([^/]+)/gateway/verify$#', $route, $m) && $method ==
     if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
         $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    } elseif (($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_blank_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
     }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Payment verified & queued for delivery');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -5144,7 +6319,7 @@ if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET'
     } elseif ($paymentStatus !== 'paid' && ($job['paymentMethod'] ?? '') !== 'cod') {
         $statusLabel = 'Pending';
         $progressPercent = 15;
-    } elseif (($job['photoApprovalStatus'] ?? '') === 'pending_approval') {
+    } elseif (($job['photoApprovalStatus'] ?? '') === 'pending_approval' || ($job['blankApprovalStatus'] ?? '') === 'pending_approval') {
         $statusLabel = 'Pending';
         $progressPercent = 45;
     } elseif ($dispatchStage === 'sent_to_pc' || $dispatchStage === 'printing_on_network') {
@@ -5175,6 +6350,9 @@ if (preg_match('#^/api/print-status/([^/]+)$#', $route, $m) && $method === 'GET'
         'printerProfile' => $job['printerProfile'] ?? resolvePrinterProfilePhp($job['options'] ?? [], (string) ($job['mimeType'] ?? ''), (string) ($job['fileExtension'] ?? '')),
         'photoApprovalStatus' => $job['photoApprovalStatus'] ?? 'not_required',
         'photoApprovalNote' => $job['photoApprovalNote'] ?? null,
+        'blankApprovalStatus' => $job['blankApprovalStatus'] ?? 'not_required',
+        'blankApprovalNote' => $job['blankApprovalNote'] ?? null,
+        'blankPageCheck' => $job['blankPageCheck'] ?? null,
         'networkEndpoint' => $job['networkEndpoint'] ?? null,
         'pcAgentOnline' => $pcAgentOnline,
         'agentDeviceName' => $shop['agentDeviceName'] ?? null,
@@ -5222,10 +6400,13 @@ if ($route === '/api/webhook/payment' && $method === 'POST') {
     if (($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
         $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_admin_approval';
         $state['jobs'][$jobIdx]['dispatchMessage'] = 'Payment Verified · Waiting for Shop Admin Photo Approval before printing';
+    } elseif (($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_blank_approval';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = 'AI Blank/Solid Page Alert · Waiting for Shop Admin approval before printing';
     }
     ensureDeliveryOrderInitializedPhp($state['jobs'][$jobIdx], $shop, 'Webhook payment confirmed & queued');
     applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
-    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval') {
+    if (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval') {
         completeAutoPrintPhp($state, $jobIdx);
     }
     saveState($pdo, $state);
@@ -5464,7 +6645,12 @@ if ($route === '/api/agent/heartbeat' && $method === 'POST') {
         }
     }
     saveState($pdo, $state);
-    sendJson(['ok' => true, 'shopId' => $shop['id'], 'agentLastSeenAt' => $now]);
+    sendJson([
+        'ok' => true,
+        'shopId' => $shop['id'],
+        'agentLastSeenAt' => $now,
+        'webBundleVersion' => getWebBundleVersionPhp(),
+    ]);
 }
 
 if ($route === '/api/agent/pending' && $method === 'GET') {
@@ -5537,6 +6723,7 @@ if ($route === '/api/agent/pending' && $method === 'GET') {
         'jobs' => $pending,
         'recentPaidJobs' => array_slice($paidRows, 0, 15),
         'pcName' => $shop['agentDeviceName'] ?? null,
+        'webBundleVersion' => getWebBundleVersionPhp(),
     ]);
 }
 
@@ -5696,6 +6883,10 @@ if ($route === '/api/agent/printers' && $method === 'POST') {
             if ($pcName !== '') {
                 $state['shops'][$sIdx]['agentDeviceName'] = $pcName;
             }
+            if ($sIdx === 0 && is_array($body['browsers'] ?? null)) {
+                $state['installedAutomationBrowsers'] = array_slice(array_values($body['browsers']), 0, 20);
+                $state['pendingBrowserScan'] = false;
+            }
             break;
         }
     }
@@ -5734,6 +6925,22 @@ if ($route === '/api/agent/offline-sync' && $method === 'POST') {
     sendJson(processOfflineMutationsPhp($pdo, $state, $muts, $sessionLike));
 }
 
+if ($route === '/api/agent/automation/browsers' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Browser inventory sync restricted to Main Admin primary PC.'], 403);
+    }
+    $body = getJsonBody();
+    $browsers = is_array($body['browsers'] ?? null) ? array_slice(array_values($body['browsers']), 0, 20) : [];
+    $state['installedAutomationBrowsers'] = $browsers;
+    $state['pendingBrowserScan'] = false;
+    if (is_array($body['preferredBrowser'] ?? null)) {
+        $state['automationBrowserPreference'] = $body['preferredBrowser'];
+    }
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'count' => count($browsers), 'browsers' => $browsers, 'preferredBrowser' => $state['automationBrowserPreference']]);
+}
+
 if ($route === '/api/agent/automation/pending' && $method === 'GET') {
     $shop = verifyShopAgentKeyPhp($state);
     if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
@@ -5754,7 +6961,139 @@ if ($route === '/api/agent/automation/pending' && $method === 'GET') {
         }
     }
     $inspectReq = $state['formAutomationInspectRequest'] ?? null;
-    sendJson(['runs' => $activeRuns, 'inspectRequest' => $inspectReq, 'serverTime' => gmdate('c')]);
+    $learnSess = $state['formAutomationLearnSession'] ?? null;
+    $scanNow = !empty($state['pendingBrowserScan']);
+    if ($scanNow) {
+        $state['pendingBrowserScan'] = false;
+        saveState($pdo, $state);
+    }
+    sendJson([
+        'runs' => $activeRuns,
+        'inspectRequest' => $inspectReq,
+        'preferredBrowser' => $state['automationBrowserPreference'] ?? ['mode' => 'auto'],
+        'installedBrowsers' => $state['installedAutomationBrowsers'] ?? [],
+        'scanBrowsersNow' => $scanNow,
+        'learnSession' => (!empty($learnSess['active'])) ? [
+            'id' => (string) ($learnSess['id'] ?? ''),
+            'templateId' => $learnSess['templateId'] ?? null,
+            'portalName' => (string) ($learnSess['portalName'] ?? ''),
+            'portalUrl' => (string) ($learnSess['portalUrl'] ?? ''),
+            'browserId' => $learnSess['browserId'] ?? null,
+            'browserExecutablePath' => $learnSess['browserExecutablePath'] ?? null,
+            'startedAt' => (string) ($learnSess['startedAt'] ?? ''),
+        ] : null,
+        'serverTime' => gmdate('c'),
+    ]);
+}
+
+if ($route === '/api/agent/automation/solve-captcha' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'CAPTCHA AI solver restricted to Main Admin primary PC.'], 403);
+    }
+    $body = getJsonBody();
+    $rawB64 = trim((string) ($body['imageBase64'] ?? ''));
+    $cleanedB64 = preg_replace('#^data:image/[^;]+;base64,#i', '', $rawB64);
+    if ($cleanedB64 === '' || strlen($cleanedB64) < 40) {
+        sendJson(['solved' => false, 'error' => 'Valid CAPTCHA image base64 is required.'], 400);
+    }
+    $gemKey = trim((string) (getenv('GEMINI_API_KEY') ?: ''));
+    if ($gemKey === '') {
+        sendJson(['solved' => false, 'error' => 'GEMINI_API_KEY not configured on server — switching to manual Main Admin CAPTCHA prompt.']);
+    }
+    $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=' . rawurlencode($gemKey));
+    $payload = json_encode([
+        'contents' => [[
+            'parts' => [
+                ['inlineData' => ['mimeType' => 'image/png', 'data' => $cleanedB64]],
+                ['text' => 'Read the distorted CAPTCHA code in this image accurately. Preserve case. If it is simple arithmetic math like "7 + 5 =", return ONLY the computed number. Respond strictly with JSON {"text":"...","isMath":false,"confidence":0.9}.'],
+            ],
+        ]],
+        'generationConfig' => ['responseMimeType' => 'application/json'],
+    ]);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20]);
+    $rawResp = curl_exec($ch);
+    curl_close($ch);
+    $dec = is_string($rawResp) ? json_decode($rawResp, true) : null;
+    $txtJson = (string) ($dec['candidates'][0]['content']['parts'][0]['text'] ?? '{}');
+    $parsed = json_decode($txtJson, true);
+    $answer = substr(preg_replace('/\s+/', '', (string) ($parsed['text'] ?? '')), 0, 24);
+    sendJson(['ok' => $answer !== '', 'solved' => $answer !== '', 'text' => $answer, 'isMath' => !empty($parsed['isMath']), 'confidence' => (float) ($parsed['confidence'] ?? 0.7)]);
+}
+
+if ($route === '/api/agent/automation/ai-analyze-page' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Page analyzer restricted to Main Admin primary PC.'], 403);
+    }
+    $body = getJsonBody();
+    $hasPass = !empty($body['hasPasswordInput']);
+    $hasOtp = !empty($body['hasOtpInput']);
+    $fieldCount = (int) ($body['fieldCount'] ?? 0);
+    $cands = is_array($body['clickableCandidates'] ?? null) ? array_slice($body['clickableCandidates'], 0, 50) : [];
+    if ($hasOtp && !$hasPass) {
+        sendJson(['ok' => true, 'pageKind' => 'otp_page', 'recommendedAction' => 'wait_otp', 'recommendedSelector' => '', 'recommendedText' => '', 'reason' => 'OTP verification input detected.']);
+    }
+    if ($hasPass) {
+        sendJson(['ok' => true, 'pageKind' => 'login_page', 'recommendedAction' => 'fill_login', 'recommendedSelector' => '', 'recommendedText' => '', 'reason' => 'Password login form visible.']);
+    }
+    $hit = null;
+    foreach ($cands as $c) {
+        $combo = ((string) ($c['text'] ?? '')) . ' ' . ((string) ($c['href'] ?? ''));
+        if (preg_match('/login|sign.?in|citizen|e-?district|csc|operator|beneficiary|लॉगिन|प्रवेश/i', $combo)) {
+            $hit = $c;
+            break;
+        }
+    }
+    sendJson([
+        'ok' => true,
+        'pageKind' => $hit ? 'landing_page' : ($fieldCount >= 4 ? 'application_form' : 'unknown'),
+        'recommendedAction' => $hit ? 'click_gateway' : ($fieldCount >= 4 ? 'fill_form' : 'none'),
+        'recommendedSelector' => (string) ($hit['selector'] ?? ''),
+        'recommendedText' => (string) ($hit['text'] ?? ''),
+        'reason' => $hit ? ('Matched Login Gateway link "' . ((string) ($hit['text'] ?? '')) . '"') : 'Analyzed visible page controls.',
+    ]);
+}
+
+if ($route === '/api/agent/automation/learn-events' && $method === 'POST') {
+    $shop = verifyShopAgentKeyPhp($state);
+    if ($shop === null || ($shop['id'] ?? '') !== ($state['shops'][0]['id'] ?? '')) {
+        sendJson(['error' => 'Learn mode events restricted to Main Admin primary PC.'], 403);
+    }
+    $sess = $state['formAutomationLearnSession'] ?? null;
+    if (!is_array($sess) || empty($sess['active'])) {
+        sendJson(['ok' => false, 'active' => false]);
+    }
+    $body = getJsonBody();
+    $incoming = is_array($body['events'] ?? null) ? array_slice($body['events'], 0, 60) : [];
+    $events = is_array($sess['events'] ?? null) ? $sess['events'] : [];
+    foreach ($incoming as $raw) {
+        if (!is_array($raw)) continue;
+        $sel = substr(trim((string) ($raw['selector'] ?? '')), 0, 180);
+        $act = in_array((string) ($raw['action'] ?? ''), ['goto', 'click', 'input', 'select', 'file'], true) ? (string) $raw['action'] : 'click';
+        if ($sel === '' && $act !== 'goto') continue;
+        $isSens = !empty($raw['isSensitive']) || strtolower((string) ($raw['inputType'] ?? '')) === 'password';
+        $events[] = [
+            'id' => (string) ($raw['id'] ?? ('evt-' . substr(uuidv4(), 0, 8))),
+            'timestamp' => (string) ($raw['timestamp'] ?? gmdate('c')),
+            'action' => $act,
+            'pageUrl' => substr((string) ($raw['pageUrl'] ?? ''), 0, 300),
+            'pageTitle' => substr((string) ($raw['pageTitle'] ?? ''), 0, 140),
+            'selector' => $sel,
+            'fallbackText' => substr(trim((string) ($raw['fallbackText'] ?? '')), 0, 100),
+            'tagName' => substr((string) ($raw['tagName'] ?? ''), 0, 20),
+            'inputType' => substr((string) ($raw['inputType'] ?? ''), 0, 30),
+            'label' => substr(trim((string) ($raw['label'] ?? '')), 0, 90),
+            'sampleValue' => $isSens ? '••••' : substr((string) ($raw['sampleValue'] ?? ''), 0, 120),
+            'suggestedSourceKey' => substr((string) ($raw['suggestedSourceKey'] ?? ''), 0, 60),
+            'isSensitive' => $isSens,
+        ];
+    }
+    $sess['events'] = array_slice($events, -160);
+    $sess['updatedAt'] = gmdate('c');
+    $state['formAutomationLearnSession'] = $sess;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'count' => count($sess['events'])]);
 }
 
 if ($route === '/api/agent/automation/inspect-result' && $method === 'POST') {
@@ -5777,6 +7116,9 @@ if ($route === '/api/agent/automation/inspect-result' && $method === 'POST') {
             'nameAttr' => substr((string) ($f['nameAttr'] ?? ''), 0, 80),
             'idAttr' => substr((string) ($f['idAttr'] ?? ''), 0, 80),
             'placeholder' => substr((string) ($f['placeholder'] ?? ''), 0, 100),
+            'options' => is_array($f['options'] ?? null)
+                ? array_values(array_filter(array_map(static fn($o) => substr(trim((string) $o), 0, 80), array_slice($f['options'], 0, 60)), static fn($s) => $s !== ''))
+                : [],
             'suggestedSourceKey' => substr((string) ($f['suggestedSourceKey'] ?? 'custom_field'), 0, 60),
         ];
     }
@@ -5811,7 +7153,7 @@ if (preg_match('#^/api/agent/automation/([^/]+)/update$#', $route, $m) && $metho
     if ($found < 0) {
         sendJson(['error' => 'Automation run not found.'], 404);
     }
-    $allowedSt = ['opening_portal', 'filling_login', 'waiting_captcha', 'waiting_otp', 'selecting_service', 'filling_fields', 'staging_documents', 'awaiting_admin_submit_permission', 'submitted', 'error'];
+    $allowedSt = ['opening_portal', 'analyzing_page', 'filling_login', 'solving_captcha', 'waiting_captcha', 'waiting_otp', 'selecting_service', 'playing_learned_steps', 'filling_fields', 'staging_documents', 'awaiting_admin_submit_permission', 'submitted', 'error'];
     $nextSt = trim((string) ($body['status'] ?? ''));
     if (in_array($nextSt, $allowedSt, true)) {
         if ($nextSt === 'submitted' && empty($state['formAutomationRuns'][$found]['adminSubmitApproved'])) {
@@ -6204,6 +7546,7 @@ if (preg_match('#^/api/admin/commission/payouts/([^/]+)/verify$#', $route, $m) &
 // 20. Admin Analytics (Role-Scoped)
 if ($route === '/api/admin/analytics' && $method === 'GET') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'analytics');
     $rawDays = (int) ($_GET['days'] ?? 14);
     $days = ($rawDays === 7 || $rawDays === 30) ? $rawDays : 14;
     $shopFilter = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? 'all'));
@@ -6431,6 +7774,7 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
         'createdAt' => gmdate('c'),
         'agentKey' => bin2hex(random_bytes(24)),
         'ownerAuth' => $ownerPass !== '' ? hashPasscodeRecord($ownerPass) : null,
+        'accessPermissions' => sanitizeShopAccessPermissionsPhp($body['accessPermissions'] ?? null),
         'settings' => mergeSettings([
             'shopName' => $name,
             'shopTagline' => substr(trim((string) ($body['shopTagline'] ?? $def['shopTagline'])), 0, 120),
@@ -6457,6 +7801,27 @@ if ($route === '/api/admin/shops' && $method === 'POST') {
     $state['services'] = array_merge($state['services'], createDefaultDigitalServicesForShopPhp((string) $newShop['id']));
     saveState($pdo, $state);
     sendJson(['shop' => maskShopForAdmin($newShop)], 201);
+}
+
+if (preg_match('#^/api/admin/shops/([^/]+)/permissions$#', $route, $m) && $method === 'PUT') {
+    requireSuperAdmin();
+    $body = getJsonBody();
+    foreach ($state['shops'] as $idx => $s) {
+        if (($s['id'] ?? '') === $m[1]) {
+            $cur = getEffectiveShopPermissionsPhp($s);
+            $next = $cur;
+            $srcPerms = is_array($body['accessPermissions'] ?? null) ? $body['accessPermissions'] : $body;
+            foreach ($cur as $k => $v) {
+                if (array_key_exists($k, $srcPerms)) {
+                    $next[$k] = (bool) $srcPerms[$k];
+                }
+            }
+            $state['shops'][$idx]['accessPermissions'] = $next;
+            saveState($pdo, $state);
+            sendJson(['ok' => true, 'shop' => maskShopForAdmin($state['shops'][$idx])]);
+        }
+    }
+    sendJson(['error' => 'Shop not found.'], 404);
 }
 
 if (preg_match('#^/api/admin/shops/([^/]+)/owner-password$#', $route, $m) && $method === 'POST') {
@@ -6578,7 +7943,7 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         }
         applyJobCommissionPhp($state['jobs'][$jobIdx], $shop);
         awardLoyaltyPointsForJob($state, $state['jobs'][$jobIdx]);
-        if (!$alreadyPrinted && (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval')) {
+        if (!$alreadyPrinted && (!empty($shop['settings']['payment']['autoPrintOnPayment']) || ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? '') === 'pending_approval' || ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? '') === 'pending_approval')) {
             completeAutoPrintPhp($state, $jobIdx);
         }
     } elseif ($action === 'approve_photo') {
@@ -6605,10 +7970,38 @@ if (preg_match('#^/api/admin/jobs/([^/]+)/action$#', $route, $m) && $method === 
         $state['jobs'][$jobIdx]['printStatus'] = 'cancelled';
         $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
         $state['jobs'][$jobIdx]['dispatchMessage'] = $noteRaw;
+    } elseif ($action === 'approve_blank') {
+        $state['jobs'][$jobIdx]['blankApprovalStatus'] = 'approved';
+        $state['jobs'][$jobIdx]['blankApprovedAt'] = gmdate('c');
+        $noteRaw = substr(trim((string) ($body['note'] ?? '')), 0, 180);
+        if ($noteRaw !== '') {
+            $state['jobs'][$jobIdx]['blankApprovalNote'] = $noteRaw;
+        }
+        if (canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
+            $state['jobs'][$jobIdx]['printStatus'] = 'queued';
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'waiting_for_pc';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'Blank/Solid Page Approved by Shop Admin — sending to printer...';
+            completeAutoPrintPhp($state, $jobIdx);
+        } else {
+            $state['jobs'][$jobIdx]['printStatus'] = 'awaiting_payment';
+            $state['jobs'][$jobIdx]['dispatchStage'] = 'awaiting_payment';
+            $state['jobs'][$jobIdx]['dispatchMessage'] = 'Blank/Solid Page Approved by Shop Admin · Waiting for customer payment';
+        }
+    } elseif ($action === 'reject_blank') {
+        $noteRaw = substr(trim((string) ($body['note'] ?? '')), 0, 180) ?: 'Blank/solid monochrome print rejected by Shop Admin';
+        $state['jobs'][$jobIdx]['blankApprovalStatus'] = 'rejected';
+        $state['jobs'][$jobIdx]['blankApprovalNote'] = $noteRaw;
+        $state['jobs'][$jobIdx]['printStatus'] = 'cancelled';
+        $state['jobs'][$jobIdx]['dispatchStage'] = 'dispatch_failed';
+        $state['jobs'][$jobIdx]['dispatchMessage'] = $noteRaw;
     } elseif ($action === 'print_now' || $action === 'reprint') {
         if (in_array((string) ($state['jobs'][$jobIdx]['photoApprovalStatus'] ?? ''), ['pending_approval', 'rejected'], true)) {
             $state['jobs'][$jobIdx]['photoApprovalStatus'] = 'approved';
             $state['jobs'][$jobIdx]['photoApprovedAt'] = gmdate('c');
+        }
+        if (in_array((string) ($state['jobs'][$jobIdx]['blankApprovalStatus'] ?? ''), ['pending_approval', 'rejected'], true)) {
+            $state['jobs'][$jobIdx]['blankApprovalStatus'] = 'approved';
+            $state['jobs'][$jobIdx]['blankApprovedAt'] = gmdate('c');
         }
         if (!canDispatchOrPrintJobPhp($state['jobs'][$jobIdx])) {
             $state['jobs'][$jobIdx]['paymentStatus'] = 'paid';
@@ -7143,6 +8536,10 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
     $nextCommPct = (($session['role'] ?? '') === 'super_admin')
         ? min(50.0, max(0.0, round((float) ($bpay['commissionPercent'] ?? $curr['payment']['commissionPercent'] ?? 0), 2)))
         : (float) ($curr['payment']['commissionPercent'] ?? 0);
+    $shopPerms = getEffectiveShopPermissionsPhp($shop);
+    $allowPrinters = ($session['role'] ?? '') === 'super_admin' || !empty($shopPerms['printerSettings']);
+    $allowWhatsapp = ($session['role'] ?? '') === 'super_admin' || !empty($shopPerms['whatsapp']);
+    $allowTheme = ($session['role'] ?? '') === 'super_admin' || !empty($shopPerms['websiteTheme']);
 
     $updated = [
         'shopName' => (!empty($body['shopName']) && trim((string) $body['shopName']) !== '') ? substr(trim((string) $body['shopName']), 0, 80) : $curr['shopName'],
@@ -7168,6 +8565,7 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'commissionPercent' => $nextCommPct,
             'autoPrintOnPayment' => (bool) ($bpay['autoPrintOnPayment'] ?? $curr['payment']['autoPrintOnPayment']),
             'requirePhotoAdminApproval' => array_key_exists('requirePhotoAdminApproval', $bpay) ? (bool) $bpay['requirePhotoAdminApproval'] : (array_key_exists('requirePhotoAdminApproval', $curr['payment']) ? (bool) $curr['payment']['requirePhotoAdminApproval'] : true),
+            'requireBlankPageAdminApproval' => array_key_exists('requireBlankPageAdminApproval', $bpay) ? (bool) $bpay['requireBlankPageAdminApproval'] : (array_key_exists('requireBlankPageAdminApproval', $curr['payment']) ? (bool) $curr['payment']['requireBlankPageAdminApproval'] : true),
             'requireCustomerPhone' => array_key_exists('requireCustomerPhone', $bpay) ? (bool) $bpay['requireCustomerPhone'] : !empty($curr['payment']['requireCustomerPhone']),
             'sandboxInstantPayEnabled' => (bool) ($bpay['sandboxInstantPayEnabled'] ?? $curr['payment']['sandboxInstantPayEnabled']),
             'activeGateway' => $activeGateway,
@@ -7195,21 +8593,21 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
                 'websiteName' => (!empty($bpay['paytm']['websiteName']) && trim((string) $bpay['paytm']['websiteName']) !== '') ? substr(trim((string) $bpay['paytm']['websiteName']), 0, 40) : ($curr['payment']['paytm']['websiteName'] ?: 'WEBSTAGING'),
             ],
         ],
-        'printers' => [
+        'printers' => $allowPrinters ? [
             'bwPrinterName' => (!empty($bpr['bwPrinterName']) && trim((string) $bpr['bwPrinterName']) !== '') ? substr(trim((string) $bpr['bwPrinterName']), 0, 120) : $curr['printers']['bwPrinterName'],
             'colorPrinterName' => (!empty($bpr['colorPrinterName']) && trim((string) $bpr['colorPrinterName']) !== '') ? substr(trim((string) $bpr['colorPrinterName']), 0, 120) : $curr['printers']['colorPrinterName'],
             'photoPrinterName' => (!empty($bpr['photoPrinterName']) && trim((string) $bpr['photoPrinterName']) !== '') ? substr(trim((string) $bpr['photoPrinterName']), 0, 120) : $curr['printers']['photoPrinterName'],
             'bridgeMode' => in_array((string) ($bpr['bridgeMode'] ?? ''), ['ipp_network', 'local_agent'], true) ? (string) $bpr['bridgeMode'] : 'browser_auto',
             'ippEndpoint' => isset($bpr['ippEndpoint']) ? substr(trim((string) $bpr['ippEndpoint']), 0, 150) : $curr['printers']['ippEndpoint'],
             'paperTrayRemaining' => max(0, (int) ($bpr['paperTrayRemaining'] ?? $curr['printers']['paperTrayRemaining'])),
-        ],
-        'whatsapp' => [
+        ] : $curr['printers'],
+        'whatsapp' => $allowWhatsapp ? [
             'enabled' => (bool) ($bwa['enabled'] ?? $curr['whatsapp']['enabled']),
             'businessNumber' => isset($bwa['businessNumber']) ? substr(trim((string) $bwa['businessNumber']), 0, 24) : $curr['whatsapp']['businessNumber'],
             'welcomeMessage' => isset($bwa['welcomeMessage']) ? substr(trim((string) $bwa['welcomeMessage']), 0, 400) : $curr['whatsapp']['welcomeMessage'],
             'autoReplyOnUpload' => (bool) ($bwa['autoReplyOnUpload'] ?? $curr['whatsapp']['autoReplyOnUpload']),
             'defaultColorMode' => ($bwa['defaultColorMode'] ?? $curr['whatsapp']['defaultColorMode']) === 'color' ? 'color' : 'bw',
-        ],
+        ] : $curr['whatsapp'],
         'formats' => [
             'allowedExtensions' => (is_array($bfmt['allowedExtensions'] ?? null) && count($bfmt['allowedExtensions']) > 0)
                 ? array_values(array_filter(array_map(static fn($e) => strtolower(trim((string) $e)), $bfmt['allowedExtensions']), static fn($e) => strpos($e, '.') === 0))
@@ -7222,34 +8620,26 @@ if ($route === '/api/admin/settings' && $method === 'PUT') {
             'earnMode' => in_array((string) ($bloy['earnMode'] ?? ''), ['per_page', 'per_job'], true) ? (string) $bloy['earnMode'] : 'per_rupee',
             'earnRate' => max(0, min(1000, (float) ($bloy['earnRate'] ?? $curr['loyalty']['earnRate']))),
         ],
-        'adsense' => (($session['role'] ?? '') === 'super_admin')
+        'adsense' => is_array($body['adsense'] ?? null)
             ? (static function () use ($body, $curr): array {
-                $bad = is_array($body['adsense'] ?? null) ? $body['adsense'] : ($curr['adsense'] ?? []);
-                $pubId = substr(trim((string) ($bad['publisherId'] ?? '')), 0, 32);
-                $topSlot = substr(trim((string) ($bad['topBannerSlotId'] ?? '')), 0, 24);
-                $botSlot = substr(trim((string) ($bad['bottomBannerSlotId'] ?? '')), 0, 24);
-                $enabled = !empty($bad['enabled']);
-                $fmt = in_array((string) ($bad['adFormat'] ?? ''), ['horizontal', 'rectangle'], true)
-                    ? (string) $bad['adFormat']
-                    : 'auto';
-                if ($pubId !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $pubId)) {
+                $nextAd = sanitizeAdSenseAndManualAdsPhp($body['adsense'], $curr['adsense'] ?? defaultSettings()['adsense']);
+                if ($nextAd['publisherId'] !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $nextAd['publisherId'])) {
                     sendJson(['error' => 'Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX).'], 400);
                 }
-                if ($enabled && $pubId === '') {
+                if ($nextAd['enabled'] && $nextAd['publisherId'] === '') {
                     sendJson(['error' => 'Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense.'], 400);
                 }
-                if (($topSlot !== '' && !preg_match('/^\d{6,20}$/', $topSlot)) || ($botSlot !== '' && !preg_match('/^\d{6,20}$/', $botSlot))) {
-                    sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
+                foreach (['topBannerSlotId', 'bottomBannerSlotId', 'postInlineSlotId', 'formSidebarSlotId'] as $sk) {
+                    if ($nextAd[$sk] !== '' && !preg_match('/^\d{6,20}$/', $nextAd[$sk])) {
+                        sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
+                    }
                 }
-                return [
-                    'enabled' => $enabled,
-                    'publisherId' => $pubId,
-                    'topBannerSlotId' => $topSlot,
-                    'bottomBannerSlotId' => $botSlot,
-                    'adFormat' => $fmt,
-                ];
+                return $nextAd;
             })()
-            : $curr['adsense'],
+            : ($curr['adsense'] ?? defaultSettings()['adsense']),
+        'websiteTheme' => $allowTheme
+            ? sanitizeWebsiteThemePhp($body['websiteTheme'] ?? null, is_array($curr['websiteTheme'] ?? null) ? $curr['websiteTheme'] : defaultWebsiteThemePhp())
+            : ($curr['websiteTheme'] ?? defaultWebsiteThemePhp()),
         'delivery' => (static function () use ($body, $curr): array {
             $curDel = is_array($curr['delivery'] ?? null) ? $curr['delivery'] : defaultSettings()['delivery'];
             $bdel = is_array($body['delivery'] ?? null) ? $body['delivery'] : $curDel;
@@ -7728,6 +9118,7 @@ if ($route === '/api/admin/platform-integrations/backup' && $method === 'GET') {
         'serviceRequests' => $state['serviceRequests'],
         'jobs' => $state['jobs'],
         'announcements' => $state['announcements'],
+        'posts' => $state['posts'] ?? [],
         'loyaltyAccounts' => $state['loyaltyAccounts'],
         'platformSettings' => $state['platformSettings'],
         'commissionPayouts' => $state['commissionPayouts'],
@@ -7820,7 +9211,7 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
             header('X-Content-Type-Options: nosniff');
             header('Content-Type: text/plain; charset=utf-8');
             header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Admin-PC-Software.ps1"');
-            echo $guiScript;
+            echo "\xEF\xBB\xBF" . $guiScript;
             exit;
         }
         $safeTitleName = preg_replace('/[%&<>|^"]/', '', sanitizePsLiteral((string) $shop['settings']['shopName']));
@@ -7864,7 +9255,7 @@ if ($route === '/api/admin/clients/windows' && $method === 'GET') {
     header('X-Content-Type-Options: nosniff');
     header('Content-Type: text/plain; charset=utf-8');
     header('Content-Disposition: attachment; filename="PrintFlow-' . $shop['slug'] . '-Windows-Setup.ps1"');
-    echo $script;
+    echo "\xEF\xBB\xBF" . $script;
     exit;
 }
 
@@ -7937,11 +9328,33 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
         }
     };
     $distDir = BASE_DIR . '/dist';
-    $addDir($distDir, '');
+    if (file_exists($distDir . '/index.html')) {
+        $addDir($distDir, '');
+    } else {
+        $allowedRootExts = ['html', 'js', 'css', 'webmanifest', 'png', 'jpg', 'jpeg', 'svg', 'ico', 'webp', 'woff', 'woff2', 'txt'];
+        foreach (scandir(BASE_DIR) ?: [] as $item) {
+            if ($item === '.' || $item === '..' || $item[0] === '.') {
+                continue;
+            }
+            $full = BASE_DIR . '/' . $item;
+            if (is_dir($full) && ($item === 'assets' || $item === 'src')) {
+                if ($item === 'assets') {
+                    $addDir($full, 'assets');
+                } elseif (is_dir($full . '/assets')) {
+                    $addDir($full . '/assets', 'src/assets');
+                }
+            } elseif (is_file($full) && strtolower($item) !== 'index.php') {
+                $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
+                if (in_array($ext, $allowedRootExts, true)) {
+                    $zip->addFile($full, $item);
+                }
+            }
+        }
+    }
     $zip->addFile(BASE_DIR . '/api/index.php', 'api/index.php');
     $addDir(BASE_DIR . '/windows-client', 'windows-client');
     $addDir(BASE_DIR . '/android-client', 'android-client');
-    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]\n  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^support/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
+    $zip->addFromString('.htaccess', "DirectoryIndex index.html index.php\nOptions -Indexes -MultiViews\n<IfModule mod_mime.c>\n  AddType text/javascript .js .mjs\n  AddType text/css .css\n  AddType application/manifest+json .webmanifest\n  AddType image/svg+xml .svg\n  AddType application/json .json\n</IfModule>\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{HTTP:Authorization} .\n  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/index\\.php$ - [L]\n  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]\n  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]\n  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]\n  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]\n  RewriteRule ^admin/?$ index.html [L]\n  RewriteRule ^support/?$ index.html [L]\n  RewriteRule ^$ index.html [L]\n  RewriteCond %{REQUEST_FILENAME} -f [OR]\n  RewriteCond %{REQUEST_FILENAME} -d\n  RewriteRule ^ - [L]\n  RewriteRule \\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$ - [R=404,L]\n  RewriteRule ^ index.html [L]\n</IfModule>\n<IfModule mod_headers.c>\n  <FilesMatch \"^(index\\.html|sw\\.js|registerSW\\.js)$\">\n    Header set Cache-Control \"no-cache, no-store, must-revalidate\"\n  </FilesMatch>\n</IfModule>\n");
     $zip->close();
     header('Content-Type: application/zip');
     header('Content-Length: ' . filesize($tmpZip));
@@ -7954,10 +9367,10 @@ if ($route === '/api/admin/cpanel-package' && $method === 'GET') {
 // 30. Digital Services, Customer Service Requests & Marquee Announcements
 if ($route === '/api/services' && $method === 'GET') {
     $shop = resolveShop($state, (string) ($_GET['shop'] ?? ''));
-    $list = array_values(array_filter(
+    $list = array_values(array_map('maskServiceForPublicPhp', array_filter(
         is_array($state['services'] ?? null) ? $state['services'] : [],
         static fn($sv) => !empty($sv['active']) && ($sv['shopId'] ?? '') === $shop['id']
-    ));
+    )));
     sendJson(['shopId' => $shop['id'], 'shopName' => $shop['settings']['shopName'], 'services' => $list]);
 }
 
@@ -7980,13 +9393,33 @@ if ($route === '/api/customer/service-requests' && $method === 'GET') {
     sendJson(['requests' => $items]);
 }
 
+if ($route === '/api/public/service-requests/lookup' && $method === 'GET') {
+    $code = strtoupper(trim((string) ($_GET['code'] ?? '')));
+    $phoneKey = normalizeTenDigitPhone((string) ($_GET['phone'] ?? ''));
+    if ($code === '' || $phoneKey === '') {
+        sendJson(['error' => 'Enter both Request Code (SR-...) and 10-digit Mobile Number.'], 400);
+    }
+    $found = null;
+    foreach ($state['serviceRequests'] as $r) {
+        if (
+            strtoupper((string) ($r['requestCode'] ?? '')) === $code
+            && normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey
+        ) {
+            $found = $r;
+            break;
+        }
+    }
+    if ($found === null) {
+        sendJson(['error' => 'No matching submission found for that code and mobile number.'], 404);
+    }
+    $sh = resolveShop($state, (string) ($found['shopId'] ?? ''));
+    refreshServiceRequestUpiPhp($found, $sh['settings']);
+    sendJson(['request' => $found]);
+}
+
 if ($route === '/api/customer/service-requests' && $method === 'POST') {
     $token = getBearerToken();
-    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
-    if ($phoneKey === null) {
-        sendJson(['error' => 'Please sign in before submitting a service request.'], 401);
-    }
-    $acct = $state['customerAccounts'][$phoneKey] ?? null;
+    $tokenPhoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
     $serviceId = trim((string) ($_POST['serviceId'] ?? ''));
     $service = null;
     foreach ($state['services'] as $sv) {
@@ -7996,8 +9429,27 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
         }
     }
     if ($service === null) {
-        sendJson(['error' => 'Selected service is unavailable or disabled.'], 404);
+        sendJson(['error' => 'Selected service or form is unavailable or disabled.'], 404);
     }
+
+    $rawGuestPhone = normalizeTenDigitPhone((string) ($_POST['customerPhone'] ?? ''));
+    $rawGuestName = substr(trim((string) ($_POST['customerName'] ?? '')), 0, 60);
+    $allowGuest = !array_key_exists('allowGuestSubmit', $service) || !empty($service['allowGuestSubmit']);
+
+    $phoneKey = $tokenPhoneKey;
+    $isGuestSubmission = false;
+    if ($phoneKey === null) {
+        if (!$allowGuest) {
+            sendJson(['error' => 'Please sign in to your Customer Account before submitting this form.'], 401);
+        }
+        if ($rawGuestPhone === '' || strlen($rawGuestName) < 2) {
+            sendJson(['error' => 'Enter your Name and valid 10-digit Mobile Number to submit this form.'], 400);
+        }
+        $phoneKey = $rawGuestPhone;
+        $isGuestSubmission = true;
+    }
+
+    $acct = $state['customerAccounts'][$phoneKey] ?? null;
     $shop = resolveShop($state, (string) ($_POST['shopId'] ?? $service['shopId']));
     $allowedExt = array_unique(array_merge(array_map('strtolower', (array) $shop['settings']['formats']['allowedExtensions']), ['.pdf', '.png', '.jpg', '.jpeg', '.webp']));
     $maxBytes = ((int) ($shop['settings']['formats']['maxFileSizeMb'] ?? 25)) * 1024 * 1024;
@@ -8045,10 +9497,13 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
     $rawValues = [];
     if (is_array($decodedValues)) {
         foreach ($decodedValues as $k => $v) {
-            $rawValues[substr((string) $k, 0, 60)] = substr(trim((string) $v), 0, 1000);
+            $rawValues[substr((string) $k, 0, 60)] = substr(trim((string) $v), 0, 2000);
         }
     }
     foreach ((array) $service['fields'] as $fld) {
+        if (($fld['type'] ?? '') === 'section') {
+            continue;
+        }
         if (!empty($fld['required'])) {
             if (($fld['type'] ?? '') === 'file') {
                 if (empty($attachedFields[$fld['id'] ?? ''])) {
@@ -8070,8 +9525,16 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
     $baseAmount = 0.0;
     $serviceFeeAmount = 0.0;
     $quoted = null;
+    $paymentStatus = 'pending';
+    $paymentWaived = false;
+    $paymentMethod = null;
 
-    if ($pMode === 'fixed' || $pMode === 'auto_plus_fee') {
+    if ($pMode === 'free') {
+        $quoted = 0.0;
+        $paymentWaived = true;
+        $paymentStatus = 'paid';
+        $paymentMethod = 'admin_free';
+    } elseif ($pMode === 'fixed' || $pMode === 'auto_plus_fee') {
         if ($pMode === 'auto_plus_fee') {
             $sourceFieldId = (string) ($service['autoFeeSourceFieldId'] ?? '');
             if ($sourceFieldId === '') {
@@ -8102,6 +9565,7 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
         }
     }
 
+    $sourcePostId = substr(trim((string) ($_POST['sourcePostId'] ?? '')), 0, 60);
     $reqItem = [
         'id' => $id,
         'requestCode' => $reqCode,
@@ -8111,20 +9575,36 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
         'shopId' => $shop['id'],
         'shopName' => $shop['settings']['shopName'],
         'customerPhone' => $phoneKey,
-        'customerName' => substr(trim((string) ($_POST['customerName'] ?? ($acct['name'] ?? 'Customer'))), 0, 60),
+        'customerName' => substr(trim((string) ($rawGuestName !== '' ? $rawGuestName : ($acct['name'] ?? 'Customer'))), 0, 60),
         'formValues' => $rawValues,
         'attachments' => $attachments,
         'quotedAmount' => $quoted,
-        'paymentStatus' => 'pending',
-        'status' => ($quoted !== null && $quoted > 0) ? 'quoted' : 'submitted',
+        'paymentStatus' => $paymentStatus,
+        'status' => ($pMode === 'free') ? 'submitted' : (($quoted !== null && $quoted > 0) ? 'quoted' : 'submitted'),
         'createdAt' => $now,
         'updatedAt' => $now,
     ];
-    if ($quoted !== null) {
+    if ($isGuestSubmission) {
+        $reqItem['isGuestSubmission'] = true;
+    }
+    if ($sourcePostId !== '') {
+        $reqItem['sourcePostId'] = $sourcePostId;
+    }
+    if ($paymentWaived) {
+        $reqItem['paymentWaived'] = true;
+    }
+    if ($paymentMethod !== null) {
+        $reqItem['paymentMethod'] = $paymentMethod;
+        $reqItem['paidAt'] = $now;
+    }
+    if ($quoted !== null && $quoted > 0) {
         $reqItem['baseAmount'] = $baseAmount;
         $reqItem['serviceFeeAmount'] = $serviceFeeAmount;
     }
     refreshServiceRequestUpiPhp($reqItem, $shop['settings']);
+    if (!empty($service['integrations']['webhookEnabled']) && !empty($service['integrations']['webhookUrl'])) {
+        dispatchServiceFormIntegrationPhp($state, $service, $reqItem, 'form_submitted');
+    }
     array_unshift($state['serviceRequests'], $reqItem);
     linkCustomerPhoneToShopPhp($state, $phoneKey, (string) $shop['id']);
     dispatchAutomationWebhooksPhp($state, 'service_request_submitted', [
@@ -8136,20 +9616,17 @@ if ($route === '/api/customer/service-requests' && $method === 'POST') {
         'customerName' => $reqItem['customerName'],
         'customerPhone' => maskPhone($reqItem['customerPhone']),
         'quotedAmount' => $reqItem['quotedAmount'],
+        'sourcePostId' => $reqItem['sourcePostId'] ?? null,
     ]);
     saveState($pdo, $state);
     sendJson(['request' => $reqItem], 201);
 }
 
 if (preg_match('#^/api/customer/service-requests/([^/]+)/pay$#', $route, $m) && $method === 'POST') {
-    $token = getBearerToken();
-    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
-    if ($phoneKey === null) {
-        sendJson(['error' => 'Sign in to pay.'], 401);
-    }
+    $body = getJsonBody();
     $rIdx = -1;
     foreach ($state['serviceRequests'] as $idx => $r) {
-        if (($r['id'] ?? '') === $m[1] && normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey) {
+        if (($r['id'] ?? '') === $m[1]) {
             $rIdx = $idx;
             break;
         }
@@ -8157,16 +9634,20 @@ if (preg_match('#^/api/customer/service-requests/([^/]+)/pay$#', $route, $m) && 
     if ($rIdx < 0) {
         sendJson(['error' => 'Service request not found.'], 404);
     }
+    $access = canCustomerAccessServiceRequestPhp($state['serviceRequests'][$rIdx], $body);
+    if (empty($access['authorized']) || empty($access['phoneKey'])) {
+        sendJson(['error' => 'Sign in or provide your Request Code + Mobile Number to pay.'], 401);
+    }
+    $phoneKey = (string) $access['phoneKey'];
     $item = &$state['serviceRequests'][$rIdx];
     if (($item['paymentStatus'] ?? '') === 'paid') {
         sendJson(['request' => $item, 'alreadyPaid' => true]);
     }
     $amt = (float) ($item['quotedAmount'] ?? 0);
     if ($amt <= 0) {
-        sendJson(['error' => 'Service fee has not been finalized yet.'], 400);
+        sendJson(['error' => 'Service fee has not been finalized by Shop Owner / Admin yet.'], 400);
     }
     $shop = resolveShop($state, (string) $item['shopId']);
-    $body = getJsonBody();
     $mode = (string) ($body['mode'] ?? 'upi_sandbox');
     $now = gmdate('c');
     if ($mode === 'loyalty_points') {
@@ -8196,19 +9677,21 @@ if (preg_match('#^/api/customer/service-requests/([^/]+)/pay$#', $route, $m) && 
     }
     $item['updatedAt'] = $now;
     refreshServiceRequestUpiPhp($item, $shop['settings']);
+    foreach ($state['services'] as $sv) {
+        if (($sv['id'] ?? '') === ($item['serviceId'] ?? '') && !empty($sv['integrations']['webhookEnabled']) && !empty($sv['integrations']['notifyOnPaymentUpdate'])) {
+            dispatchServiceFormIntegrationPhp($state, $sv, $item, 'payment_updated');
+            break;
+        }
+    }
     saveState($pdo, $state);
     sendJson(['request' => $item]);
 }
 
 if (preg_match('#^/api/customer/service-requests/([^/]+)/gateway/(checkout|verify)$#', $route, $m) && $method === 'POST') {
-    $token = getBearerToken();
-    $phoneKey = $token !== '' ? verifyCustomerTokenPhp($token) : null;
-    if ($phoneKey === null) {
-        sendJson(['error' => 'Please sign in first.'], 401);
-    }
+    $body = getJsonBody();
     $rIdx = -1;
     foreach ($state['serviceRequests'] as $idx => $r) {
-        if (($r['id'] ?? '') === $m[1] && normalizeTenDigitPhone((string) ($r['customerPhone'] ?? '')) === $phoneKey) {
+        if (($r['id'] ?? '') === $m[1]) {
             $rIdx = $idx;
             break;
         }
@@ -8216,8 +9699,14 @@ if (preg_match('#^/api/customer/service-requests/([^/]+)/gateway/(checkout|verif
     if ($rIdx < 0) {
         sendJson(['error' => 'Service request not found.'], 404);
     }
+    $access = canCustomerAccessServiceRequestPhp($state['serviceRequests'][$rIdx], $body);
+    if (empty($access['authorized'])) {
+        sendJson(['error' => 'Please sign in or verify Request Code + Mobile Number first.'], 401);
+    }
+    if (($state['serviceRequests'][$rIdx]['paymentStatus'] ?? '') === 'paid') {
+        sendJson(['verified' => true, 'alreadyPaid' => true, 'request' => $state['serviceRequests'][$rIdx]]);
+    }
     $shop = resolveShop($state, (string) $state['serviceRequests'][$rIdx]['shopId']);
-    $body = getJsonBody();
     $gw = (string) ($body['gateway'] ?? $shop['settings']['payment']['activeGateway'] ?? 'cashfree');
     if ($m[2] === 'checkout') {
         $amt = (float) ($state['serviceRequests'][$rIdx]['quotedAmount'] ?? 0);
@@ -8237,6 +9726,12 @@ if (preg_match('#^/api/customer/service-requests/([^/]+)/gateway/(checkout|verif
         }
         $state['serviceRequests'][$rIdx]['updatedAt'] = $now;
         refreshServiceRequestUpiPhp($state['serviceRequests'][$rIdx], $shop['settings']);
+        foreach ($state['services'] as $sv) {
+            if (($sv['id'] ?? '') === ($state['serviceRequests'][$rIdx]['serviceId'] ?? '') && !empty($sv['integrations']['webhookEnabled']) && !empty($sv['integrations']['notifyOnPaymentUpdate'])) {
+                dispatchServiceFormIntegrationPhp($state, $sv, $state['serviceRequests'][$rIdx], 'payment_updated');
+                break;
+            }
+        }
         saveState($pdo, $state);
         sendJson(['verified' => true, 'request' => $state['serviceRequests'][$rIdx]]);
     }
@@ -8246,9 +9741,6 @@ if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $
     $rawTok = getBearerToken() ?: trim((string) ($_GET['token'] ?? ''));
     $custPhone = $rawTok !== '' ? verifyCustomerTokenPhp($rawTok) : null;
     $admSess = $rawTok !== '' ? verifySessionToken($rawTok, $state) : null;
-    if ($custPhone === null && $admSess === null) {
-        sendJson(['error' => 'Unauthorized download request.'], 401);
-    }
     $reqItem = null;
     foreach ($state['serviceRequests'] as $r) {
         if (($r['id'] ?? '') === $m[1]) {
@@ -8258,6 +9750,14 @@ if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $
     }
     if ($reqItem === null) {
         sendJson(['error' => 'Service request not found.'], 404);
+    }
+    $qPhone = normalizeTenDigitPhone((string) ($_GET['phone'] ?? ''));
+    $qCode = strtoupper(trim((string) ($_GET['code'] ?? '')));
+    $guestMatch = $qPhone !== '' && $qCode !== ''
+        && normalizeTenDigitPhone((string) ($reqItem['customerPhone'] ?? '')) === $qPhone
+        && strtoupper((string) ($reqItem['requestCode'] ?? '')) === $qCode;
+    if ($custPhone === null && $admSess === null && !$guestMatch) {
+        sendJson(['error' => 'Unauthorized download request.'], 401);
     }
     if ($admSess !== null) {
         if (($admSess['role'] ?? '') === 'shop_owner' && ($reqItem['shopId'] ?? '') !== ($admSess['shopId'] ?? '')) {
@@ -8301,12 +9801,14 @@ if (preg_match('#^/api/service-requests/([^/]+)/attachment/([^/]+)$#', $route, $
 
 if ($route === '/api/admin/services' && $method === 'GET') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
     $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
     $targetShopId = $effectiveScope === 'all' ? (string) ($state['shops'][0]['id'] ?? '') : $effectiveScope;
     $targetShop = resolveShop($state, $targetShopId);
-    $list = $effectiveScope === 'all'
+    $rawList = $effectiveScope === 'all'
         ? $state['services']
         : array_values(array_filter($state['services'], static fn($sv) => ($sv['shopId'] ?? '') === $targetShopId));
+    $list = array_values(array_map('maskServiceForAdminPhp', $rawList));
     sendJson([
         'role' => $session['role'],
         'scope' => $effectiveScope,
@@ -8317,6 +9819,7 @@ if ($route === '/api/admin/services' && $method === 'GET') {
 
 if ($route === '/api/admin/services/auto-fee-config' && $method === 'PUT') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
     $body = getJsonBody();
     $enabled = !empty($body['enabled']);
     $flatFee = max(0.0, min(10000.0, round((float) ($body['flatFee'] ?? 0), 2)));
@@ -8392,8 +9895,65 @@ if ($route === '/api/admin/services/auto-fee-config' && $method === 'PUT') {
     ]);
 }
 
+if ($route === '/api/admin/services/ai-generate-form' && $method === 'POST') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $body = getJsonBody();
+    $prompt = substr(trim((string) ($body['prompt'] ?? '')), 0, 2000);
+    $sourceUrl = substr(trim((string) ($body['sourceUrl'] ?? '')), 0, 600);
+    $postContent = substr(trim((string) ($body['postContent'] ?? '')), 0, 6000);
+    $language = in_array((string) ($body['language'] ?? ''), ['en', 'bilingual'], true) ? (string) $body['language'] : 'hi';
+    if ($prompt === '' && $sourceUrl === '' && $postContent === '') {
+        sendJson(['error' => 'Provide a topic/prompt, URL link, or post text to build the form.'], 400);
+    }
+    $gemKey = trim((string) (getenv('GEMINI_API_KEY') ?: ''));
+    if ($gemKey === '') {
+        sendJson(['error' => 'Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Form Builder.'], 400);
+    }
+    $fetchedLinkContext = '';
+    if ($sourceUrl !== '') {
+        $scraped = fetchPublicUrlReadableTextPhp($sourceUrl);
+        if (!empty($scraped['ok']) && !empty($scraped['text'])) {
+            $fetchedLinkContext = "\nReference Link Title: " . ($scraped['title'] ?? '') . "\nReference Page Content:\n" . $scraped['text'];
+        }
+    }
+    $langStr = $language === 'hi' ? 'Hindi labels prioritized (with clear English id/title)' : ($language === 'en' ? 'English' : 'Bilingual Hindi + English');
+    $aiPrompt = "You are designing a complete, clean digital application form for an Indian cyber-cafe / print shop portal.\nLanguage Preference: {$langStr}\nTopic / Instructions: " . ($prompt !== '' ? $prompt : 'Create application form from reference material') . ($postContent !== '' ? "\nPost Content:\n{$postContent}" : '') . $fetchedLinkContext . "\nUse only valid field types from: text, number, tel, email, url, date, time, textarea, select, radio, checkbox, file, section. Suggest pricingMode from: quote_later, fixed, auto_plus_fee, free. Return strictly valid JSON with title, titleHi, category, description, pricingMode, suggestedBasePrice, and fields array (each with id, label, labelHi, type, required, placeholder, helpText, options).";
+
+    $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=' . rawurlencode($gemKey));
+    $payload = json_encode([
+        'contents' => [['parts' => [['text' => $aiPrompt]]]],
+        'generationConfig' => ['responseMimeType' => 'application/json'],
+    ]);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30]);
+    $rawResp = curl_exec($ch);
+    curl_close($ch);
+    $dec = is_string($rawResp) ? json_decode($rawResp, true) : null;
+    $txtJson = (string) ($dec['candidates'][0]['content']['parts'][0]['text'] ?? '{}');
+    $parsed = json_decode($txtJson, true);
+    $fields = sanitizeServiceFieldsPhp(is_array($parsed) ? ($parsed['fields'] ?? []) : []);
+    if (count($fields) === 0) {
+        sendJson(['error' => 'AI did not produce any usable form fields. Try adding more detail.'], 422);
+    }
+    $pMode = in_array((string) ($parsed['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee', 'free'], true) ? (string) $parsed['pricingMode'] : 'quote_later';
+    sendJson([
+        'ok' => true,
+        'draft' => [
+            'title' => substr(trim((string) ($parsed['title'] ?? 'AI Generated Form')), 0, 80),
+            'titleHi' => substr(trim((string) ($parsed['titleHi'] ?? '')), 0, 80),
+            'category' => substr(trim((string) ($parsed['category'] ?? 'Application Form')), 0, 40),
+            'description' => substr(trim((string) ($parsed['description'] ?? '')), 0, 240),
+            'pricingMode' => $pMode,
+            'basePrice' => max(0.0, round((float) ($parsed['suggestedBasePrice'] ?? 0), 2)),
+            'fields' => $fields,
+            'sourceUrl' => $sourceUrl !== '' ? $sourceUrl : null,
+        ],
+    ]);
+}
+
 if ($route === '/api/admin/services' && $method === 'POST') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
     $body = getJsonBody();
     $title = substr(trim((string) ($body['title'] ?? '')), 0, 80);
     if ($title === '') {
@@ -8405,7 +9965,7 @@ if ($route === '/api/admin/services' && $method === 'POST') {
     }
     $cat = substr(trim((string) ($body['category'] ?? 'Custom Service')), 0, 40) ?: 'Custom Service';
     $desc = substr(trim((string) ($body['description'] ?? '')), 0, 240);
-    $pMode = in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee'], true) ? (string) $body['pricingMode'] : 'quote_later';
+    $pMode = in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee', 'free'], true) ? (string) $body['pricingMode'] : 'quote_later';
     $basePrice = max(0.0, min(50000.0, round((float) ($body['basePrice'] ?? 0), 2)));
     $hasExplicitFee = array_key_exists('serviceFeeFlat', $body) || array_key_exists('serviceFeePercent', $body);
     $explicitFlat = max(0.0, min(10000.0, round((float) ($body['serviceFeeFlat'] ?? 0), 2)));
@@ -8413,6 +9973,7 @@ if ($route === '/api/admin/services' && $method === 'POST') {
     $sourceFieldId = ($pMode === 'auto_plus_fee' && is_string($body['autoFeeSourceFieldId'] ?? null) && trim((string) $body['autoFeeSourceFieldId']) !== '')
         ? substr(trim((string) $body['autoFeeSourceFieldId']), 0, 60)
         : null;
+    $integrations = sanitizeFormIntegrationsPhp($body['integrations'] ?? null);
     $code = substr(preg_replace('/[^A-Z0-9]/', '', strtoupper((string) ($body['code'] ?? $title))), 0, 10) ?: ('SVC' . random_int(100, 999));
     $now = gmdate('c');
     $targetIds = [];
@@ -8444,11 +10005,21 @@ if ($route === '/api/admin/services' && $method === 'POST') {
             'basePrice' => $basePrice,
             'serviceFeeFlat' => $inherit ? (float) ($saf['flatFee'] ?? 0) : $explicitFlat,
             'serviceFeePercent' => $inherit ? (float) ($saf['percentFee'] ?? 0) : $explicitPct,
+            'allowGuestSubmit' => !array_key_exists('allowGuestSubmit', $body) || !empty($body['allowGuestSubmit']),
             'active' => ($body['active'] ?? true) !== false,
             'fields' => $fields,
             'createdAt' => $now,
             'updatedAt' => $now,
         ];
+        if (!empty($body['aiGenerated'])) {
+            $item['aiGenerated'] = true;
+        }
+        if (!empty($body['sourceUrl']) && is_string($body['sourceUrl'])) {
+            $item['sourceUrl'] = substr(trim($body['sourceUrl']), 0, 500);
+        }
+        if ($integrations !== null) {
+            $item['integrations'] = $integrations;
+        }
         if ($sourceFieldId !== null) {
             $item['autoFeeSourceFieldId'] = $sourceFieldId;
         }
@@ -8459,11 +10030,58 @@ if ($route === '/api/admin/services' && $method === 'POST') {
         $created[] = $item;
     }
     saveState($pdo, $state);
-    sendJson(['service' => $created[0], 'createdCount' => count($created)], 201);
+    sendJson(['service' => maskServiceForAdminPhp($created[0]), 'createdCount' => count($created)], 201);
+}
+
+if (preg_match('#^/api/admin/services/([^/]+)/test-webhook$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $svc = null;
+    foreach ($state['services'] as $sv) {
+        if (($sv['id'] ?? '') === $m[1]) {
+            $svc = $sv;
+            break;
+        }
+    }
+    if ($svc === null) {
+        sendJson(['error' => 'Service / Form not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($svc['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $shop = resolveShop($state, (string) $svc['shopId']);
+    $sampleVals = [];
+    foreach ((array) ($svc['fields'] ?? []) as $f) {
+        if (($f['type'] ?? '') !== 'section' && ($f['type'] ?? '') !== 'file') {
+            $sampleVals[(string) $f['id']] = (string) ($f['placeholder'] ?? ('Sample ' . ($f['label'] ?? 'Field')));
+        }
+    }
+    $sampleReq = [
+        'id' => 'test-' . substr(uuidv4(), 0, 8),
+        'requestCode' => 'SR-TEST01',
+        'serviceId' => $svc['id'],
+        'serviceTitle' => $svc['title'],
+        'category' => $svc['category'],
+        'shopId' => $shop['id'],
+        'shopName' => $shop['settings']['shopName'],
+        'customerPhone' => '9999999999',
+        'customerName' => 'Test Applicant',
+        'formValues' => $sampleVals,
+        'attachments' => [],
+        'quotedAmount' => $svc['basePrice'] ?? 0,
+        'paymentStatus' => 'pending',
+        'status' => 'submitted',
+        'createdAt' => gmdate('c'),
+        'updatedAt' => gmdate('c'),
+    ];
+    $log = dispatchServiceFormIntegrationPhp($state, $svc, $sampleReq, 'test_webhook');
+    saveState($pdo, $state);
+    sendJson(['ok' => !empty($log['ok']), 'log' => $log]);
 }
 
 if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'PUT') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
     $sIdx = -1;
     foreach ($state['services'] as $idx => $sv) {
         if (($sv['id'] ?? '') === $m[1]) {
@@ -8490,7 +10108,7 @@ if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'PU
     if (isset($body['description']) && is_string($body['description'])) {
         $state['services'][$sIdx]['description'] = substr(trim($body['description']), 0, 240);
     }
-    if (in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee', 'quote_later'], true)) {
+    if (in_array((string) ($body['pricingMode'] ?? ''), ['fixed', 'auto_plus_fee', 'quote_later', 'free'], true)) {
         $state['services'][$sIdx]['pricingMode'] = (string) $body['pricingMode'];
     }
     if (array_key_exists('basePrice', $body)) {
@@ -8510,6 +10128,15 @@ if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'PU
             unset($state['services'][$sIdx]['autoFeeSourceFieldId']);
         }
     }
+    if (array_key_exists('allowGuestSubmit', $body)) {
+        $state['services'][$sIdx]['allowGuestSubmit'] = (bool) $body['allowGuestSubmit'];
+    }
+    if (array_key_exists('integrations', $body)) {
+        $state['services'][$sIdx]['integrations'] = sanitizeFormIntegrationsPhp(
+            $body['integrations'],
+            is_array($state['services'][$sIdx]['integrations'] ?? null) ? $state['services'][$sIdx]['integrations'] : null
+        );
+    }
     if (array_key_exists('active', $body)) {
         $state['services'][$sIdx]['active'] = (bool) $body['active'];
     }
@@ -8522,11 +10149,12 @@ if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'PU
     }
     $state['services'][$sIdx]['updatedAt'] = gmdate('c');
     saveState($pdo, $state);
-    sendJson(['service' => $state['services'][$sIdx]]);
+    sendJson(['service' => maskServiceForAdminPhp($state['services'][$sIdx])]);
 }
 
 if (preg_match('#^/api/admin/services/([^/]+)$#', $route, $m) && $method === 'DELETE') {
     $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
     foreach ($state['services'] as $idx => $sv) {
         if (($sv['id'] ?? '') === $m[1]) {
             if (($session['role'] ?? '') === 'shop_owner' && ($sv['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
@@ -8549,6 +10177,94 @@ if ($route === '/api/admin/service-requests' && $method === 'GET') {
     sendJson(['role' => $session['role'], 'scope' => $effectiveScope, 'requests' => $list]);
 }
 
+if ($route === '/api/admin/service-requests/export' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $serviceId = trim((string) ($_GET['serviceId'] ?? ''));
+    $format = strtolower((string) ($_GET['format'] ?? 'csv'));
+    $list = array_values(array_filter($state['serviceRequests'], static function ($r) use ($effectiveScope, $serviceId) {
+        if ($effectiveScope !== 'all' && ($r['shopId'] ?? '') !== $effectiveScope) {
+            return false;
+        }
+        if ($serviceId !== '' && ($r['serviceId'] ?? '') !== $serviceId) {
+            return false;
+        }
+        return true;
+    }));
+    $stamp = gmdate('Y-m-d');
+    if ($format === 'json') {
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="PrintFlow-Submissions-' . $stamp . '.json"');
+        echo json_encode(['exportedAt' => gmdate('c'), 'count' => count($list), 'requests' => $list], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+    $dynMap = [];
+    foreach ($list as $r) {
+        foreach (array_keys((array) ($r['formValues'] ?? [])) as $k) {
+            $dynMap[$k] = true;
+        }
+    }
+    $dynamicKeys = array_slice(array_keys($dynMap), 0, 40);
+    $headers = array_merge(['RequestCode', 'CreatedAt', 'ShopName', 'ServiceTitle', 'Category', 'CustomerName', 'CustomerPhone', 'Status', 'PaymentStatus', 'QuotedAmount', 'PaymentWaived', 'UTR'], $dynamicKeys);
+    $escCsv = static fn($val): string => '"' . str_replace('"', '""', (string) ($val ?? '')) . '"';
+    $lines = [implode(',', array_map($escCsv, $headers))];
+    foreach ($list as $r) {
+        $row = [
+            $r['requestCode'] ?? '',
+            $r['createdAt'] ?? '',
+            $r['shopName'] ?? '',
+            $r['serviceTitle'] ?? '',
+            $r['category'] ?? '',
+            $r['customerName'] ?? '',
+            $r['customerPhone'] ?? '',
+            $r['status'] ?? '',
+            $r['paymentStatus'] ?? '',
+            $r['quotedAmount'] ?? '',
+            !empty($r['paymentWaived']) ? 'YES' : 'NO',
+            $r['utrNumber'] ?? '',
+        ];
+        foreach ($dynamicKeys as $dk) {
+            $row[] = $r['formValues'][$dk] ?? '';
+        }
+        $lines[] = implode(',', array_map($escCsv, $row));
+    }
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="PrintFlow-Submissions-' . $stamp . '.csv"');
+    echo "\xEF\xBB\xBF" . implode("\r\n", $lines);
+    exit;
+}
+
+if (preg_match('#^/api/admin/service-requests/([^/]+)/retry-webhook$#', $route, $m) && $method === 'POST') {
+    $session = requireAdmin();
+    $rIdx = -1;
+    foreach ($state['serviceRequests'] as $idx => $r) {
+        if (($r['id'] ?? '') === $m[1]) {
+            $rIdx = $idx;
+            break;
+        }
+    }
+    if ($rIdx < 0) {
+        sendJson(['error' => 'Service request not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && ($state['serviceRequests'][$rIdx]['shopId'] ?? '') !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied.'], 403);
+    }
+    $svc = null;
+    foreach ($state['services'] as $sv) {
+        if (($sv['id'] ?? '') === ($state['serviceRequests'][$rIdx]['serviceId'] ?? '')) {
+            $svc = $sv;
+            break;
+        }
+    }
+    if ($svc === null || empty($svc['integrations']['webhookUrl'])) {
+        sendJson(['error' => 'No external Database / Webhook URL is configured on this form.'], 400);
+    }
+    $log = dispatchServiceFormIntegrationPhp($state, $svc, $state['serviceRequests'][$rIdx], 'form_submitted');
+    $state['serviceRequests'][$rIdx]['updatedAt'] = gmdate('c');
+    saveState($pdo, $state);
+    sendJson(['ok' => !empty($log['ok']), 'log' => $log, 'request' => $state['serviceRequests'][$rIdx]]);
+}
+
 if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method === 'PATCH') {
     $session = requireAdmin();
     $rIdx = -1;
@@ -8567,7 +10283,32 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method
     $shop = resolveShop($state, (string) $state['serviceRequests'][$rIdx]['shopId']);
     $body = getJsonBody();
     $allowedSt = ['submitted', 'quoted', 'payment_pending', 'paid', 'processing', 'ready', 'completed', 'rejected'];
-    if (isset($body['quotedAmount']) && $body['quotedAmount'] !== '' && is_numeric($body['quotedAmount'])) {
+    $decision = trim((string) ($body['decision'] ?? ''));
+
+    if ($decision === 'waive_free') {
+        $state['serviceRequests'][$rIdx]['quotedAmount'] = 0.0;
+        $state['serviceRequests'][$rIdx]['paymentWaived'] = true;
+        $state['serviceRequests'][$rIdx]['paymentStatus'] = 'paid';
+        $state['serviceRequests'][$rIdx]['paymentMethod'] = 'admin_free';
+        $state['serviceRequests'][$rIdx]['utrNumber'] = 'FREE-' . substr((string) time(), -6);
+        $state['serviceRequests'][$rIdx]['paidAt'] = gmdate('c');
+        if (in_array((string) ($state['serviceRequests'][$rIdx]['status'] ?? ''), ['submitted', 'quoted', 'payment_pending'], true)) {
+            $state['serviceRequests'][$rIdx]['status'] = 'processing';
+        }
+    } elseif ($decision === 'charge_payment') {
+        $q = is_numeric($body['quotedAmount'] ?? null) ? (float) $body['quotedAmount'] : 0.0;
+        if ($q <= 0 || $q > 100000) {
+            sendJson(['error' => 'Enter a positive fee amount (₹1 to ₹100,000) to request payment.'], 400);
+        }
+        $state['serviceRequests'][$rIdx]['quotedAmount'] = round($q, 2);
+        $state['serviceRequests'][$rIdx]['paymentWaived'] = false;
+        $state['serviceRequests'][$rIdx]['paymentStatus'] = 'pending';
+        $state['serviceRequests'][$rIdx]['status'] = 'payment_pending';
+    } elseif ($decision === 'reject') {
+        $state['serviceRequests'][$rIdx]['status'] = 'rejected';
+    }
+
+    if ($decision !== 'waive_free' && isset($body['quotedAmount']) && $body['quotedAmount'] !== '' && is_numeric($body['quotedAmount'])) {
         $q = round((float) $body['quotedAmount'], 2);
         if ($q < 0 || $q > 100000) {
             sendJson(['error' => 'Quoted amount must be between 0 and 100,000.'], 400);
@@ -8580,7 +10321,7 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method
             $state['serviceRequests'][$rIdx]['serviceFeeAmount'] = round((float) $body['serviceFeeAmount'], 2);
         }
         if (($state['serviceRequests'][$rIdx]['status'] ?? '') === 'submitted' && $q > 0) {
-            $state['serviceRequests'][$rIdx]['status'] = 'quoted';
+            $state['serviceRequests'][$rIdx]['status'] = 'payment_pending';
         }
     }
     if (!empty($body['status']) && in_array((string) $body['status'], $allowedSt, true)) {
@@ -8591,6 +10332,7 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method
     }
     if (!empty($body['markPaid']) && ($state['serviceRequests'][$rIdx]['paymentStatus'] ?? '') !== 'paid') {
         $state['serviceRequests'][$rIdx]['paymentStatus'] = 'paid';
+        $state['serviceRequests'][$rIdx]['paymentWaived'] = false;
         $state['serviceRequests'][$rIdx]['paymentMethod'] = 'cash_counter';
         $state['serviceRequests'][$rIdx]['utrNumber'] = 'CASH-' . substr((string) time(), -6);
         $state['serviceRequests'][$rIdx]['paidAt'] = gmdate('c');
@@ -8600,6 +10342,12 @@ if (preg_match('#^/api/admin/service-requests/([^/]+)$#', $route, $m) && $method
     }
     $state['serviceRequests'][$rIdx]['updatedAt'] = gmdate('c');
     refreshServiceRequestUpiPhp($state['serviceRequests'][$rIdx], $shop['settings']);
+    foreach ($state['services'] as $sv) {
+        if (($sv['id'] ?? '') === ($state['serviceRequests'][$rIdx]['serviceId'] ?? '') && !empty($sv['integrations']['webhookEnabled']) && !empty($sv['integrations']['notifyOnPaymentUpdate'])) {
+            dispatchServiceFormIntegrationPhp($state, $sv, $state['serviceRequests'][$rIdx], 'payment_updated');
+            break;
+        }
+    }
     saveState($pdo, $state);
     sendJson(['request' => $state['serviceRequests'][$rIdx]]);
 }
@@ -8902,6 +10650,411 @@ if (preg_match('#^/api/admin/announcements/([^/]+)$#', $route, $m) && $method ==
     sendJson(['error' => 'Announcement not found.'], 404);
 }
 
+// 30b. Portal Posts (Manual + AI Generated from URL / Topic) & AdSense / Manual Custom Ads
+if ($route === '/api/public/posts' && $method === 'GET') {
+    $shop = resolveShop($state, (string) ($_GET['shop'] ?? ''));
+    $posts = array_values(array_filter(
+        is_array($state['posts'] ?? null) ? $state['posts'] : [],
+        static fn($p) => !empty($p['published']) && (($p['scope'] ?? '') === 'global' || ($p['shopId'] ?? '') === $shop['id'])
+    ));
+    usort($posts, static function ($a, $b) {
+        $fa = !empty($a['featured']) ? 1 : 0;
+        $fb = !empty($b['featured']) ? 1 : 0;
+        if ($fb !== $fa) {
+            return $fb - $fa;
+        }
+        return strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? ''));
+    });
+    sendJson(['shopId' => $shop['id'], 'posts' => $posts]);
+}
+
+if ($route === '/api/admin/posts' && $method === 'GET') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $list = ($session['role'] ?? '') === 'super_admin'
+        ? ($effectiveScope === 'all' ? ($state['posts'] ?? []) : array_values(array_filter($state['posts'] ?? [], static fn($p) => ($p['scope'] ?? '') === 'global' || ($p['shopId'] ?? '') === $effectiveScope)))
+        : array_values(array_filter($state['posts'] ?? [], static fn($p) => ($p['shopId'] ?? '') === ($session['shopId'] ?? '') || ($p['scope'] ?? '') === 'global'));
+    usort($list, static fn($a, $b) => strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? '')));
+    sendJson(['role' => $session['role'], 'posts' => array_values($list)]);
+}
+
+if ($route === '/api/admin/posts/ai-generate' && $method === 'POST') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $body = getJsonBody();
+    $topic = substr(trim((string) ($body['topic'] ?? '')), 0, 1200);
+    $sourceUrl = substr(trim((string) ($body['sourceUrl'] ?? '')), 0, 600);
+    $categoryHint = substr(trim((string) ($body['category'] ?? '')), 0, 50);
+    $language = in_array((string) ($body['language'] ?? ''), ['en', 'bilingual'], true) ? (string) $body['language'] : 'hi';
+    $includeLinkedForm = !empty($body['includeLinkedForm']);
+
+    if ($topic === '' && $sourceUrl === '') {
+        sendJson(['error' => 'Provide either a reference link (URL) or a topic/instructions.'], 400);
+    }
+    $gemKey = trim((string) (getenv('GEMINI_API_KEY') ?: ''));
+    if ($gemKey === '') {
+        sendJson(['error' => 'Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Post Generator.'], 400);
+    }
+
+    $scrapedContext = '';
+    if ($sourceUrl !== '') {
+        $scraped = fetchPublicUrlReadableTextPhp($sourceUrl);
+        if (!empty($scraped['ok']) && !empty($scraped['text'])) {
+            $scrapedContext = "\nSource URL: {$sourceUrl}\nSource Title: " . ($scraped['title'] ?? '') . "\nExtracted Page Content:\n" . $scraped['text'];
+        } elseif ($topic === '') {
+            sendJson(['error' => $scraped['error'] ?? 'Could not fetch link text. Add a short topic description as well.'], 400);
+        }
+    }
+
+    $langDirective = $language === 'hi'
+        ? 'Write the main summary, content, highlights, and dates in natural, clear Hindi (Devanagari script). Keep titleHi in Hindi and title in clean English/Hinglish for clarity.'
+        : ($language === 'bilingual'
+            ? 'Write bilingual Hindi + English content so both Hindi and English readers understand every key requirement, step, and date clearly.'
+            : 'Write the post cleanly in English (and provide an accurate Hindi titleHi translation).');
+
+    $aiPrompt = "You are an expert Indian Cyber Cafe / Digital Seva Kendra / AutoPrint portal content creator.\nCreate an informative, well-structured, accurate portal post for customers.\n{$langDirective}"
+        . ($categoryHint !== '' ? "\nPreferred Category: {$categoryHint}" : '')
+        . ($topic !== '' ? "\nTopic / Prompt: {$topic}" : '')
+        . $scrapedContext
+        . ($includeLinkedForm ? "\nAlso generate suggestedFormFields array (each with id, label, labelHi, type, required, options) so customers can fill out an application form attached to this post." : '')
+        . "\nRespond strictly with JSON containing: title, titleHi, category, summary, content, highlights (string array), importantDates (array of {label, value}), importantLinks (array of {label, url}), tags (string array), ctaLabel, suggestedFormFields.";
+
+    $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=' . rawurlencode($gemKey));
+    $payload = json_encode([
+        'contents' => [['parts' => [['text' => $aiPrompt]]]],
+        'generationConfig' => ['responseMimeType' => 'application/json'],
+    ]);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30]);
+    $rawResp = curl_exec($ch);
+    curl_close($ch);
+    $dec = is_string($rawResp) ? json_decode($rawResp, true) : null;
+    $txtJson = (string) ($dec['candidates'][0]['content']['parts'][0]['text'] ?? '{}');
+    $raw = json_decode($txtJson, true);
+    if (!is_array($raw) || (empty($raw['title']) && empty($raw['content']))) {
+        sendJson(['error' => 'AI Post Generator could not generate a structured post. Try refining the topic.'], 502);
+    }
+
+    $links = sanitizePortalPostLinksPhp($raw['importantLinks'] ?? null) ?? [];
+    if ($sourceUrl !== '' && isSafeExternalHttpUrlPhp($sourceUrl)) {
+        $hasSrc = false;
+        foreach ($links as $l) {
+            if (($l['url'] ?? '') === $sourceUrl) {
+                $hasSrc = true;
+                break;
+            }
+        }
+        if (!$hasSrc) {
+            array_unshift($links, ['label' => $language === 'hi' ? 'आधिकारिक / संदर्भ लिंक' : 'Reference Link', 'url' => $sourceUrl]);
+        }
+    }
+    $highlights = [];
+    foreach (array_slice((array) ($raw['highlights'] ?? []), 0, 12) as $h) {
+        $ht = substr(trim((string) $h), 0, 220);
+        if ($ht !== '') {
+            $highlights[] = $ht;
+        }
+    }
+    $tags = [];
+    foreach (array_slice((array) ($raw['tags'] ?? []), 0, 10) as $tg) {
+        $tt = substr(trim((string) $tg), 0, 40);
+        if ($tt !== '') {
+            $tags[] = $tt;
+        }
+    }
+    sendJson([
+        'ok' => true,
+        'draft' => [
+            'title' => substr(trim((string) ($raw['title'] ?? $topic ?: 'Portal Update')), 0, 140),
+            'titleHi' => substr(trim((string) ($raw['titleHi'] ?? '')), 0, 140),
+            'category' => substr(trim((string) ($raw['category'] ?? $categoryHint ?: 'Update')), 0, 50),
+            'language' => $language,
+            'summary' => substr(trim((string) ($raw['summary'] ?? '')), 0, 500),
+            'content' => substr(trim((string) ($raw['content'] ?? '')), 0, 15000),
+            'highlights' => $highlights,
+            'importantDates' => sanitizePortalPostDatesPhp($raw['importantDates'] ?? null) ?? [],
+            'importantLinks' => $links,
+            'tags' => $tags,
+            'ctaLabel' => substr(trim((string) ($raw['ctaLabel'] ?? '')), 0, 60),
+            'sourceUrl' => $sourceUrl !== '' ? $sourceUrl : null,
+            'suggestedFormFields' => $includeLinkedForm ? sanitizeServiceFieldsPhp($raw['suggestedFormFields'] ?? []) : [],
+        ],
+    ]);
+}
+
+if ($route === '/api/admin/posts' && $method === 'POST') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $body = getJsonBody();
+    $title = substr(trim((string) ($body['title'] ?? $body['titleHi'] ?? '')), 0, 160);
+    if ($title === '') {
+        sendJson(['error' => 'Post title is required.'], 400);
+    }
+    $scope = (($session['role'] ?? '') === 'super_admin' && ($body['scope'] ?? '') === 'global') ? 'global' : 'shop';
+    $shopId = $scope === 'global'
+        ? 'global'
+        : (function () use ($session, $state, $body): string {
+            $eff = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? ''));
+            return $eff === 'all' ? (string) ($state['shops'][0]['id'] ?? '') : $eff;
+        })();
+    $language = in_array((string) ($body['language'] ?? ''), ['en', 'bilingual'], true) ? (string) $body['language'] : 'hi';
+    $ctaCheck = normalizeAnnouncementLinkUrlPhp($body['ctaUrl'] ?? '');
+    $coverImg = sanitizeAdImageUrlPhp($body['coverImageUrl'] ?? '');
+    $now = gmdate('c');
+
+    $post = [
+        'id' => 'post-' . substr(uuidv4(), 0, 8),
+        'shopId' => $shopId,
+        'scope' => $scope,
+        'title' => $title,
+        'category' => substr(trim((string) ($body['category'] ?? 'General')), 0, 50) ?: 'General',
+        'language' => $language,
+        'summary' => substr(trim((string) ($body['summary'] ?? '')), 0, 600),
+        'content' => substr(trim((string) ($body['content'] ?? '')), 0, 20000),
+        'featured' => !empty($body['featured']),
+        'published' => ($body['published'] ?? true) !== false,
+        'aiGenerated' => !empty($body['aiGenerated']),
+        'createdByRole' => $session['role'],
+        'createdAt' => $now,
+        'updatedAt' => $now,
+    ];
+    if (!empty($body['titleHi']) && is_string($body['titleHi'])) {
+        $post['titleHi'] = substr(trim($body['titleHi']), 0, 160);
+    }
+    if (is_array($body['highlights'] ?? null) && count($body['highlights']) > 0) {
+        $hl = array_values(array_filter(array_map(static fn($h) => substr(trim((string) $h), 0, 220), $body['highlights'])));
+        if (count($hl) > 0) {
+            $post['highlights'] = array_slice($hl, 0, 15);
+        }
+    }
+    $dates = sanitizePortalPostDatesPhp($body['importantDates'] ?? null);
+    if ($dates !== null) {
+        $post['importantDates'] = $dates;
+    }
+    $links = sanitizePortalPostLinksPhp($body['importantLinks'] ?? null);
+    if ($links !== null) {
+        $post['importantLinks'] = $links;
+    }
+    if (is_array($body['tags'] ?? null) && count($body['tags']) > 0) {
+        $tgs = array_values(array_filter(array_map(static fn($t) => substr(trim((string) $t), 0, 40), $body['tags'])));
+        if (count($tgs) > 0) {
+            $post['tags'] = array_slice($tgs, 0, 10);
+        }
+    }
+    if (!empty($body['sourceUrl']) && is_string($body['sourceUrl'])) {
+        $post['sourceUrl'] = substr(trim($body['sourceUrl']), 0, 600);
+    }
+    if (!empty($body['linkedServiceId']) && is_string($body['linkedServiceId'])) {
+        $post['linkedServiceId'] = substr(trim($body['linkedServiceId']), 0, 80);
+    }
+    if (!empty($body['ctaLabel']) && is_string($body['ctaLabel'])) {
+        $post['ctaLabel'] = substr(trim($body['ctaLabel']), 0, 60);
+    }
+    if (!empty($ctaCheck['valid']) && !empty($ctaCheck['value'])) {
+        $post['ctaUrl'] = $ctaCheck['value'];
+    }
+    if ($coverImg !== '') {
+        $post['coverImageUrl'] = $coverImg;
+    }
+
+    if (!isset($state['posts']) || !is_array($state['posts'])) {
+        $state['posts'] = [];
+    }
+    array_unshift($state['posts'], $post);
+    saveState($pdo, $state);
+    sendJson(['post' => $post], 201);
+}
+
+if (preg_match('#^/api/admin/posts/([^/]+)$#', $route, $m) && $method === 'PUT') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    $pIdx = -1;
+    foreach ($state['posts'] as $idx => $p) {
+        if (($p['id'] ?? '') === $m[1]) {
+            $pIdx = $idx;
+            break;
+        }
+    }
+    if ($pIdx < 0) {
+        sendJson(['error' => 'Post not found.'], 404);
+    }
+    if (($session['role'] ?? '') === 'shop_owner' && (($state['posts'][$pIdx]['scope'] ?? '') === 'global' || ($state['posts'][$pIdx]['shopId'] ?? '') !== ($session['shopId'] ?? ''))) {
+        sendJson(['error' => 'Only Main Admin can edit global or another shop posts.'], 403);
+    }
+    $body = getJsonBody();
+    if (!empty($body['title']) && is_string($body['title'])) {
+        $state['posts'][$pIdx]['title'] = substr(trim($body['title']), 0, 160);
+    }
+    if (array_key_exists('titleHi', $body)) {
+        $th = substr(trim((string) ($body['titleHi'] ?? '')), 0, 160);
+        if ($th !== '') {
+            $state['posts'][$pIdx]['titleHi'] = $th;
+        } else {
+            unset($state['posts'][$pIdx]['titleHi']);
+        }
+    }
+    if (!empty($body['category']) && is_string($body['category'])) {
+        $state['posts'][$pIdx]['category'] = substr(trim($body['category']), 0, 50);
+    }
+    if (in_array((string) ($body['language'] ?? ''), ['hi', 'en', 'bilingual'], true)) {
+        $state['posts'][$pIdx]['language'] = (string) $body['language'];
+    }
+    if (isset($body['summary']) && is_string($body['summary'])) {
+        $state['posts'][$pIdx]['summary'] = substr(trim($body['summary']), 0, 600);
+    }
+    if (isset($body['content']) && is_string($body['content'])) {
+        $state['posts'][$pIdx]['content'] = substr(trim($body['content']), 0, 20000);
+    }
+    if (is_array($body['highlights'] ?? null)) {
+        $state['posts'][$pIdx]['highlights'] = array_slice(array_values(array_filter(array_map(static fn($h) => substr(trim((string) $h), 0, 220), $body['highlights']))), 0, 15);
+    }
+    if (array_key_exists('importantDates', $body)) {
+        $d = sanitizePortalPostDatesPhp($body['importantDates']);
+        if ($d !== null) {
+            $state['posts'][$pIdx]['importantDates'] = $d;
+        } else {
+            unset($state['posts'][$pIdx]['importantDates']);
+        }
+    }
+    if (array_key_exists('importantLinks', $body)) {
+        $l = sanitizePortalPostLinksPhp($body['importantLinks']);
+        if ($l !== null) {
+            $state['posts'][$pIdx]['importantLinks'] = $l;
+        } else {
+            unset($state['posts'][$pIdx]['importantLinks']);
+        }
+    }
+    if (is_array($body['tags'] ?? null)) {
+        $state['posts'][$pIdx]['tags'] = array_slice(array_values(array_filter(array_map(static fn($t) => substr(trim((string) $t), 0, 40), $body['tags']))), 0, 10);
+    }
+    if (array_key_exists('linkedServiceId', $body)) {
+        $ls = substr(trim((string) ($body['linkedServiceId'] ?? '')), 0, 80);
+        if ($ls !== '') {
+            $state['posts'][$pIdx]['linkedServiceId'] = $ls;
+        } else {
+            unset($state['posts'][$pIdx]['linkedServiceId']);
+        }
+    }
+    if (array_key_exists('ctaLabel', $body)) {
+        $cl = substr(trim((string) ($body['ctaLabel'] ?? '')), 0, 60);
+        if ($cl !== '') {
+            $state['posts'][$pIdx]['ctaLabel'] = $cl;
+        } else {
+            unset($state['posts'][$pIdx]['ctaLabel']);
+        }
+    }
+    if (array_key_exists('ctaUrl', $body)) {
+        $cu = normalizeAnnouncementLinkUrlPhp($body['ctaUrl'] ?? '');
+        if (!empty($cu['valid']) && !empty($cu['value'])) {
+            $state['posts'][$pIdx]['ctaUrl'] = $cu['value'];
+        } elseif (($body['ctaUrl'] ?? '') === '') {
+            unset($state['posts'][$pIdx]['ctaUrl']);
+        }
+    }
+    if (array_key_exists('coverImageUrl', $body)) {
+        $ci = sanitizeAdImageUrlPhp($body['coverImageUrl'] ?? '');
+        if ($ci !== '') {
+            $state['posts'][$pIdx]['coverImageUrl'] = $ci;
+        } else {
+            unset($state['posts'][$pIdx]['coverImageUrl']);
+        }
+    }
+    if (array_key_exists('featured', $body)) {
+        $state['posts'][$pIdx]['featured'] = (bool) $body['featured'];
+    }
+    if (array_key_exists('published', $body)) {
+        $state['posts'][$pIdx]['published'] = (bool) $body['published'];
+    }
+    $state['posts'][$pIdx]['updatedAt'] = gmdate('c');
+    saveState($pdo, $state);
+    sendJson(['post' => $state['posts'][$pIdx]]);
+}
+
+if (preg_match('#^/api/admin/posts/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'digitalServices');
+    foreach ($state['posts'] as $idx => $p) {
+        if (($p['id'] ?? '') === $m[1]) {
+            if (($session['role'] ?? '') === 'shop_owner' && (($p['scope'] ?? '') === 'global' || ($p['shopId'] ?? '') !== ($session['shopId'] ?? ''))) {
+                sendJson(['error' => 'Access denied.'], 403);
+            }
+            array_splice($state['posts'], $idx, 1);
+            saveState($pdo, $state);
+            sendJson(['ok' => true]);
+        }
+    }
+    sendJson(['error' => 'Post not found.'], 404);
+}
+
+if ($route === '/api/admin/ads' && $method === 'GET') {
+    $session = requireAdmin();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($_GET['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
+    sendJson(['shopId' => $shop['id'], 'shopName' => $shop['settings']['shopName'], 'adsense' => $shop['settings']['adsense']]);
+}
+
+if ($route === '/api/admin/ads' && $method === 'PUT') {
+    $session = requireAdmin();
+    $body = getJsonBody();
+    $effectiveScope = resolveAuthorizedShopScopePhp($session, $state, (string) ($body['shopId'] ?? $_GET['shopId'] ?? ''));
+    $shop = resolveShop($state, $effectiveScope === 'all' ? '' : $effectiveScope);
+    $nextAdsense = sanitizeAdSenseAndManualAdsPhp($body['adsense'] ?? null, $shop['settings']['adsense'] ?? defaultSettings()['adsense']);
+
+    if ($nextAdsense['publisherId'] !== '' && !preg_match('/^ca-pub-\d{10,20}$/i', $nextAdsense['publisherId'])) {
+        sendJson(['error' => 'Invalid Google AdSense Publisher ID (expected ca-pub-XXXXXXXXXXXXXXXX).'], 400);
+    }
+    if ($nextAdsense['enabled'] && $nextAdsense['publisherId'] === '') {
+        sendJson(['error' => 'Enter your Google AdSense Publisher ID (ca-pub-...) to enable AdSense.'], 400);
+    }
+    foreach (['topBannerSlotId', 'bottomBannerSlotId', 'postInlineSlotId', 'formSidebarSlotId'] as $sk) {
+        if ($nextAdsense[$sk] !== '' && !preg_match('/^\d{6,20}$/', $nextAdsense[$sk])) {
+            sendJson(['error' => 'AdSense Slot IDs must contain digits only (6-20 digits).'], 400);
+        }
+    }
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') === $shop['id']) {
+            $state['shops'][$sIdx]['settings']['adsense'] = $nextAdsense;
+            break;
+        }
+    }
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'shopId' => $shop['id'], 'adsense' => $nextAdsense]);
+}
+
+if (preg_match('#^/api/public/ads/([^/]+)/track$#', $route, $m) && $method === 'POST') {
+    $body = getJsonBody();
+    $shop = resolveShop($state, (string) ($_GET['shop'] ?? $body['shopId'] ?? ''));
+    $event = (($body['event'] ?? '') === 'click') ? 'click' : 'view';
+    $updated = false;
+    $views = 0;
+    $clicks = 0;
+    foreach ($state['shops'] as $sIdx => $sh) {
+        if (($sh['id'] ?? '') !== $shop['id']) {
+            continue;
+        }
+        $ads = is_array($sh['settings']['adsense']['manualAds'] ?? null) ? $sh['settings']['adsense']['manualAds'] : [];
+        foreach ($ads as $aIdx => $ad) {
+            if (($ad['id'] ?? '') === $m[1]) {
+                if ($event === 'click') {
+                    $ads[$aIdx]['clicks'] = (int) ($ads[$aIdx]['clicks'] ?? 0) + 1;
+                } else {
+                    $ads[$aIdx]['views'] = (int) ($ads[$aIdx]['views'] ?? 0) + 1;
+                }
+                $views = (int) $ads[$aIdx]['views'];
+                $clicks = (int) $ads[$aIdx]['clicks'];
+                $state['shops'][$sIdx]['settings']['adsense']['manualAds'] = $ads;
+                $updated = true;
+                break;
+            }
+        }
+        break;
+    }
+    if ($updated) {
+        saveState($pdo, $state);
+    }
+    sendJson(['ok' => $updated, 'views' => $views, 'clicks' => $clicks]);
+}
+
 // 31. Offline + Online Bidirectional Sync Engine & Main-Admin Form Automation APIs
 function processOfflineMutationsPhp(?PDO $pdo, array &$state, array $mutations, array $session): array
 {
@@ -9161,7 +11314,7 @@ if ($route === '/api/admin/offline-sync' && $method === 'POST') {
 }
 
 if ($route === '/api/admin/form-automation' && $method === 'GET') {
-    requireSuperAdmin();
+    $session = assertFormAutomationAccessPhp($state);
     $templates = array_map('maskAutomationTemplatePhp', $state['formAutomationTemplates'] ?? defaultFormAutomationTemplatesPhp());
     $customerHintsMap = [];
     foreach ($state['customerAccounts'] ?? [] as $acc) {
@@ -9189,6 +11342,20 @@ if ($route === '/api/admin/form-automation' && $method === 'GET') {
             }
         }
     }
+    $presetCheck = defaultFormAutomationTemplatesPhp();
+    $upgradableCount = 0;
+    foreach ($presetCheck as $p) {
+        $existingMatch = null;
+        foreach ($templates as $t) {
+            if (($t['id'] ?? '') === ($p['id'] ?? '') || (!empty($p['presetKey']) && ($t['presetKey'] ?? '') === $p['presetKey'])) {
+                $existingMatch = $t;
+                break;
+            }
+        }
+        if ($existingMatch === null || ((int) ($existingMatch['version'] ?? 1)) < ((int) ($p['version'] ?? 3))) {
+            $upgradableCount++;
+        }
+    }
     sendJson([
         'templates' => $templates,
         'runs' => array_slice($state['formAutomationRuns'] ?? [], 0, 30),
@@ -9196,23 +11363,165 @@ if ($route === '/api/admin/form-automation' && $method === 'GET') {
         'customerHints' => array_values(array_slice($customerHintsMap, 0, 120)),
         'primaryShopAgentOnline' => isShopPcAgentOnlinePhp($state['shops'][0]),
         'primaryShopName' => (string) ($state['shops'][0]['settings']['shopName'] ?? 'Main Shop'),
-        'latestPresetVersion' => 2,
-        'upgradableCount' => 0,
+        'latestPresetVersion' => 3,
+        'upgradableCount' => $upgradableCount,
         'inspectPending' => $state['formAutomationInspectRequest'] ?? null,
         'inspectResult' => $state['formAutomationInspectResult'] ?? null,
+        'learnSession' => $state['formAutomationLearnSession'] ?? null,
+        'installedBrowsers' => $state['installedAutomationBrowsers'] ?? [],
+        'browserPreference' => $state['automationBrowserPreference'] ?? ['mode' => 'auto'],
+        'geminiConfigured' => trim((string) (getenv('GEMINI_API_KEY') ?: '')) !== '',
     ]);
 }
 
-if ($route === '/api/admin/form-automation/upgrade-presets' && $method === 'POST') {
-    requireSuperAdmin();
-    $cur = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
-    $state['formAutomationTemplates'] = $cur;
+if ($route === '/api/admin/form-automation/browser' && $method === 'PUT') {
+    assertFormAutomationAccessPhp($state);
+    $b = getJsonBody();
+    $mode = in_array((string) ($b['mode'] ?? ''), ['browser_id', 'custom_path'], true) ? (string) $b['mode'] : 'auto';
+    $exe = preg_replace('/[\0\r\n"\'`;|&<>]/', '', trim((string) ($b['executablePath'] ?? '')));
+    if ($exe !== '' && !preg_match('/\.exe$/i', $exe)) {
+        $exe = '';
+    }
+    $pref = [
+        'mode' => ($mode === 'custom_path' && $exe === '') ? 'auto' : $mode,
+        'browserId' => substr(trim((string) ($b['browserId'] ?? '')), 0, 40) ?: null,
+        'browserName' => substr(trim((string) ($b['browserName'] ?? '')), 0, 80) ?: null,
+        'executablePath' => $exe !== '' ? substr($exe, 0, 260) : null,
+        'updatedAt' => gmdate('c'),
+    ];
+    $state['automationBrowserPreference'] = $pref;
     saveState($pdo, $state);
-    sendJson(['ok' => true, 'addedCount' => 0, 'upgradedCount' => 0, 'templates' => array_map('maskAutomationTemplatePhp', $cur)]);
+    sendJson(['ok' => true, 'browserPreference' => $pref]);
+}
+
+if ($route === '/api/admin/form-automation/browsers/refresh' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    $state['pendingBrowserScan'] = true;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'requested' => true]);
+}
+
+if ($route === '/api/admin/form-automation/learn/start' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    $b = getJsonBody();
+    $rawUrl = trim((string) ($b['portalUrl'] ?? ''));
+    if ($rawUrl === '' || !isSafeExternalHttpUrlPhp($rawUrl)) {
+        sendJson(['error' => 'Valid http:// or https:// portal URL is required to start Learn Mode.'], 400);
+    }
+    $pref = $state['automationBrowserPreference'] ?? ['mode' => 'auto'];
+    $now = gmdate('c');
+    $sess = [
+        'id' => 'lrn-' . substr(uuidv4(), 0, 8),
+        'templateId' => !empty($b['templateId']) ? (string) $b['templateId'] : null,
+        'portalName' => substr(trim((string) ($b['portalName'] ?? 'Learned Form')), 0, 100),
+        'portalUrl' => $rawUrl,
+        'browserId' => !empty($b['browserId']) ? (string) $b['browserId'] : ($pref['browserId'] ?? null),
+        'browserExecutablePath' => !empty($b['browserExecutablePath']) ? (string) $b['browserExecutablePath'] : ($pref['executablePath'] ?? null),
+        'active' => true,
+        'startedAt' => $now,
+        'updatedAt' => $now,
+        'events' => [],
+    ];
+    $state['formAutomationLearnSession'] = $sess;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'learnSession' => $sess]);
+}
+
+if ($route === '/api/admin/form-automation/learn/stop' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    if (!empty($state['formAutomationLearnSession'])) {
+        $state['formAutomationLearnSession']['active'] = false;
+        $state['formAutomationLearnSession']['updatedAt'] = gmdate('c');
+        saveState($pdo, $state);
+    }
+    sendJson(['ok' => true, 'learnSession' => $state['formAutomationLearnSession'] ?? null]);
+}
+
+if ($route === '/api/admin/form-automation/learn/clear' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    $state['formAutomationLearnSession'] = null;
+    saveState($pdo, $state);
+    sendJson(['ok' => true]);
+}
+
+if ($route === '/api/admin/form-automation/learn/compile' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    $b = getJsonBody();
+    $sess = $state['formAutomationLearnSession'] ?? null;
+    $events = is_array($b['events'] ?? null) ? $b['events'] : (is_array($sess['events'] ?? null) ? $sess['events'] : []);
+    if (count($events) === 0) {
+        sendJson(['error' => 'No recorded actions found yet.'], 400);
+    }
+    $now = gmdate('c');
+    $portalUrl = (string) ($b['portalUrl'] ?? ($sess['portalUrl'] ?? ($events[0]['pageUrl'] ?? '')));
+    $portalName = substr(trim((string) ($b['portalName'] ?? ($sess['portalName'] ?? 'Learned Form'))), 0, 100);
+    $list = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
+    $mappings = [];
+    $steps = [];
+    foreach ($events as $ev) {
+        $act = (string) ($ev['action'] ?? 'click');
+        $sel = (string) ($ev['selector'] ?? '');
+        if ($act === 'click' && $sel !== '') {
+            $steps[] = ['id' => 'ls-' . (count($steps) + 1), 'order' => count($steps) + 1, 'action' => 'click', 'stage' => 'service_nav', 'label' => 'Click: ' . ((string) ($ev['fallbackText'] ?? $sel)), 'selector' => $sel, 'fallbackText' => (string) ($ev['fallbackText'] ?? '')];
+        } elseif (($act === 'input' || $act === 'select') && empty($ev['isSensitive']) && $sel !== '') {
+            $sk = (string) ($ev['suggestedSourceKey'] ?? 'custom_field');
+            $mappings[] = ['id' => 'lrn-' . (count($mappings) + 1), 'portalLabel' => (string) ($ev['label'] ?? $sk), 'portalSelector' => $sel, 'sourceType' => in_array($sk, ['customerName', 'customerPhone'], true) ? 'customer_profile' : 'service_field', 'sourceKey' => $sk, 'language' => 'both', 'fieldType' => $act === 'select' ? 'select' : 'text'];
+        }
+    }
+    $compiled = [
+        'id' => !empty($b['templateId']) ? (string) $b['templateId'] : ('auto-' . substr(uuidv4(), 0, 8)),
+        'version' => 3,
+        'name' => $portalName,
+        'nameHi' => $portalName,
+        'category' => 'Learned / Custom Form',
+        'portalType' => 'custom',
+        'authMode' => 'login_captcha_otp',
+        'portalUrl' => $portalUrl,
+        'loginUrl' => $portalUrl,
+        'usernameSelector' => 'input[name*="user" i]',
+        'passwordSelector' => 'input[type="password"]',
+        'captchaSelector' => 'img[src*="captcha" i], img[id*="captcha" i]',
+        'autoSolveCaptcha' => true,
+        'loginSubmitSelector' => 'button[type="submit"], input[type="submit"]',
+        'otpPromptKeywords' => ['otp'],
+        'serviceSelectKeywords' => [],
+        'selfDeclarationUploadSelector' => 'input[type="file"]',
+        'submitButtonSelector' => 'button[type="submit"], input[type="submit"]',
+        'portalUsername' => '',
+        'portalPassword' => '',
+        'selfDocTitle' => $portalName . ' Declaration',
+        'selfDocBodyTemplate' => 'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि समस्त विवरण सत्य है।',
+        'fieldMappings' => $mappings,
+        'learnedSteps' => $steps,
+        'learnedVerified' => true,
+        'lastLearnedAt' => $now,
+        'active' => true,
+        'createdAt' => $now,
+        'updatedAt' => $now,
+    ];
+    array_unshift($list, $compiled);
+    $state['formAutomationTemplates'] = $list;
+    $state['formAutomationLearnSession'] = null;
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'template' => maskAutomationTemplatePhp($compiled), 'stepsCount' => count($steps), 'fieldsCount' => count($mappings)]);
+}
+
+if ($route === '/api/admin/form-automation/upgrade-presets' && $method === 'POST') {
+    assertFormAutomationAccessPhp($state);
+    $cur = is_array($state['formAutomationTemplates'] ?? null) ? $state['formAutomationTemplates'] : defaultFormAutomationTemplatesPhp();
+    $upgraded = upgradeFormAutomationTemplatesPhp($cur, false);
+    $state['formAutomationTemplates'] = $upgraded['templates'];
+    saveState($pdo, $state);
+    sendJson([
+        'ok' => true,
+        'addedCount' => $upgraded['addedCount'],
+        'upgradedCount' => $upgraded['upgradedCount'],
+        'templates' => array_map('maskAutomationTemplatePhp', $upgraded['templates']),
+    ]);
 }
 
 if ($route === '/api/admin/form-automation/import' && $method === 'POST') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $b = getJsonBody();
     $incoming = is_array($b['templates'] ?? null) ? $b['templates'] : [];
     if (count($incoming) === 0) {
@@ -9239,12 +11548,15 @@ if ($route === '/api/admin/form-automation/import' && $method === 'POST') {
 }
 
 if ($route === '/api/admin/form-automation/inspect' && $method === 'POST') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $b = getJsonBody();
     $rawUrl = trim((string) ($b['targetUrl'] ?? ''));
     $req = ['requestId' => 'insp-' . substr(uuidv4(), 0, 8), 'requestedAt' => gmdate('c')];
     if ($rawUrl !== '' && isSafeExternalHttpUrlPhp($rawUrl)) {
         $req['targetUrl'] = $rawUrl;
+    }
+    if (!empty($b['forceNavigate'])) {
+        $req['forceNavigate'] = true;
     }
     $state['formAutomationInspectRequest'] = $req;
     $state['formAutomationInspectResult'] = null;
@@ -9253,7 +11565,7 @@ if ($route === '/api/admin/form-automation/inspect' && $method === 'POST') {
 }
 
 if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $b = getJsonBody();
     $name = substr(trim((string) ($b['name'] ?? '')), 0, 100);
     $portalUrl = substr(trim((string) ($b['portalUrl'] ?? '')), 0, 300);
@@ -9297,6 +11609,9 @@ if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
                 'fieldType' => (string) ($m['fieldType'] ?? 'text'),
                 'placeholderHint' => substr(trim((string) ($m['placeholderHint'] ?? '')), 0, 80),
                 'staticValue' => substr(trim((string) ($m['staticValue'] ?? '')), 0, 140),
+                'options' => is_array($m['options'] ?? null)
+                    ? array_values(array_filter(array_map(static fn($o) => substr(trim((string) $o), 0, 80), array_slice($m['options'], 0, 60)), static fn($s) => $s !== ''))
+                    : [],
             ];
         }
     } elseif ($existing !== null) {
@@ -9314,9 +11629,12 @@ if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
         'authMode' => in_array((string) ($b['authMode'] ?? ''), ['direct_form', 'otp_only', 'login_captcha_otp'], true) ? (string) $b['authMode'] : ($existing['authMode'] ?? 'login_captcha_otp'),
         'portalUrl' => $portalUrl,
         'loginUrl' => $loginUrl,
+        'loginGatewaySelector' => substr(trim((string) ($b['loginGatewaySelector'] ?? ($existing['loginGatewaySelector'] ?? ''))), 0, 180),
+        'loginGatewayKeywords' => is_array($b['loginGatewayKeywords'] ?? null) ? array_values($b['loginGatewayKeywords']) : ($existing['loginGatewayKeywords'] ?? ['Login', 'Sign In']),
         'usernameSelector' => substr(trim((string) ($b['usernameSelector'] ?? 'input[name*="user"], input[id*="user"]')), 0, 160),
         'passwordSelector' => substr(trim((string) ($b['passwordSelector'] ?? 'input[type="password"]')), 0, 160),
         'captchaSelector' => substr(trim((string) ($b['captchaSelector'] ?? 'img[src*="captcha" i]')), 0, 160),
+        'autoSolveCaptcha' => ($b['autoSolveCaptcha'] ?? true) !== false,
         'loginSubmitSelector' => substr(trim((string) ($b['loginSubmitSelector'] ?? 'button[type="submit"], input[type="submit"]')), 0, 160),
         'otpPromptKeywords' => is_array($b['otpPromptKeywords'] ?? null)
             ? array_values(array_filter(array_map(static fn($x) => substr(trim((string) $x), 0, 40), $b['otpPromptKeywords'])))
@@ -9331,6 +11649,11 @@ if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
         'selfDocTitle' => substr(trim((string) ($b['selfDocTitle'] ?? ($existing['selfDocTitle'] ?? 'स्वप्रमाणित घोषणा पत्र (Self Declaration)'))), 0, 140),
         'selfDocBodyTemplate' => substr(trim((string) ($b['selfDocBodyTemplate'] ?? ($existing['selfDocBodyTemplate'] ?? ''))), 0, 1200),
         'fieldMappings' => $mappings,
+        'learnedSteps' => is_array($b['learnedSteps'] ?? null) ? array_slice($b['learnedSteps'], 0, 40) : ($existing['learnedSteps'] ?? []),
+        'learnedVerified' => !empty($b['learnedVerified'] ?? ($existing['learnedVerified'] ?? false)),
+        'preferredBrowserId' => isset($b['preferredBrowserId'])
+            ? (substr(trim((string) $b['preferredBrowserId']), 0, 40) ?: null)
+            : ($existing['preferredBrowserId'] ?? null),
         'active' => ($b['active'] ?? true) !== false,
         'createdAt' => (string) ($existing['createdAt'] ?? $now),
         'updatedAt' => $now,
@@ -9346,7 +11669,7 @@ if ($route === '/api/admin/form-automation/templates' && $method === 'POST') {
 }
 
 if (preg_match('#^/api/admin/form-automation/templates/([^/]+)$#', $route, $m) && $method === 'DELETE') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $list = $state['formAutomationTemplates'] ?? [];
     $filtered = array_values(array_filter($list, static fn($t) => ($t['id'] ?? '') !== $m[1]));
     if (count($filtered) === count($list)) {
@@ -9358,7 +11681,7 @@ if (preg_match('#^/api/admin/form-automation/templates/([^/]+)$#', $route, $m) &
 }
 
 if ($route === '/api/admin/form-automation/runs' && $method === 'POST') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $b = getJsonBody();
     $tpl = null;
     foreach ($state['formAutomationTemplates'] ?? defaultFormAutomationTemplatesPhp() as $t) {
@@ -9401,6 +11724,10 @@ if ($route === '/api/admin/form-automation/runs' && $method === 'POST') {
             }
         }
     }
+    $pref = $state['automationBrowserPreference'] ?? ['mode' => 'auto'];
+    $chosenBrowserId = !empty($b['browserId']) ? (string) $b['browserId'] : (!empty($tpl['preferredBrowserId']) ? (string) $tpl['preferredBrowserId'] : ($pref['browserId'] ?? 'auto'));
+    $chosenExe = !empty($b['browserExecutablePath']) ? (string) $b['browserExecutablePath'] : ($pref['executablePath'] ?? null);
+    $chosenName = !empty($b['browserName']) ? (string) $b['browserName'] : ($pref['browserName'] ?? null);
     $now = gmdate('c');
     $run = [
         'id' => 'arun-' . substr(uuidv4(), 0, 8),
@@ -9408,6 +11735,9 @@ if ($route === '/api/admin/form-automation/runs' && $method === 'POST') {
         'templateId' => (string) $tpl['id'],
         'templateName' => (string) $tpl['name'],
         'portalUrl' => (string) $tpl['portalUrl'],
+        'browserId' => $chosenBrowserId,
+        'browserName' => $chosenName,
+        'browserExecutablePath' => $chosenExe,
         'customerName' => substr(trim((string) ($b['customerName'] ?? $preparedData['customerName'] ?? 'Customer')), 0, 80),
         'customerPhone' => substr(trim((string) ($b['customerPhone'] ?? $preparedData['customerPhone'] ?? '')), 0, 15),
         'languageMode' => in_array((string) ($b['languageMode'] ?? ''), ['hi', 'en'], true) ? (string) $b['languageMode'] : 'both',
@@ -9439,7 +11769,7 @@ if ($route === '/api/admin/form-automation/runs' && $method === 'POST') {
 }
 
 if (preg_match('#^/api/admin/form-automation/runs/([^/]+)/action$#', $route, $m) && $method === 'POST') {
-    requireSuperAdmin();
+    assertFormAutomationAccessPhp($state);
     $b = getJsonBody();
     $action = trim((string) ($b['action'] ?? ''));
     $found = -1;
@@ -9489,4 +11819,716 @@ if (preg_match('#^/api/admin/form-automation/runs/([^/]+)/action$#', $route, $m)
     sendJson(['ok' => true, 'run' => $state['formAutomationRuns'][$found]]);
 }
 
+// ============================================================================
+// 32. AI Blank/Solid Page Inspection & Resume PDF Auto-Template Parser
+// ============================================================================
+if ($route === '/api/ai/inspect-page' && $method === 'POST') {
+    $b = getJsonBody();
+    $imgB64 = trim((string) ($b['imageBase64'] ?? ''));
+    $mime = trim((string) ($b['mimeType'] ?? 'image/jpeg'));
+    if (!preg_match('#^image/(png|jpeg|webp)$#i', $mime)) {
+        $mime = 'image/jpeg';
+    }
+    $filename = substr(trim((string) ($b['filename'] ?? 'document')), 0, 140);
+    $flagType = trim((string) ($b['detectedFlagType'] ?? 'solid_color'));
+    $colorHex = trim((string) ($b['detectedColorHex'] ?? '#ffffff'));
+    $textChars = max(0, (int) ($b['textCharCount'] ?? 0));
+    $flaggedPages = is_array($b['flaggedPages'] ?? null)
+        ? array_values(array_filter(array_map('intval', $b['flaggedPages']), static fn($n) => $n > 0))
+        : [1];
+    if (count($flaggedPages) === 0) {
+        $flaggedPages = [1];
+    }
+
+    $gemKey = trim((string) (getenv('GEMINI_API_KEY') ?: ''));
+    if ($gemKey === '' || strlen($imgB64) < 40) {
+        $summary = $flagType === 'all_black'
+            ? 'All-black page(s) ' . implode(', ', $flaggedPages) . " detected ({$filename}) without readable content."
+            : ($flagType === 'all_white'
+                ? 'Blank white page(s) ' . implode(', ', $flaggedPages) . " detected ({$filename}) without readable content."
+                : 'Solid monochrome page(s) ' . implode(', ', $flaggedPages) . " ({$colorHex}) detected.");
+        sendJson(['aiVerified' => false, 'isBlankOrSolidColor' => true, 'summary' => $summary]);
+    }
+
+    $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=' . rawurlencode($gemKey));
+    $payload = json_encode([
+        'contents' => [[
+            'parts' => [
+                ['inlineData' => ['mimeType' => $mime, 'data' => substr($imgB64, 0, 1500000)]],
+                ['text' => "Inspect this low-res print preview image for file \"{$filename}\" (extracted text chars={$textChars}, pixel check={$flagType} {$colorHex}). Determine whether this page is genuinely empty/blank/all-black/solid monochrome with NO readable text, document, or photo. Respond strictly with JSON {\"isBlankOrSolidColor\":true,\"summary\":\"...\"}."],
+            ],
+        ]],
+        'generationConfig' => ['responseMimeType' => 'application/json'],
+    ]);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20]);
+    $rawResp = curl_exec($ch);
+    curl_close($ch);
+    $dec = is_string($rawResp) ? json_decode($rawResp, true) : null;
+    $txtJson = (string) ($dec['candidates'][0]['content']['parts'][0]['text'] ?? '{}');
+    $parsed = json_decode($txtJson, true);
+    if (!is_array($parsed)) {
+        sendJson([
+            'aiVerified' => false,
+            'isBlankOrSolidColor' => true,
+            'summary' => 'Monochrome or blank page flagged for Shop Admin verification.',
+        ]);
+    }
+    sendJson([
+        'aiVerified' => true,
+        'isBlankOrSolidColor' => ($parsed['isBlankOrSolidColor'] ?? true) !== false,
+        'summary' => substr(trim((string) ($parsed['summary'] ?? '')), 0, 200) ?: "AI checked {$filename}.",
+    ]);
+}
+
+function parseResumeTextFallbackPhp(string $rawText, string $filename = 'resume.pdf'): array
+{
+    $clean = str_replace("\r", '', $rawText);
+    $lines = array_values(array_filter(array_map('trim', preg_split('/\n|\s{3,}/', $clean) ?: []), static fn($l) => $l !== ''));
+    preg_match('/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i', $clean, $emailM);
+    preg_match('/(?:\+?\d[\d\s-]{8,14}\d)/', $clean, $phoneM);
+    preg_match('#(?:https?://|linkedin\.com/in/|github\.com/)[^\s,]+#i', $clean, $linkM);
+    $firstName = '';
+    foreach ($lines as $l) {
+        if (strlen($l) >= 3 && strlen($l) <= 50 && !str_contains($l, '@') && !preg_match('/resume|curriculum vitae|biodata/i', $l) && !preg_match('/^\+?\d[\d\s-]{7,}$/', $l)) {
+            $firstName = $l;
+            break;
+        }
+    }
+    if ($firstName === '') {
+        $firstName = preg_replace('/[_-]+/', ' ', preg_replace('/\.pdf$/i', '', $filename)) ?: 'Applicant';
+    }
+    $lower = strtolower($clean);
+    $tpl = 'modern';
+    $accent = '#1d4ed8';
+    if (preg_match('/biodata|father|dob|date of birth|caste|religion|marital/i', $lower)) {
+        $tpl = 'govt_biodata';
+        $accent = '#b45309';
+    } elseif (preg_match('/react|typescript|python|java|docker|kubernetes|software|developer/i', $lower)) {
+        $tpl = 'tech_grid';
+        $accent = '#0284c7';
+    } elseif (preg_match('/director|manager|executive|vp|lead|finance|accounts/i', $lower)) {
+        $tpl = 'executive';
+        $accent = '#7c2d12';
+    } elseif (preg_match('/design|creative|figma|portfolio|ui\/ux|brand/i', $lower)) {
+        $tpl = 'creative';
+        $accent = '#7e22ce';
+    }
+    $headline = '';
+    if (isset($lines[1]) && strlen($lines[1]) < 90 && !str_contains($lines[1], '@')) {
+        $headline = $lines[1];
+    }
+    return [
+        'suggestedTemplate' => $tpl,
+        'suggestedAccentColor' => $accent,
+        'resumeData' => [
+            'template' => $tpl,
+            'accentColor' => $accent,
+            'fullName' => substr($firstName, 0, 80),
+            'headline' => substr($headline, 0, 100),
+            'email' => isset($emailM[0]) ? substr($emailM[0], 0, 100) : '',
+            'phone' => isset($phoneM[0]) ? substr(preg_replace('/\s+/', '', $phoneM[0]), -15) : '',
+            'address' => '',
+            'linkedinOrWebsite' => isset($linkM[0]) ? substr($linkM[0], 0, 140) : '',
+            'summary' => substr($clean, 0, 380),
+            'education' => [['id' => uuidv4(), 'degree' => '', 'institution' => '', 'year' => '', 'score' => '']],
+            'experience' => [['id' => uuidv4(), 'role' => '', 'organization' => '', 'duration' => '', 'details' => '']],
+            'skills' => '',
+            'languages' => 'Hindi, English',
+            'certifications' => '',
+            'declaration' => 'I hereby declare that all the information stated above is true and complete to the best of my knowledge and belief.',
+        ],
+    ];
+}
+
+if ($route === '/api/resume/parse-pdf' && $method === 'POST') {
+    $b = getJsonBody();
+    $text = substr(trim((string) ($b['text'] ?? '')), 0, 20000);
+    $imgB64 = trim((string) ($b['pageOneImageBase64'] ?? ''));
+    $filename = substr(trim((string) ($b['filename'] ?? 'resume.pdf')), 0, 120);
+    if (strlen($text) < 15 && strlen($imgB64) < 100) {
+        sendJson(['error' => 'Please select a readable PDF resume with text or clear scanned content.'], 400);
+    }
+    $fb = parseResumeTextFallbackPhp($text, $filename);
+    $gemKey = trim((string) (getenv('GEMINI_API_KEY') ?: ''));
+    if ($gemKey === '') {
+        sendJson(array_merge(['aiParsed' => false], $fb));
+    }
+    $parts = [];
+    if (strlen($imgB64) >= 100) {
+        $parts[] = ['inlineData' => ['mimeType' => 'image/jpeg', 'data' => substr($imgB64, 0, 1500000)]];
+    }
+    $parts[] = ['text' => "Extract structured resume fields from this uploaded resume PDF (\"{$filename}\") and pick the best matching template style from: classic, modern, compact, executive, minimal, creative, govt_biodata, tech_grid along with a hex accentColor. Respond strictly as JSON.\n\nExtracted PDF Text:\n{$text}"];
+    $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=' . rawurlencode($gemKey));
+    $payload = json_encode([
+        'contents' => [['parts' => $parts]],
+        'generationConfig' => ['responseMimeType' => 'application/json'],
+    ]);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 25]);
+    $rawResp = curl_exec($ch);
+    curl_close($ch);
+    $dec = is_string($rawResp) ? json_decode($rawResp, true) : null;
+    $txtJson = (string) ($dec['candidates'][0]['content']['parts'][0]['text'] ?? '{}');
+    $raw = json_decode($txtJson, true);
+    if (!is_array($raw)) {
+        sendJson(array_merge(['aiParsed' => false], $fb));
+    }
+    $validTpls = ['classic', 'modern', 'compact', 'executive', 'minimal', 'creative', 'govt_biodata', 'tech_grid'];
+    $tpl = in_array((string) ($raw['suggestedTemplate'] ?? ''), $validTpls, true) ? (string) $raw['suggestedTemplate'] : $fb['suggestedTemplate'];
+    $accentRaw = trim((string) ($raw['suggestedAccentColor'] ?? ''));
+    $accent = preg_match('/^#[0-9a-f]{3,8}$/i', $accentRaw) ? $accentRaw : $fb['suggestedAccentColor'];
+    $sanitized = sanitizeResumeDataPhp([
+        'template' => $tpl,
+        'accentColor' => $accent,
+        'fullName' => (string) ($raw['fullName'] ?? $fb['resumeData']['fullName']),
+        'headline' => (string) ($raw['headline'] ?? $fb['resumeData']['headline']),
+        'email' => (string) ($raw['email'] ?? $fb['resumeData']['email']),
+        'phone' => (string) ($raw['phone'] ?? $fb['resumeData']['phone']),
+        'address' => (string) ($raw['address'] ?? ''),
+        'linkedinOrWebsite' => (string) ($raw['linkedinOrWebsite'] ?? $fb['resumeData']['linkedinOrWebsite']),
+        'summary' => (string) ($raw['summary'] ?? $fb['resumeData']['summary']),
+        'skills' => (string) ($raw['skills'] ?? ''),
+        'languages' => (string) ($raw['languages'] ?? 'Hindi, English'),
+        'certifications' => (string) ($raw['certifications'] ?? ''),
+        'declaration' => (string) ($raw['declaration'] ?? $fb['resumeData']['declaration']),
+        'education' => !empty($raw['education']) && is_array($raw['education']) ? $raw['education'] : $fb['resumeData']['education'],
+        'experience' => !empty($raw['experience']) && is_array($raw['experience']) ? $raw['experience'] : $fb['resumeData']['experience'],
+    ]);
+    sendJson([
+        'aiParsed' => true,
+        'suggestedTemplate' => $tpl,
+        'suggestedAccentColor' => $accent,
+        'resumeData' => $sanitized ?: $fb['resumeData'],
+    ]);
+}
+
+// ============================================================================
+// 33. Live Messaging, File Sharing & Toggleable WebRTC Voice Calling APIs
+// ============================================================================
+function saveChatUploadedAttachmentPhp(?array $file): ?array
+{
+    if ($file === null || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        return null;
+    }
+    $orig = substr(basename((string) ($file['name'] ?? 'attachment.bin')), 0, 140);
+    $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
+    $extClean = preg_replace('/[^a-z0-9]/', '', $ext);
+    $stored = 'chat-' . uuidv4() . ($extClean !== '' ? '.' . $extClean : '.bin');
+    $dest = resolveUploadFilePath($stored);
+    if (!@move_uploaded_file((string) $file['tmp_name'], $dest)) {
+        if (!@rename((string) $file['tmp_name'], $dest)) {
+            $bytes = @file_get_contents((string) $file['tmp_name']);
+            if ($bytes === false || @file_put_contents($dest, $bytes) === false) {
+                return null;
+            }
+        }
+    }
+    return [
+        'id' => uuidv4(),
+        'originalFilename' => $orig,
+        'storedFilename' => $stored,
+        'mimeType' => (string) ($file['type'] ?? 'application/octet-stream'),
+        'sizeBytes' => (int) ($file['size'] ?? 0),
+    ];
+}
+
+if ($route === '/api/chat/call-settings' && $method === 'GET') {
+    $vc = $state['voiceCallSettings'] ?? ['enabled' => true, 'updatedAt' => gmdate('c')];
+    sendJson([
+        'enabled' => ($vc['enabled'] ?? true) !== false,
+        'updatedAt' => (string) ($vc['updatedAt'] ?? gmdate('c')),
+    ]);
+}
+
+if ($route === '/api/admin/chat/call-settings' && $method === 'PUT') {
+    requireSuperAdmin();
+    $b = getJsonBody();
+    $enabled = !empty($b['enabled']);
+    $state['voiceCallSettings'] = [
+        'enabled' => $enabled,
+        'updatedAt' => gmdate('c'),
+    ];
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'voiceCallSettings' => $state['voiceCallSettings']]);
+}
+
+if ($route === '/api/chat/messages' && $method === 'GET') {
+    $shop = resolveShop($state, (string) ($_GET['shopId'] ?? ''));
+    $perms = getEffectiveShopPermissionsPhp($shop);
+    if (empty($perms['chatSystem'])) {
+        sendJson(['disabled' => true, 'messages' => [], 'voiceCallEnabled' => false]);
+    }
+    $devHdr = (string) ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? '');
+    $deviceId = substr(trim((string) ($_GET['deviceId'] ?? $devHdr)), 0, 80);
+    if (strlen($deviceId) < 6) {
+        sendJson(['error' => 'Valid deviceId required.'], 400);
+    }
+    $changed = false;
+    $list = [];
+    foreach ($state['chatMessages'] as &$m) {
+        if (($m['channel'] ?? '') === 'shop_customer' && ($m['shopId'] ?? '') === $shop['id'] && ($m['deviceId'] ?? '') === $deviceId) {
+            if (empty($m['readByCustomer'])) {
+                $m['readByCustomer'] = true;
+                $changed = true;
+            }
+            $list[] = $m;
+        }
+    }
+    unset($m);
+    if ($changed) {
+        saveState($pdo, $state);
+    }
+    $vcEnabled = (($state['voiceCallSettings']['enabled'] ?? true) !== false) && !empty($perms['voiceCall']);
+    sendJson(['disabled' => false, 'voiceCallEnabled' => $vcEnabled, 'messages' => array_slice($list, -120)]);
+}
+
+function resolveChatOrCallCustomerIdentityPhp(array $state, array $opts): array {
+    $custToken = trim((string) ($opts['customerToken'] ?? ''));
+    $tokenPhone = $custToken !== '' ? verifyCustomerTokenPhp($custToken) : null;
+    if ($tokenPhone !== null && isset($state['customerAccounts'][$tokenPhone]) && is_array($state['customerAccounts'][$tokenPhone])) {
+        $acct = $state['customerAccounts'][$tokenPhone];
+        return [
+            'name' => trim((string) ($acct['name'] ?? '')) ?: (trim((string) ($opts['rawName'] ?? '')) ?: 'Customer'),
+            'phone' => (string) ($acct['phone'] ?? $tokenPhone),
+            'isRegisteredCustomer' => true,
+        ];
+    }
+    $rawPhoneNorm = normalizeTenDigitPhone((string) ($opts['rawPhone'] ?? ''));
+    if ($rawPhoneNorm !== '' && isset($state['customerAccounts'][$rawPhoneNorm]) && is_array($state['customerAccounts'][$rawPhoneNorm])) {
+        $acct = $state['customerAccounts'][$rawPhoneNorm];
+        return [
+            'name' => trim((string) ($acct['name'] ?? '')) ?: (trim((string) ($opts['rawName'] ?? '')) ?: 'Customer'),
+            'phone' => (string) ($acct['phone'] ?? $rawPhoneNorm),
+            'isRegisteredCustomer' => true,
+        ];
+    }
+    $resolvedName = substr(trim((string) ($opts['rawName'] ?? '')), 0, 60);
+    $resolvedPhone = $rawPhoneNorm !== '' ? $rawPhoneNorm : substr(trim((string) ($opts['rawPhone'] ?? '')), 0, 20);
+    $isReg = false;
+    $deviceId = (string) ($opts['deviceId'] ?? '');
+    $shopId = (string) ($opts['shopId'] ?? '');
+    if ($deviceId !== '') {
+        $jobs = $state['jobs'] ?? [];
+        for ($i = count($jobs) - 1; $i >= 0; $i--) {
+            $j = $jobs[$i];
+            if (($j['deviceId'] ?? '') !== $deviceId) continue;
+            if ($shopId !== '' && ($j['shopId'] ?? '') !== $shopId) continue;
+            $jp = normalizeTenDigitPhone((string) ($j['customerPhone'] ?? '')) ?: trim((string) ($j['customerPhone'] ?? ''));
+            $acct = $jp !== '' ? ($state['customerAccounts'][$jp] ?? null) : null;
+            if (is_array($acct)) {
+                $resolvedName = (string) ($acct['name'] ?? ($resolvedName ?: ($j['customerName'] ?? 'Customer')));
+                $resolvedPhone = (string) ($acct['phone'] ?? $jp);
+                $isReg = true;
+                break;
+            }
+            if ($resolvedPhone === '' && $jp !== '') $resolvedPhone = $jp;
+            if ($resolvedName === '' && !empty($j['customerName'])) $resolvedName = trim((string) $j['customerName']);
+            if ($resolvedName !== '' || $resolvedPhone !== '') break;
+        }
+        if ($resolvedPhone === '' || $resolvedName === '') {
+            $msgs = $state['chatMessages'] ?? [];
+            for ($i = count($msgs) - 1; $i >= 0; $i--) {
+                $m = $msgs[$i];
+                if (($m['channel'] ?? '') !== 'shop_customer' || ($m['deviceId'] ?? '') !== $deviceId || ($m['senderRole'] ?? '') !== 'customer') continue;
+                $mp = normalizeTenDigitPhone((string) ($m['senderPhone'] ?? '')) ?: trim((string) ($m['senderPhone'] ?? ''));
+                $acct = $mp !== '' ? ($state['customerAccounts'][$mp] ?? null) : null;
+                if (is_array($acct)) {
+                    $resolvedName = (string) ($acct['name'] ?? ($resolvedName ?: ($m['senderName'] ?? 'Customer')));
+                    $resolvedPhone = (string) ($acct['phone'] ?? $mp);
+                    $isReg = true;
+                    break;
+                }
+                if ($resolvedPhone === '' && $mp !== '') $resolvedPhone = $mp;
+                if ($resolvedName === '' && !empty($m['senderName']) && $m['senderName'] !== 'Customer') {
+                    $resolvedName = trim((string) $m['senderName']);
+                }
+                if (!empty($m['isRegisteredCustomer'])) $isReg = true;
+                if ($resolvedName !== '' && $resolvedPhone !== '') break;
+            }
+        }
+    }
+    return [
+        'name' => $resolvedName !== '' ? $resolvedName : 'Customer',
+        'phone' => $resolvedPhone,
+        'isRegisteredCustomer' => $isReg,
+    ];
+}
+
+if ($route === '/api/chat/messages' && $method === 'POST') {
+    $b = !empty($_POST) ? $_POST : getJsonBody();
+    $shop = resolveShop($state, (string) ($b['shopId'] ?? $_GET['shopId'] ?? ''));
+    if (empty(getEffectiveShopPermissionsPhp($shop)['chatSystem'])) {
+        sendJson(['error' => 'Chat system is disabled for this shop by Main Admin.'], 403);
+    }
+    $devHdr = (string) ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? '');
+    $deviceId = substr(trim((string) ($b['deviceId'] ?? $devHdr)), 0, 80);
+    if (strlen($deviceId) < 6) {
+        sendJson(['error' => 'Valid deviceId required.'], 400);
+    }
+    $text = substr(trim((string) ($b['text'] ?? '')), 0, 1200);
+    $att = saveChatUploadedAttachmentPhp($_FILES['file'] ?? null);
+    if ($text === '' && $att === null) {
+        sendJson(['error' => 'Enter a message or attach a file.'], 400);
+    }
+    $custTok = trim((string) ($_SERVER['HTTP_X_CUSTOMER_TOKEN'] ?? ($b['customerToken'] ?? '')));
+    $custId = resolveChatOrCallCustomerIdentityPhp($state, [
+        'customerToken' => $custTok,
+        'rawName' => (string) ($b['senderName'] ?? ''),
+        'rawPhone' => (string) ($b['senderPhone'] ?? ''),
+        'deviceId' => $deviceId,
+        'shopId' => $shop['id'],
+    ]);
+    $msg = [
+        'id' => uuidv4(),
+        'channel' => 'shop_customer',
+        'shopId' => $shop['id'],
+        'shopName' => (string) ($shop['settings']['shopName'] ?? 'PrintFlow Shop'),
+        'deviceId' => $deviceId,
+        'senderRole' => 'customer',
+        'senderName' => $custId['name'],
+        'text' => $text,
+        'createdAt' => gmdate('c'),
+        'readByCustomer' => true,
+        'readByShop' => false,
+        'readByAdmin' => false,
+    ];
+    if ($custId['phone'] !== '') {
+        $msg['senderPhone'] = $custId['phone'];
+    }
+    if ($custId['isRegisteredCustomer']) {
+        $msg['isRegisteredCustomer'] = true;
+    }
+    if ($att !== null) {
+        $msg['attachment'] = $att;
+    }
+    $state['chatMessages'][] = $msg;
+    if (count($state['chatMessages']) > 1000) {
+        $state['chatMessages'] = array_slice($state['chatMessages'], -1000);
+    }
+    saveState($pdo, $state);
+    sendJson(['message' => $msg], 201);
+}
+
+if ($route === '/api/admin/chat/threads' && $method === 'GET') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'chatSystem');
+    $isSuper = ($session['role'] ?? '') === 'super_admin';
+    $adminShopThreads = [];
+    foreach ($state['shops'] as $s) {
+        if (!$isSuper && ($s['id'] ?? '') !== ($session['shopId'] ?? '')) {
+            continue;
+        }
+        $msgs = array_values(array_filter($state['chatMessages'], static fn($m) => ($m['channel'] ?? '') === 'admin_shop' && ($m['shopId'] ?? '') === ($s['id'] ?? '')));
+        $last = count($msgs) > 0 ? $msgs[count($msgs) - 1] : null;
+        $unread = 0;
+        foreach ($msgs as $m) {
+            if ($isSuper ? empty($m['readByAdmin']) : empty($m['readByShop'])) {
+                $unread++;
+            }
+        }
+        $sName = (string) ($s['settings']['shopName'] ?? 'Shop');
+        $adminShopThreads[] = [
+            'key' => 'admin_shop::' . $s['id'],
+            'channel' => 'admin_shop',
+            'shopId' => $s['id'],
+            'shopName' => $sName,
+            'label' => $isSuper ? "{$sName} (Shop Owner)" : 'Main Admin Support',
+            'lastMessage' => $last ? ((string) ($last['text'] ?? '') ?: (!empty($last['attachment']) ? '📎 ' . ($last['attachment']['originalFilename'] ?? 'File') : '')) : '',
+            'lastAt' => $last['createdAt'] ?? ($s['createdAt'] ?? gmdate('c')),
+            'unreadCount' => $unread,
+        ];
+    }
+
+    $custMap = [];
+    foreach ($state['jobs'] as $j) {
+        if (empty($j['deviceId'])) continue;
+        if (!$isSuper && ($j['shopId'] ?? '') !== ($session['shopId'] ?? '')) continue;
+        $k = 'shop_customer::' . ($j['shopId'] ?? '') . '::' . $j['deviceId'];
+        $jPhone = normalizeTenDigitPhone((string) ($j['customerPhone'] ?? '')) ?: trim((string) ($j['customerPhone'] ?? ''));
+        $regAcct = $jPhone !== '' ? ($state['customerAccounts'][$jPhone] ?? null) : null;
+        $dName = is_array($regAcct) ? (string) ($regAcct['name'] ?? ($j['customerName'] ?? 'Customer')) : ((string) ($j['customerName'] ?? '') ?: 'Customer');
+        $dPhone = is_array($regAcct) ? (string) ($regAcct['phone'] ?? $jPhone) : $jPhone;
+        $lbl = $dPhone !== '' ? ((is_array($regAcct) ? '★ ' : '') . $dName . ' · ' . $dPhone) : ($dName . ' (' . ($j['code'] ?? '') . ')');
+        if (!isset($custMap[$k])) {
+            $custMap[$k] = [
+                'key' => $k,
+                'channel' => 'shop_customer',
+                'shopId' => $j['shopId'] ?? '',
+                'shopName' => $j['shopName'] ?? '',
+                'deviceId' => $j['deviceId'],
+                'label' => $lbl,
+                'lastMessage' => 'Job ' . ($j['code'] ?? '') . ' · ' . ($j['originalFilename'] ?? ''),
+                'lastAt' => $j['createdAt'] ?? '',
+                'unreadCount' => 0,
+            ];
+        }
+    }
+    foreach ($state['chatMessages'] as $m) {
+        if (($m['channel'] ?? '') !== 'shop_customer' || empty($m['deviceId'])) continue;
+        if (!$isSuper && ($m['shopId'] ?? '') !== ($session['shopId'] ?? '')) continue;
+        $k = 'shop_customer::' . ($m['shopId'] ?? '') . '::' . $m['deviceId'];
+        $unread = ($isSuper ? empty($m['readByAdmin']) : empty($m['readByShop'])) ? 1 : 0;
+        $preview = (string) ($m['text'] ?? '') ?: (!empty($m['attachment']) ? '📎 ' . ($m['attachment']['originalFilename'] ?? 'File') : '');
+        $mPhone = normalizeTenDigitPhone((string) ($m['senderPhone'] ?? '')) ?: trim((string) ($m['senderPhone'] ?? ''));
+        $regAcct = $mPhone !== '' ? ($state['customerAccounts'][$mPhone] ?? null) : null;
+        $mName = is_array($regAcct) ? (string) ($regAcct['name'] ?? ($m['senderName'] ?? 'Customer')) : ((($m['senderRole'] ?? '') === 'customer' ? ($m['senderName'] ?? 'Customer') : 'Customer'));
+        $mDispPhone = is_array($regAcct) ? (string) ($regAcct['phone'] ?? $mPhone) : $mPhone;
+        $betterLbl = $mDispPhone !== ''
+            ? (((is_array($regAcct) || !empty($m['isRegisteredCustomer'])) ? '★ ' : '') . $mName . ' · ' . $mDispPhone)
+            : ($mName . ' · ' . substr((string) $m['deviceId'], -6));
+        if (!isset($custMap[$k])) {
+            $custMap[$k] = [
+                'key' => $k,
+                'channel' => 'shop_customer',
+                'shopId' => $m['shopId'] ?? '',
+                'shopName' => $m['shopName'] ?? '',
+                'deviceId' => $m['deviceId'],
+                'label' => $betterLbl,
+                'lastMessage' => $preview,
+                'lastAt' => $m['createdAt'] ?? '',
+                'unreadCount' => $unread,
+            ];
+        } else {
+            if (($m['senderRole'] ?? '') === 'customer' && ($mDispPhone !== '' || is_array($regAcct))) {
+                $custMap[$k]['label'] = $betterLbl;
+            }
+            if (($m['createdAt'] ?? '') >= ($custMap[$k]['lastAt'] ?? '')) {
+                $custMap[$k]['lastMessage'] = $preview ?: $custMap[$k]['lastMessage'];
+                $custMap[$k]['lastAt'] = $m['createdAt'] ?? '';
+            }
+            $custMap[$k]['unreadCount'] += $unread;
+        }
+    }
+    $customerThreads = array_values($custMap);
+    usort($customerThreads, static fn($a, $b) => strcmp((string) ($b['lastAt'] ?? ''), (string) ($a['lastAt'] ?? '')));
+
+    sendJson([
+        'voiceCallEnabled' => ($state['voiceCallSettings']['enabled'] ?? true) !== false,
+        'adminShopThreads' => $adminShopThreads,
+        'customerThreads' => array_slice($customerThreads, 0, 80),
+    ]);
+}
+
+if ($route === '/api/admin/chat/messages' && $method === 'GET') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'chatSystem');
+    $channel = (($_GET['channel'] ?? '') === 'admin_shop') ? 'admin_shop' : 'shop_customer';
+    $shop = resolveShop($state, ($session['role'] === 'shop_owner') ? (string) ($session['shopId'] ?? '') : (string) ($_GET['shopId'] ?? ''));
+    if ($session['role'] === 'shop_owner' && $shop['id'] !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied for another shop chat thread.'], 403);
+    }
+    $deviceId = substr(trim((string) ($_GET['deviceId'] ?? '')), 0, 80);
+    $changed = false;
+    $list = [];
+    foreach ($state['chatMessages'] as &$m) {
+        if (($m['channel'] ?? '') !== $channel || ($m['shopId'] ?? '') !== $shop['id']) continue;
+        if ($channel === 'shop_customer' && $deviceId !== '' && ($m['deviceId'] ?? '') !== $deviceId) continue;
+        if ($session['role'] === 'super_admin' && empty($m['readByAdmin'])) {
+            $m['readByAdmin'] = true;
+            $changed = true;
+        }
+        if ($session['role'] === 'shop_owner' && empty($m['readByShop'])) {
+            $m['readByShop'] = true;
+            $changed = true;
+        }
+        $list[] = $m;
+    }
+    unset($m);
+    if ($changed) {
+        saveState($pdo, $state);
+    }
+    sendJson(['messages' => array_slice($list, -150)]);
+}
+
+if ($route === '/api/admin/chat/messages' && $method === 'POST') {
+    $session = requireAdmin();
+    assertShopOwnerPermissionPhp($session, $state, 'chatSystem');
+    $b = !empty($_POST) ? $_POST : getJsonBody();
+    $channel = (($b['channel'] ?? '') === 'admin_shop') ? 'admin_shop' : 'shop_customer';
+    $shop = resolveShop($state, ($session['role'] === 'shop_owner') ? (string) ($session['shopId'] ?? '') : (string) ($b['shopId'] ?? ''));
+    if ($session['role'] === 'shop_owner' && $shop['id'] !== ($session['shopId'] ?? '')) {
+        sendJson(['error' => 'Access denied for another shop chat thread.'], 403);
+    }
+    $deviceId = substr(trim((string) ($b['deviceId'] ?? '')), 0, 80);
+    if ($channel === 'shop_customer' && strlen($deviceId) < 6) {
+        sendJson(['error' => 'Target customer deviceId is required.'], 400);
+    }
+    $text = substr(trim((string) ($b['text'] ?? '')), 0, 1200);
+    $att = saveChatUploadedAttachmentPhp($_FILES['file'] ?? null);
+    if ($text === '' && $att === null) {
+        sendJson(['error' => 'Enter a message or attach a file.'], 400);
+    }
+    $isSuper = ($session['role'] ?? '') === 'super_admin';
+    $msg = [
+        'id' => uuidv4(),
+        'channel' => $channel,
+        'shopId' => $shop['id'],
+        'shopName' => (string) ($shop['settings']['shopName'] ?? 'PrintFlow Shop'),
+        'senderRole' => $isSuper ? 'super_admin' : 'shop_owner',
+        'senderName' => $isSuper ? 'Main Admin' : (string) ($shop['settings']['shopName'] ?? 'Shop Owner'),
+        'text' => $text,
+        'createdAt' => gmdate('c'),
+        'readByAdmin' => $isSuper,
+        'readByShop' => !$isSuper,
+        'readByCustomer' => false,
+    ];
+    if ($channel === 'shop_customer') {
+        $msg['deviceId'] = $deviceId;
+    }
+    if ($att !== null) {
+        $msg['attachment'] = $att;
+    }
+    $state['chatMessages'][] = $msg;
+    if (count($state['chatMessages']) > 1000) {
+        $state['chatMessages'] = array_slice($state['chatMessages'], -1000);
+    }
+    saveState($pdo, $state);
+    sendJson(['message' => $msg], 201);
+}
+
+if (preg_match('#^/api/chat/attachments/([^/]+)$#', $route, $m) && $method === 'GET') {
+    $foundMsg = null;
+    foreach ($state['chatMessages'] as $cm) {
+        if (($cm['attachment']['id'] ?? '') === $m[1]) {
+            $foundMsg = $cm;
+            break;
+        }
+    }
+    if ($foundMsg === null || empty($foundMsg['attachment'])) {
+        sendJson(['error' => 'Attachment not found.'], 404);
+    }
+    $token = getBearerToken() ?: (string) ($_GET['token'] ?? '');
+    $session = $token !== '' ? verifySessionToken($token, $state) : null;
+    $reqDev = trim((string) ($_GET['deviceId'] ?? ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? '')));
+    $adminOk = $session !== null && (($session['role'] ?? '') === 'super_admin' || (($session['role'] ?? '') === 'shop_owner' && ($session['shopId'] ?? '') === ($foundMsg['shopId'] ?? '')));
+    $custOk = ($foundMsg['channel'] ?? '') === 'shop_customer' && $reqDev !== '' && $reqDev === ($foundMsg['deviceId'] ?? '');
+    if (!$adminOk && !$custOk) {
+        sendJson(['error' => 'Access denied to this chat attachment.'], 403);
+    }
+    $fp = resolveUploadFilePath((string) $foundMsg['attachment']['storedFilename']);
+    if (!is_file($fp)) {
+        sendJson(['error' => 'Stored attachment file not found.'], 404);
+    }
+    header('X-Content-Type-Options: nosniff');
+    header('Content-Type: ' . ((string) ($foundMsg['attachment']['mimeType'] ?? 'application/octet-stream')));
+    $safeName = preg_replace('/["\r\n]/', '_', (string) ($foundMsg['attachment']['originalFilename'] ?? 'attachment'));
+    header('Content-Disposition: attachment; filename="' . $safeName . '"');
+    header('Content-Length: ' . filesize($fp));
+    readfile($fp);
+    exit;
+}
+
+if ($route === '/api/chat/call/signal' && $method === 'POST') {
+    $b = getJsonBody();
+    $token = getBearerToken();
+    $session = $token !== '' ? verifySessionToken($token, $state) : null;
+    $reqDev = substr(trim((string) ($b['deviceId'] ?? ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? ''))), 0, 80);
+    $channel = (($b['channel'] ?? '') === 'admin_shop') ? 'admin_shop' : 'shop_customer';
+    $shop = resolveShop($state, ($session && ($session['role'] ?? '') === 'shop_owner' && !empty($session['shopId'])) ? (string) $session['shopId'] : (string) ($b['shopId'] ?? ''));
+    $type = trim((string) ($b['type'] ?? ''));
+    if (!in_array($type, ['offer', 'answer', 'ice', 'ringing', 'hangup', 'reject'], true)) {
+        sendJson(['error' => 'Invalid call signal type.'], 400);
+    }
+    $callId = substr(trim((string) ($b['callId'] ?? uuidv4())), 0, 80);
+    if ($type === 'offer') {
+        if (($state['voiceCallSettings']['enabled'] ?? true) === false) {
+            sendJson(['error' => 'Voice calling is currently deactivated by Main Admin.'], 403);
+        }
+        if (empty(getEffectiveShopPermissionsPhp($shop)['voiceCall']) && (($session['role'] ?? '') !== 'super_admin')) {
+            sendJson(['error' => 'Voice calling is disabled for this shop by Main Admin.'], 403);
+        }
+    }
+    $fromPhone = '';
+    $isRegCustomer = false;
+    if ($session !== null) {
+        $fromRole = ($session['role'] ?? '') === 'super_admin' ? 'super_admin' : 'shop_owner';
+        $fromName = ($session['role'] ?? '') === 'super_admin' ? 'Main Admin' : (string) ($shop['settings']['shopName'] ?? 'Shop Owner');
+    } elseif ($channel === 'shop_customer' && strlen($reqDev) >= 6) {
+        $fromRole = 'customer';
+        $custTok = trim((string) ($_SERVER['HTTP_X_CUSTOMER_TOKEN'] ?? ($b['customerToken'] ?? '')));
+        $custId = resolveChatOrCallCustomerIdentityPhp($state, [
+            'customerToken' => $custTok,
+            'rawName' => (string) ($b['fromName'] ?? ''),
+            'rawPhone' => (string) ($b['fromPhone'] ?? ''),
+            'deviceId' => $reqDev,
+            'shopId' => $shop['id'],
+        ]);
+        $fromName = $custId['name'];
+        $fromPhone = $custId['phone'];
+        $isRegCustomer = $custId['isRegisteredCustomer'] || !empty($b['isRegisteredCustomer']);
+    } else {
+        sendJson(['error' => 'Authentication or deviceId required for call signaling.'], 401);
+    }
+    $toRaw = (string) ($b['toRole'] ?? '');
+    if (!in_array($toRaw, ['super_admin', 'shop_owner', 'customer'], true)) {
+        $toRaw = $channel === 'admin_shop'
+            ? ($fromRole === 'super_admin' ? 'shop_owner' : 'super_admin')
+            : ($fromRole === 'customer' ? 'shop_owner' : 'customer');
+    }
+    $ev = [
+        'id' => uuidv4(),
+        'callId' => $callId,
+        'channel' => $channel,
+        'shopId' => $shop['id'],
+        'fromRole' => $fromRole,
+        'fromName' => $fromName,
+        'toRole' => $toRaw,
+        'type' => $type,
+        'payload' => $b['payload'] ?? null,
+        'createdAt' => gmdate('c'),
+    ];
+    if ($fromPhone !== '') {
+        $ev['fromPhone'] = $fromPhone;
+    }
+    if ($isRegCustomer) {
+        $ev['isRegisteredCustomer'] = true;
+    }
+    if ($channel === 'shop_customer' && $reqDev !== '') {
+        $ev['deviceId'] = $reqDev;
+    }
+    $cutoff = time() - 300;
+    $kept = [];
+    foreach ($state['callSignals'] ?? [] as $s) {
+        $ts = strtotime((string) ($s['createdAt'] ?? ''));
+        if ($ts !== false && $ts >= $cutoff) {
+            $kept[] = $s;
+        }
+    }
+    $kept[] = $ev;
+    $state['callSignals'] = array_slice($kept, -200);
+    saveState($pdo, $state);
+    sendJson(['ok' => true, 'signal' => $ev]);
+}
+
+if ($route === '/api/chat/call/poll' && $method === 'GET') {
+    $token = getBearerToken();
+    $session = $token !== '' ? verifySessionToken($token, $state) : null;
+    $reqDev = substr(trim((string) ($_GET['deviceId'] ?? ($_SERVER['HTTP_X_CLIENT_DEVICE_ID'] ?? ''))), 0, 80);
+    $sinceRaw = trim((string) ($_GET['since'] ?? ''));
+    $rawCutoff = $sinceRaw !== '' ? (strtotime($sinceRaw) ?: (time() - 45)) : (time() - 45);
+    $cutoff = $rawCutoff - 2;
+    $myRole = $session !== null ? (($session['role'] ?? '') === 'super_admin' ? 'super_admin' : 'shop_owner') : 'customer';
+    $matched = [];
+    foreach ($state['callSignals'] ?? [] as $ev) {
+        $ts = strtotime((string) ($ev['createdAt'] ?? ''));
+        if ($ts === false || $ts <= $cutoff) continue;
+        if (($ev['fromRole'] ?? '') === $myRole) continue;
+        if ($session !== null) {
+            if (($session['role'] ?? '') === 'shop_owner' && ($ev['shopId'] ?? '') !== ($session['shopId'] ?? '')) continue;
+            if (($ev['toRole'] ?? '') === $myRole || ($ev['channel'] ?? '') === 'shop_customer') {
+                $matched[] = $ev;
+            }
+        } else {
+            if (($ev['channel'] ?? '') === 'shop_customer' && $reqDev !== '' && ($ev['deviceId'] ?? '') === $reqDev && ($ev['toRole'] ?? '') === 'customer') {
+                $matched[] = $ev;
+            }
+        }
+    }
+    sendJson([
+        'voiceCallEnabled' => ($state['voiceCallSettings']['enabled'] ?? true) !== false,
+        'signals' => $matched,
+        'serverTime' => gmdate('c'),
+    ]);
+}
+
 sendJson(['error' => 'API route not found: ' . $route], 404);
+

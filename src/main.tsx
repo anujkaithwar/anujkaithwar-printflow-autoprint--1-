@@ -32,31 +32,46 @@ if (typeof window !== 'undefined') {
 
 try {
   if ('serviceWorker' in navigator) {
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (refreshing) return;
-      try {
-        if (sessionStorage.getItem('pf_sw_reloaded_v1') === '1') return;
-        sessionStorage.setItem('pf_sw_reloaded_v1', '1');
-      } catch {
-        // Ignore sessionStorage errors
-      }
-      refreshing = true;
-      window.location.reload();
-    });
-  }
+    if (import.meta.env.DEV) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          regs.forEach((r) => {
+            r.unregister().catch(() => {});
+          });
+        })
+        .catch(() => {});
+    } else {
+      let refreshing = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (refreshing) return;
+        try {
+          const lastReload = Number(sessionStorage.getItem('pf_sw_reload_ts') || '0');
+          if (Date.now() - lastReload < 8000) return;
+          sessionStorage.setItem('pf_sw_reload_ts', String(Date.now()));
+        } catch {
+          // Ignore sessionStorage errors
+        }
+        refreshing = true;
+        window.location.reload();
+      });
 
-  registerSW({
-    immediate: true,
-    onRegisteredSW(_swUrl, registration) {
-      if (registration) {
-        registration.update().catch(() => {});
-      }
-    },
-    onRegisterError() {
-      // Ignore Service Worker failures on non-HTTPS or restricted cPanel environments
-    },
-  });
+      registerSW({
+        immediate: true,
+        onRegisteredSW(_swUrl, registration) {
+          if (registration) {
+            registration.update().catch(() => {});
+            window.setInterval(() => {
+              registration.update().catch(() => {});
+            }, 60_000);
+          }
+        },
+        onRegisterError() {
+          // Ignore Service Worker failures on non-HTTPS or restricted cPanel environments
+        },
+      });
+    }
+  }
 } catch {
   // Ignore unsupported SW runtime errors
 }

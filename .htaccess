@@ -1,5 +1,5 @@
 DirectoryIndex dist/index.html index.php
-Options -Indexes
+Options -Indexes -MultiViews
 
 <IfModule mod_mime.c>
   AddType text/javascript .js .mjs

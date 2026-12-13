@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   BellRing,
   Briefcase,
@@ -25,6 +26,7 @@ import {
   MapPin,
   Minus,
   Navigation,
+  Newspaper,
   Phone,
   Plus,
   Printer,
@@ -46,11 +48,17 @@ import { BatchPrintWorkspace } from './BatchPrintWorkspace';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import { DigitalServicesPortal } from './DigitalServicesPortal';
 import { DocumentStudio, type StudioToolMode } from './DocumentStudio';
+import { CustomerChatCallDrawer } from './LiveChatAndCallPanel';
+import { MotionGraphicsShowcase } from './MotionGraphicsShowcase';
+import { AdSenseScriptLoader, PortalAdBanner } from './PortalAdBanner';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { PrintStatus } from './PrintStatus';
+import { PublicPostsPortal } from './PublicPostsPortal';
 import { ResumeBuilder } from './ResumeBuilder';
 import type {
-  AdSenseSettings,
+  BlankPageInspection,
+  CallSignalEvent,
+  ChatMessageItem,
   ColorMode,
   CustomerProfile,
   DeliveryAddress,
@@ -65,7 +73,12 @@ import type {
   PrintSides,
   PublicConfig,
 } from '../types';
-import { apiUrl, getAppBasePath, resolveSafeAnnouncementHref } from '../utils/api';
+import {
+  apiUrl,
+  getAppBasePath,
+  getOrCreateClientDeviceId,
+  resolveSafeAnnouncementHref,
+} from '../utils/api';
 import {
   inspectPdfProtection,
   parsePageRangeNumbers,
@@ -73,9 +86,11 @@ import {
   slicePdfByPageRange,
   unlockPdfToFile,
 } from '../utils/documentStudioUtils';
+import { inspectFileForBlankOrSolidPages } from '../utils/pageContentAnalyzer';
 import { generateQrDataUrl } from '../utils/qrHelper';
 import { generateJobReceiptPdf } from '../utils/receiptPdf';
 import { createSamplePrintPdf } from '../utils/samplePdf';
+import { playBlankAlertTone } from '../utils/soundEffects';
 
 interface CashfreeCheckoutResult {
   error?: { message?: string };
@@ -190,91 +205,7 @@ function clearStoredCustomerSession() {
   }
 }
 
-function isValidAdSensePublisher(pubId?: string): pubId is string {
-  return Boolean(pubId && /^ca-pub-\d{10,20}$/i.test(pubId.trim()));
-}
-
-function isValidAdSenseSlot(slotId?: string): slotId is string {
-  return Boolean(slotId && /^\d{6,20}$/.test(slotId.trim()));
-}
-
-const AdSenseScriptLoader: React.FC<{ adsense?: AdSenseSettings }> = ({ adsense }) => {
-  const pubId = adsense?.publisherId?.trim() || '';
-  const enabled = Boolean(adsense?.enabled && isValidAdSensePublisher(pubId));
-
-  useEffect(() => {
-    if (!enabled) return;
-
-    let meta = document.querySelector('meta[name="google-adsense-account"]') as HTMLMetaElement | null;
-    if (!meta) {
-      meta = document.createElement('meta');
-      meta.name = 'google-adsense-account';
-      document.head.appendChild(meta);
-    }
-    meta.content = pubId;
-
-    const src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(
-      pubId
-    )}`;
-    if (!document.querySelector(`script[src="${src}"]`)) {
-      const s = document.createElement('script');
-      s.async = true;
-      s.src = src;
-      s.crossOrigin = 'anonymous';
-      document.head.appendChild(s);
-    }
-  }, [enabled, pubId]);
-
-  return null;
-};
-
-const AdSenseSlotBanner: React.FC<{
-  adsense?: AdSenseSettings;
-  slotId?: string;
-}> = ({ adsense, slotId }) => {
-  const pushedKeyRef = useRef<string>('');
-  const pubId = adsense?.publisherId?.trim() || '';
-  const cleanSlot = slotId?.trim() || '';
-  const canRender = Boolean(
-    adsense?.enabled && isValidAdSensePublisher(pubId) && isValidAdSenseSlot(cleanSlot)
-  );
-
-  useEffect(() => {
-    if (!canRender) return;
-    const renderKey = `${pubId}:${cleanSlot}`;
-    if (pushedKeyRef.current === renderKey) return;
-    pushedKeyRef.current = renderKey;
-
-    const timer = window.setTimeout(() => {
-      try {
-        window.adsbygoogle = window.adsbygoogle || [];
-        window.adsbygoogle.push({});
-      } catch {
-        // Ignore ad blocker or duplicate slot push errors
-      }
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [canRender, pubId, cleanSlot]);
-
-  if (!canRender) return null;
-
-  return (
-    <div className="rounded-xl border border-slate-200 bg-white p-3 text-center no-print overflow-hidden">
-      <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-        Sponsored
-      </p>
-      <ins
-        key={`${pubId}-${cleanSlot}`}
-        className="adsbygoogle block"
-        style={{ display: 'block' }}
-        data-ad-client={pubId}
-        data-ad-slot={cleanSlot}
-        data-ad-format={adsense?.adFormat || 'auto'}
-        data-full-width-responsive="true"
-      />
-    </div>
-  );
-};
+export { AdSenseScriptLoader };
 
 interface PrintStudioProps {
   lang: Language;
@@ -284,6 +215,8 @@ interface PrintStudioProps {
   sourceMode: 'web_upload' | 'kiosk_qr';
   liveJobUpdate: PrintJob | null;
   liveEventCounter?: number;
+  liveChatMessage?: ChatMessageItem | null;
+  liveCallSignal?: CallSignalEvent | null;
 }
 
 export const PrintStudio: React.FC<PrintStudioProps> = ({
@@ -294,6 +227,8 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   sourceMode,
   liveJobUpdate,
   liveEventCounter = 0,
+  liveChatMessage = null,
+  liveCallSignal = null,
 }) => {
   const t = copy[lang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -301,7 +236,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
   const printFrameRef = useRef<HTMLIFrameElement | null>(null);
 
-  const [studioPortalTab, setStudioPortalTab] = useState<'print' | 'resume' | 'services'>('print');
+  const [studioPortalTab, setStudioPortalTab] = useState<'print' | 'posts' | 'resume' | 'services'>('print');
   const [pendingServicesAuthResume, setPendingServicesAuthResume] = useState(false);
   const [showSinglePreview, setShowSinglePreview] = useState(false);
 
@@ -310,6 +245,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   const [updatingOptions, setUpdatingOptions] = useState(false);
   const [paying, setPaying] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [blankScanNotice, setBlankScanNotice] = useState('');
 
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -420,6 +356,14 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
   useEffect(() => {
     setPageRangeInput(activeJob?.options.pageRange || 'all');
   }, [activeJob?.id, activeJob?.options.pageRange]);
+
+  useEffect(() => {
+    if (studioPortalTab === 'resume' && config.accessPermissions?.resumeBuilder === false) {
+      setStudioPortalTab('print');
+    } else if (studioPortalTab === 'services' && config.accessPermissions?.digitalServices === false) {
+      setStudioPortalTab('print');
+    }
+  }, [studioPortalTab, config.accessPermissions]);
 
   useEffect(() => {
     if (activeJob?.deliveryAddress) {
@@ -781,20 +725,46 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     return false;
   }
 
+  async function runBlankPageInspection(file: File): Promise<BlankPageInspection | null> {
+    try {
+      const inspection = await inspectFileForBlankOrSolidPages(file);
+      if (inspection.isBlankOrSolidColor) {
+        playBlankAlertTone();
+        const reason =
+          inspection.summary ||
+          (lang === 'hi'
+            ? 'इस फ़ाइल में खाली, पूरा काला या एक ही रंग का पेज मिला है।'
+            : 'All-black, blank, or solid single-color page detected without text/images.');
+        setBlankScanNotice(
+          lang === 'hi'
+            ? `AI चेतावनी (${file.name}): ${reason} — शॉप एडमिन की मंजूरी (Approval) के बाद ही प्रिंट होगा।`
+            : `AI Page Alert (${file.name}): ${reason} — Printing requires Shop Admin approval.`
+        );
+      }
+      return inspection;
+    } catch {
+      return null;
+    }
+  }
+
   async function uploadBatchFiles(fileInput: FileList | File[]) {
     const list = Array.from(fileInput);
     if (list.length === 0) return;
     setErrorMsg('');
+    setBlankScanNotice('');
     if (!requireValidPhoneOrFocus()) return;
 
     setUploading(true);
     try {
+      const blankChecks = await Promise.all(list.map((f) => runBlankPageInspection(f)));
       const form = new FormData();
       for (const f of list) {
         form.append('files[]', f);
       }
       form.append('shopId', config.shopId);
       form.append('source', sourceMode);
+      form.append('deviceId', getOrCreateClientDeviceId());
+      form.append('blankChecksJson', JSON.stringify(blankChecks));
       if (customerName.trim()) form.append('customerName', customerName.trim());
       form.append('customerPhone', customerPhone.trim());
       if (activeBatch && activeBatch.paymentStatus !== 'paid') {
@@ -859,6 +829,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   ) {
     setErrorMsg('');
+    setBlankScanNotice('');
     if (!requireValidPhoneOrFocus()) {
       return;
     }
@@ -881,6 +852,7 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
 
     setUploading(true);
     try {
+      const blankCheck = await runBlankPageInspection(file);
       const form = new FormData();
       form.append('file', file);
       form.append('shopId', config.shopId);
@@ -900,6 +872,10 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       form.append('pageRange', 'all');
       form.append('orientation', 'auto');
       form.append('source', sourceMode);
+      form.append('deviceId', getOrCreateClientDeviceId());
+      if (blankCheck) {
+        form.append('blankPageCheckJson', JSON.stringify(blankCheck));
+      }
       if (customerName.trim()) form.append('customerName', customerName.trim());
       form.append('customerPhone', customerPhone.trim());
 
@@ -943,8 +919,10 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
     }
   ) {
     setErrorMsg('');
+    setBlankScanNotice('');
     setUploading(true);
     try {
+      const blankCheck = await runBlankPageInspection(file);
       const form = new FormData();
       form.append('file', file);
       if (opts?.colorMode) form.append('colorMode', opts.colorMode);
@@ -958,6 +936,9 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
       }
       if (opts?.photoSheetSummary) {
         form.append('photoSheetSummary', opts.photoSheetSummary);
+      }
+      if (blankCheck) {
+        form.append('blankPageCheckJson', JSON.stringify(blankCheck));
       }
 
       const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/replace-file`), {
@@ -2144,10 +2125,63 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         </div>
       )}
 
+      {config.websiteTheme?.bannerText && (
+        <div
+          style={{
+            backgroundColor: config.websiteTheme.primaryColor || '#2563eb',
+          }}
+          className="rounded-xl px-4 py-2.5 text-xs sm:text-sm font-semibold text-white flex items-center justify-between gap-2 shadow-xs"
+        >
+          <span>{config.websiteTheme.bannerText}</span>
+          <span className="text-[11px] opacity-90 font-mono shrink-0">{config.shopName}</span>
+        </div>
+      )}
+
+      {/* After Effects-Style Motion Graphics Customer Showcase (Configured in Admin Panel) */}
+      <MotionGraphicsShowcase
+        lang={lang}
+        shopName={config.shopName}
+        shopAddress={config.shopAddress}
+        shopTagline={config.shopTagline}
+        theme={config.websiteTheme}
+        resumeEnabled={config.accessPermissions?.resumeBuilder !== false}
+        servicesEnabled={config.accessPermissions?.digitalServices !== false}
+        postsCount={config.posts?.length || 0}
+        onQuickAction={(tab) => {
+          setStudioPortalTab(tab);
+          window.setTimeout(() => {
+            document
+              .getElementById('studio-workspace-tabs')
+              ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 50);
+        }}
+        onUploadClick={() => {
+          setStudioPortalTab('print');
+          window.setTimeout(() => {
+            fileInputRef.current?.click();
+          }, 60);
+        }}
+      />
+
       {/* Header + Lookup Bar */}
-      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 pb-6">
+      <section
+        className={`flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-6 ${
+          config.websiteTheme?.templateId === 'vibrant_kiosk'
+            ? 'rounded-2xl p-5 sm:p-6 border border-blue-200 bg-white/95 shadow-xs'
+            : config.websiteTheme?.templateId === 'classic_ledger'
+            ? 'rounded-xl p-5 border-2 border-slate-300 bg-white'
+            : config.websiteTheme?.templateId === 'emerald_print'
+            ? 'rounded-2xl p-5 border border-emerald-200 bg-white/95'
+            : config.websiteTheme?.templateId === 'minimal_mono'
+            ? 'border-b-2 border-slate-900'
+            : 'border-b border-slate-200'
+        }`}
+      >
         <div className="max-w-2xl">
-          <p className="text-xs font-medium text-blue-700 mb-1.5">
+          <p
+            style={{ color: config.websiteTheme?.primaryColor || '#1d4ed8' }}
+            className="text-xs font-semibold mb-1.5"
+          >
             {config.shopName} · {config.shopAddress}
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
@@ -2453,11 +2487,19 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         )}
       </section>
 
-      {/* Workspace Switcher: Multi-File Print vs Free Resume Builder vs Customer Digital Services */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+      {/* Workspace Switcher: Print vs Posts & Schemes vs Free Resume Builder vs Digital Services & Forms */}
+      <div
+        id="studio-workspace-tabs"
+        className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2 scroll-mt-4"
+      >
         <button
           type="button"
           onClick={() => setStudioPortalTab('print')}
+          style={
+            studioPortalTab === 'print' && config.websiteTheme?.primaryColor
+              ? { backgroundColor: config.websiteTheme.primaryColor }
+              : undefined
+          }
           className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             studioPortalTab === 'print'
               ? 'bg-slate-900 text-white'
@@ -2469,40 +2511,95 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setStudioPortalTab('resume')}
+          onClick={() => setStudioPortalTab('posts')}
+          style={
+            studioPortalTab === 'posts' && config.websiteTheme?.primaryColor
+              ? { backgroundColor: config.websiteTheme.primaryColor }
+              : undefined
+          }
           className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-            studioPortalTab === 'resume'
-              ? 'bg-indigo-600 text-white'
+            studioPortalTab === 'posts'
+              ? 'bg-slate-900 text-white'
               : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
           }`}
         >
-          <FileText className="w-4 h-4" />
+          <Newspaper className="w-4 h-4" />
           <span>
-            {lang === 'hi'
-              ? 'रेज़्यूमे बिल्डर (फ्री बनाएं · केवल प्रिंट पेमेंट)'
-              : 'Resume Builder (Free · Pay to Print)'}
+            {lang === 'hi' ? 'पोस्ट, योजना व अपडेट' : 'Posts & Updates'}
+            {config.posts && config.posts.length > 0 ? ` (${config.posts.length})` : ''}
           </span>
         </button>
-        <button
-          type="button"
-          onClick={() => setStudioPortalTab('services')}
-          className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-            studioPortalTab === 'services'
-              ? 'bg-blue-600 text-white'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Briefcase className="w-4 h-4" />
-          <span>
-            {lang === 'hi'
-              ? 'ई-स्टाम्प, PAN, आय/जाति/निवास सेवाएं'
-              : 'e-Stamp, PAN & Certificate Services'}
-          </span>
-        </button>
+        {config.accessPermissions?.resumeBuilder !== false && (
+          <button
+            type="button"
+            onClick={() => setStudioPortalTab('resume')}
+            style={
+              studioPortalTab === 'resume' && config.websiteTheme?.accentColor
+                ? { backgroundColor: config.websiteTheme.accentColor }
+                : undefined
+            }
+            className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              studioPortalTab === 'resume'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            <span>
+              {lang === 'hi'
+                ? 'रेज़्यूमे बिल्डर (फ्री बनाएं · केवल प्रिंट पेमेंट)'
+                : 'Resume Builder (Free · Pay to Print)'}
+            </span>
+          </button>
+        )}
+        {config.accessPermissions?.digitalServices !== false && (
+          <button
+            type="button"
+            onClick={() => setStudioPortalTab('services')}
+            style={
+              studioPortalTab === 'services' && config.websiteTheme?.primaryColor
+                ? { backgroundColor: config.websiteTheme.primaryColor }
+                : undefined
+            }
+            className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              studioPortalTab === 'services'
+                ? 'bg-blue-600 text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Briefcase className="w-4 h-4" />
+            <span>
+              {lang === 'hi'
+                ? 'ऑनलाइन फॉर्म, ई-स्टाम्प व सेवाएं'
+                : 'Forms, e-Stamp & Services'}
+            </span>
+          </button>
+        )}
       </div>
 
-      {/* Google AdSense Top Banner (when configured in Admin Settings) */}
-      <AdSenseSlotBanner adsense={config.adsense} slotId={config.adsense?.topBannerSlotId} />
+      {/* Top Portal Banner (AdSense & Custom Shop Ads) */}
+      <PortalAdBanner
+        shopId={config.shopId}
+        adsense={config.adsense}
+        placement="top"
+        lang={lang}
+      />
+
+      {blankScanNotice && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-start justify-between gap-3 text-xs sm:text-sm font-medium text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>{blankScanNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBlankScanNotice('')}
+            className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">
@@ -2510,7 +2607,23 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         </div>
       )}
 
-      {studioPortalTab === 'services' ? (
+      {studioPortalTab === 'posts' ? (
+        <PublicPostsPortal
+          lang={lang}
+          config={config}
+          posts={config.posts || []}
+          services={config.services || []}
+          customerToken={customerToken}
+          customerProfile={customerProfile}
+          onRequireLogin={() => {
+            setCustomerAuthMode('login');
+            setCustAuthPhone(customerPhone);
+            setCustAuthError('');
+            setShowCustomerAuthModal(true);
+          }}
+          onOpenServicesTab={() => setStudioPortalTab('services')}
+        />
+      ) : studioPortalTab === 'services' ? (
         <DigitalServicesPortal
           lang={lang}
           config={config}
@@ -3169,6 +3282,25 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
                   </button>
                 </div>
               </div>
+
+              {activeJob.blankApprovalStatus === 'pending_approval' && (
+                <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {lang === 'hi'
+                        ? 'AI पेज जांच चेतावनी: खाली, पूरा काला या एक रंग का पेज मिला'
+                        : 'AI Page Alert: Blank / All-Black / Solid Color Page Detected'}
+                    </p>
+                    <p className="text-[11px] text-amber-900 mt-0.5">
+                      {activeJob.blankPageCheck?.summary ||
+                        (lang === 'hi'
+                          ? 'प्रिंटर स्याही बचाने के लिए यह जॉब शॉप एडमिन की मंजूरी के बाद ही प्रिंट होगा।'
+                          : 'Held for Shop Admin review & approval before printing to prevent wasted ink/paper.')}
+                    </p>
+                  </div>
+                </div>
+              )}
 
               {/* Unpaid Job Quick Edit Bar */}
               {!isOrderConfirmed && (isImage || isPdf) && (
@@ -4703,8 +4835,30 @@ export const PrintStudio: React.FC<PrintStudioProps> = ({
         />
       )}
 
-      {/* Google AdSense Bottom Banner (when configured in Admin Settings) */}
-      <AdSenseSlotBanner adsense={config.adsense} slotId={config.adsense?.bottomBannerSlotId} />
+      {/* Bottom Portal Banner (AdSense & Custom Shop Ads) */}
+      <PortalAdBanner
+        shopId={config.shopId}
+        adsense={config.adsense}
+        placement="bottom"
+        lang={lang}
+      />
+
+      {/* Live Shop <-> Customer Device Messaging & Voice Call Drawer */}
+      <CustomerChatCallDrawer
+        lang={lang}
+        shopId={config.shopId}
+        shopName={config.shopName}
+        chatEnabled={config.accessPermissions?.chatSystem !== false}
+        voiceCallEnabled={
+          config.voiceCallEnabled !== false && config.accessPermissions?.voiceCall !== false
+        }
+        customerName={customerProfile?.name || customerName || activeJob?.customerName}
+        customerPhone={customerProfile?.phone || customerPhone || activeJob?.customerPhone}
+        isRegisteredCustomer={Boolean(customerProfile)}
+        customerToken={customerToken}
+        liveChatMessage={liveChatMessage}
+        liveCallSignal={liveCallSignal}
+      />
     </div>
   );
 };

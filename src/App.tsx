@@ -20,9 +20,18 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { SupportPage } from './components/SupportPage';
 import { WhatsAppStation } from './components/WhatsAppStation';
 import { copy } from './i18n';
-import { apiUrl, getAppBasePath, isAdminUrlEntry, isSupportUrlEntry } from './utils/api';
+import {
+  apiUrl,
+  getAppBasePath,
+  isAdminUrlEntry,
+  isPhpDirectRouteMode,
+  isSupportUrlEntry,
+  setPhpDirectRouteMode,
+} from './utils/api';
 import type {
   AppTab,
+  CallSignalEvent,
+  ChatMessageItem,
   Language,
   PrintJob,
   PublicConfig,
@@ -41,6 +50,8 @@ export default function App() {
   const [queue, setQueue] = useState<PrintJob[]>([]);
   const [liveJobUpdate, setLiveJobUpdate] = useState<PrintJob | null>(null);
   const [liveLog, setLiveLog] = useState<WhatsAppMessageLog | null>(null);
+  const [liveChatMessage, setLiveChatMessage] = useState<ChatMessageItem | null>(null);
+  const [liveCallSignal, setLiveCallSignal] = useState<CallSignalEvent | null>(null);
   const [autoDispatchJobId, setAutoDispatchJobId] = useState<string | null>(null);
   const [liveEventCounter, setLiveEventCounter] = useState(0);
 
@@ -95,13 +106,31 @@ export default function App() {
   const loadConfigAndQueue = useCallback(async (shopSlugOrId?: string) => {
     try {
       const qParam = shopSlugOrId ? `?shop=${encodeURIComponent(shopSlugOrId)}` : '';
-      const [cfgRes, qRes] = await Promise.all([
-        fetch(apiUrl(`/api/public/config${qParam}`)),
+      const cfgTarget = apiUrl(`/api/public/config${qParam}`);
+      let [cfgRes, qRes] = await Promise.all([
+        fetch(cfgTarget),
         fetch(apiUrl(`/api/public/queue${qParam}`)),
       ]);
+      const cfgCt = cfgRes.headers.get('content-type') || '';
+
+      if ((!cfgRes.ok || !cfgCt.includes('application/json')) && !isPhpDirectRouteMode()) {
+        try {
+          const directCfgUrl = `${getAppBasePath()}/api/index.php?_route=/api/public/config${shopSlugOrId ? `&shop=${encodeURIComponent(shopSlugOrId)}` : ''}`;
+          const directRes = await fetch(directCfgUrl);
+          const directCt = directRes.headers.get('content-type') || '';
+          if (directRes.ok && directCt.includes('application/json')) {
+            setPhpDirectRouteMode(true);
+            cfgRes = directRes;
+            qRes = await fetch(apiUrl(`/api/public/queue${qParam}`));
+          }
+        } catch {
+          // Ignore probe error and report original failure below
+        }
+      }
+
+      const finalCfgCt = cfgRes.headers.get('content-type') || '';
       if (cfgRes.ok) {
-        const ct = cfgRes.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) {
+        if (!finalCfgCt.includes('application/json')) {
           setConfigError(
             lang === 'hi'
               ? 'बैकएंड API JSON नहीं लौटा रहा है। कृपया PHP API (api/index.php + .htaccess) या Node.js सर्वर (app.cjs) की जांच करें।'
@@ -249,6 +278,22 @@ export default function App() {
       setLiveEventCounter((c) => c + 1);
     });
 
+    es.addEventListener('chat_message', (evt) => {
+      try {
+        setLiveChatMessage(JSON.parse((evt as MessageEvent).data) as ChatMessageItem);
+      } catch {
+        // Ignore parse error
+      }
+    });
+
+    es.addEventListener('call_signal', (evt) => {
+      try {
+        setLiveCallSignal(JSON.parse((evt as MessageEvent).data) as CallSignalEvent);
+      } catch {
+        // Ignore parse error
+      }
+    });
+
     const pollMs = activeTab === 'kiosk' ? 3000 : 10000;
     const pollTimer = setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -357,11 +402,31 @@ export default function App() {
   }
 
   const scopedQueue = config ? queue.filter((j) => j.shopId === config.shopId) : queue;
+  const wTheme = config?.websiteTheme;
+  const headerIsDark = wTheme?.headerStyle === 'dark';
+  const headerIsBrand = wTheme?.headerStyle === 'brand';
+  const headerBgStyle =
+    headerIsBrand && wTheme?.primaryColor
+      ? { backgroundColor: wTheme.primaryColor }
+      : undefined;
+  const canUseWhatsappNav = config?.accessPermissions?.whatsapp !== false;
 
   return (
-    <div className={`min-h-screen bg-slate-50 text-slate-900 ${adminAccessAllowed ? 'pb-20 md:pb-10' : 'pb-10'}`}>
+    <div
+      className={`min-h-screen text-slate-900 ${adminAccessAllowed ? 'pb-20 md:pb-10' : 'pb-10'}`}
+      style={{ backgroundColor: wTheme?.surfaceColor || '#f8fafc' }}
+    >
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md no-print">
+      <header
+        style={headerBgStyle}
+        className={`sticky top-0 z-30 border-b backdrop-blur-md no-print ${
+          headerIsDark
+            ? 'border-slate-800 bg-slate-900/95 text-white'
+            : headerIsBrand
+            ? 'border-white/20 text-white'
+            : 'border-slate-200 bg-white/95 text-slate-900'
+        }`}
+      >
         <div className="mx-auto flex h-[52px] md:h-16 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
           <button
             type="button"
@@ -384,20 +449,26 @@ export default function App() {
                 setActiveTab('print');
               }
             }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+            className={`text-lg font-bold tracking-tight whitespace-nowrap shrink-0 cursor-pointer ${
+              headerIsDark || headerIsBrand ? 'text-white' : 'text-slate-900'
+            }`}
           >
             {t.brand}
           </button>
 
           {adminAccessAllowed && (
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+            <nav
+              className={`hidden md:flex items-center gap-6 text-sm font-medium ${
+                headerIsDark || headerIsBrand ? 'text-white/80' : 'text-slate-600'
+              }`}
+            >
               {(
                 [
                   { id: 'print', label: t.nav.print },
-                  { id: 'whatsapp', label: t.nav.whatsapp },
+                  ...(canUseWhatsappNav ? [{ id: 'whatsapp' as const, label: t.nav.whatsapp }] : []),
                   { id: 'kiosk', label: t.nav.kiosk },
                   { id: 'admin', label: t.nav.admin },
-                ] as const
+                ] as Array<{ id: 'print' | 'whatsapp' | 'kiosk' | 'admin'; label: string }>
               ).map((item) => (
                 <button
                   key={item.id}
@@ -405,7 +476,11 @@ export default function App() {
                   onClick={() => setActiveTab(item.id)}
                   className={`py-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
                     activeTab === item.id
-                      ? 'border-blue-600 text-slate-900 font-semibold'
+                      ? headerIsDark || headerIsBrand
+                        ? 'border-white text-white font-semibold'
+                        : 'border-blue-600 text-slate-900 font-semibold'
+                      : headerIsDark || headerIsBrand
+                      ? 'border-transparent hover:text-white'
                       : 'border-transparent hover:text-slate-900'
                   }`}
                 >
@@ -533,9 +608,11 @@ export default function App() {
                 sourceMode={sourceMode}
                 liveJobUpdate={liveJobUpdate}
                 liveEventCounter={liveEventCounter}
+                liveChatMessage={liveChatMessage}
+                liveCallSignal={liveCallSignal}
               />
             )}
-            {activeTab === 'whatsapp' && (
+            {activeTab === 'whatsapp' && canUseWhatsappNav && (
               <WhatsAppStation
                 lang={lang}
                 config={config}
@@ -558,6 +635,8 @@ export default function App() {
                 onSettingsUpdated={() => void loadConfigAndQueue(selectedShop)}
                 liveEventCounter={liveEventCounter}
                 onExitAdminView={exitAdminView}
+                liveChatMessage={liveChatMessage}
+                liveCallSignal={liveCallSignal}
               />
             )}
           </>
@@ -604,15 +683,17 @@ export default function App() {
       {adminAccessAllowed && (
         <nav
           aria-label="Mobile Navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid grid-cols-4 h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md no-print"
+          className={`md:hidden fixed bottom-0 left-0 right-0 z-40 grid ${
+            canUseWhatsappNav ? 'grid-cols-4' : 'grid-cols-3'
+          } h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md no-print`}
         >
           {(
             [
               { id: 'print', label: t.mobileNav.print, Icon: Printer },
-              { id: 'whatsapp', label: t.mobileNav.whatsapp, Icon: MessageSquare },
+              ...(canUseWhatsappNav ? [{ id: 'whatsapp' as const, label: t.mobileNav.whatsapp, Icon: MessageSquare }] : []),
               { id: 'kiosk', label: t.mobileNav.kiosk, Icon: QrCode },
               { id: 'admin', label: t.mobileNav.admin, Icon: Settings },
-            ] as const
+            ] as Array<{ id: 'print' | 'whatsapp' | 'kiosk' | 'admin'; label: string; Icon: typeof Printer }>
           ).map(({ id, label, Icon }) => {
             const isActive = activeTab === id;
             return (

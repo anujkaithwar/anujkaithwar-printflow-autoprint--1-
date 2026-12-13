@@ -53,5 +53,202 @@
   .pf-marquee-clone {
     display: none;
   }
+  .pf-ae-float,
+  .pf-ae-float-alt,
+  .pf-ae-sweep,
+  .pf-ae-aurora,
+  .pf-ae-laser,
+  .pf-ae-orbit,
+  .pf-ae-orbit-rev,
+  .pf-ae-reveal-up,
+  .pf-ae-flip-in,
+  .pf-ae-beam-pulse {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
 }
+
+/* =========================================================
+   After Effects Motion Graphics Keyframes (GPU Composited)
+   ========================================================= */
+.pf-ae-intensity-subtle {
+  --pf-speed: 1.7;
+}
+.pf-ae-intensity-balanced {
+  --pf-speed: 1;
+}
+.pf-ae-intensity-dynamic {
+  --pf-speed: 0.62;
+}
+
+@keyframes pf-ae-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-1.5deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(1.2deg);
+  }
+}
+
+@keyframes pf-ae-float-alt {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(2deg);
+  }
+  50% {
+    transform: translate3d(0, 9px, 0) rotate(-1.5deg);
+  }
+}
+
+@keyframes pf-ae-sweep {
+  0% {
+    transform: translate3d(-140%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  55% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes pf-ae-reveal-up {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.98);
+    filter: blur(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes pf-ae-flip-in {
+  0% {
+    opacity: 0;
+    transform: perspective(700px) rotateX(22deg) translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(700px) rotateX(0deg) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pf-ae-aurora {
+  0%, 100% {
+    transform: translate3d(-4%, -3%, 0) scale(1) rotate(0deg);
+  }
+  33% {
+    transform: translate3d(5%, 3%, 0) scale(1.08) rotate(4deg);
+  }
+  66% {
+    transform: translate3d(-2%, 5%, 0) scale(0.96) rotate(-3deg);
+  }
+}
+
+@keyframes pf-ae-laser {
+  0% {
+    transform: translate3d(0, -10%, 0);
+    opacity: 0.15;
+  }
+  15%, 85% {
+    opacity: 0.9;
+  }
+  50% {
+    transform: translate3d(0, 118%, 0);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(0, -10%, 0);
+    opacity: 0.15;
+  }
+}
+
+@keyframes pf-ae-orbit {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pf-ae-orbit-rev {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes pf-ae-beam-pulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.04);
+  }
+}
+
+.pf-ae-float {
+  animation: pf-ae-float calc(5.5s * var(--pf-speed, 1)) ease-in-out infinite;
+  will-change: transform;
+}
+
+.pf-ae-float-alt {
+  animation: pf-ae-float-alt calc(6.5s * var(--pf-speed, 1)) ease-in-out infinite;
+  will-change: transform;
+}
+
+.pf-ae-sweep {
+  animation: pf-ae-sweep calc(5.2s * var(--pf-speed, 1)) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.pf-ae-reveal-up {
+  animation: pf-ae-reveal-up 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity, filter;
+}
+
+.pf-ae-flip-in {
+  animation: pf-ae-flip-in 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.pf-ae-aurora {
+  animation: pf-ae-aurora calc(12s * var(--pf-speed, 1)) ease-in-out infinite;
+  will-change: transform;
+}
+
+.pf-ae-laser {
+  animation: pf-ae-laser calc(3.8s * var(--pf-speed, 1)) ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.pf-ae-orbit {
+  animation: pf-ae-orbit calc(24s * var(--pf-speed, 1)) linear infinite;
+  will-change: transform;
+}
+
+.pf-ae-orbit-rev {
+  animation: pf-ae-orbit-rev calc(30s * var(--pf-speed, 1)) linear infinite;
+  will-change: transform;
+}
+
+.pf-ae-beam-pulse {
+  animation: pf-ae-beam-pulse calc(4.8s * var(--pf-speed, 1)) ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 

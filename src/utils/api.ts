@@ -50,9 +50,26 @@ export function isAdminUrlEntry(): boolean {
   return false;
 }
 
+let phpDirectRouteMode = false;
+
+export function setPhpDirectRouteMode(enabled: boolean): void {
+  phpDirectRouteMode = enabled;
+}
+
+export function isPhpDirectRouteMode(): boolean {
+  return phpDirectRouteMode;
+}
+
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  return `${getAppBasePath()}${normalized}`;
+  const base = getAppBasePath();
+  if (phpDirectRouteMode && normalized.startsWith('/api') && !normalized.startsWith('/api/index.php')) {
+    const qIdx = normalized.indexOf('?');
+    const routePart = qIdx >= 0 ? normalized.slice(0, qIdx) : normalized;
+    const qsPart = qIdx >= 0 ? normalized.slice(qIdx + 1) : '';
+    return `${base}/api/index.php?_route=${routePart}${qsPart ? `&${qsPart}` : ''}`;
+  }
+  return `${base}${normalized}`;
 }
 
 export function appPath(path: string): string {
@@ -107,7 +124,7 @@ export interface ServiceFeeBreakdown {
 
 export function computeServiceAutoQuote(
   service: {
-    pricingMode: 'fixed' | 'auto_plus_fee' | 'quote_later';
+    pricingMode: 'fixed' | 'auto_plus_fee' | 'quote_later' | 'free';
     basePrice: number;
     serviceFeeFlat?: number;
     serviceFeePercent?: number;
@@ -120,7 +137,7 @@ export function computeServiceAutoQuote(
   const pct = Math.max(0, Math.min(100, Number(service.serviceFeePercent || 0) || 0));
   const baseFixed = Math.max(0, Number(service.basePrice || 0) || 0);
 
-  if (service.pricingMode === 'quote_later') {
+  if (service.pricingMode === 'quote_later' || service.pricingMode === 'free') {
     return { isAutomatic: false, baseAmount: 0, serviceFeeAmount: 0, totalAmount: null };
   }
 
@@ -145,5 +162,25 @@ export function computeServiceAutoQuote(
     totalAmount: totalAmount > 0 ? totalAmount : null,
   };
 }
+
+export function getOrCreateClientDeviceId(): string {
+  if (typeof window === 'undefined') return 'server-device';
+  const STORAGE_KEY = 'pf_device_id_v1';
+  try {
+    const existing = window.localStorage.getItem(STORAGE_KEY);
+    if (existing && existing.trim().length >= 8) {
+      return existing.trim();
+    }
+    const generated =
+      typeof window.crypto?.randomUUID === 'function'
+        ? `dev-${window.crypto.randomUUID()}`
+        : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+}
+
 
 

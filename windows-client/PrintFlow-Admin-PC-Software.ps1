@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PrintFlow AutoPrint — Full Admin PC Software Installer & Offline+Online Runtime (Windows 10/11)
+  PrintFlow AutoPrint - Full Admin PC Software Installer & Offline+Online Runtime (Windows 10/11)
 .DESCRIPTION
   Zero-dependency Windows Desktop Application (Windows Forms + System Tray + Silent Auto-Print Engine
   + Local Offline/Online Admin Portal Server on http://127.0.0.1:4310 + Two-Way Cloud Sync
@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 Write-Host "===================================================================" -ForegroundColor Cyan
-Write-Host "  PrintFlow Admin PC Software (Online + Offline) — Windows 10/11" -ForegroundColor Cyan
+Write-Host "  PrintFlow Admin PC Software (Online + Offline) - Windows 10/11" -ForegroundColor Cyan
 Write-Host "===================================================================" -ForegroundColor Cyan
 
 function Normalize-PrintFlowUrl([string]$raw) {
@@ -70,7 +70,47 @@ $ConfigObj = @{
   soundAlerts = $true
 }
 $ConfigPath = Join-Path $InstallDir "config.json"
-$ConfigObj | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding UTF8
+[System.IO.File]::WriteAllText($ConfigPath, ($ConfigObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+
+# Stop any older running PrintFlow Admin PC App instance holding port 4310 before updating files
+try {
+  try {
+    Invoke-RestMethod -Uri "http://127.0.0.1:4310/api/local/shutdown" -Method Post -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Milliseconds 900
+  } catch { }
+  try {
+    Get-Process -Name "PrintFlowAdmin" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  } catch { }
+  $oldProcs = @()
+  try {
+    $oldProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object {
+      $_.ProcessId -ne $PID -and $_.CommandLine -and ($_.CommandLine -match 'PrintFlow-Admin-PC-App\.ps1|PrintFlow-Windows-Agent\.ps1')
+    })
+  } catch {
+    try {
+      $oldProcs = @(Get-WmiObject Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and $_.CommandLine -and ($_.CommandLine -match 'PrintFlow-Admin-PC-App\.ps1|PrintFlow-Windows-Agent\.ps1')
+      })
+    } catch { }
+  }
+  foreach ($op in @($oldProcs)) {
+    Stop-Process -Id $op.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+  try {
+    $portListeners = @(Get-NetTCPConnection -LocalPort 4310 -State Listen -ErrorAction SilentlyContinue)
+    foreach ($pl in $portListeners) {
+      if ($pl.OwningProcess -and $pl.OwningProcess -ne $PID) {
+        Stop-Process -Id $pl.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch { }
+  for ($w = 0; $w -lt 8; $w++) {
+    try {
+      $null = Invoke-RestMethod -Uri "http://127.0.0.1:4310/api/local/health" -TimeoutSec 1 -ErrorAction Stop
+      Start-Sleep -Milliseconds 400
+    } catch { break }
+  }
+} catch { }
 
 # Download Full Offline Web Bundle + Initial Data Snapshot so Admin Portal runs offline immediately
 try {
@@ -78,21 +118,43 @@ try {
   $bundleZip = Join-Path $InstallDir "web-dist.zip"
   $hdrs = @{ "X-Agent-Key" = $AgentKey }
   Write-Host "Downloading Offline Admin Web Bundle from $ServerUrl..." -ForegroundColor Cyan
-  Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-bundle" -Headers $hdrs -OutFile $bundleZip -TimeoutSec 45
+  $bundleResp = Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-bundle" -Headers $hdrs -OutFile $bundleZip -PassThru -TimeoutSec 45
+  $isZipFile = $false
   if ((Test-Path $bundleZip) -and ((Get-Item $bundleZip).Length -gt 2048)) {
+    try {
+      $fsHdr = [System.IO.File]::OpenRead($bundleZip)
+      $b0 = $fsHdr.ReadByte(); $b1 = $fsHdr.ReadByte()
+      $fsHdr.Close()
+      if ($b0 -eq 0x50 -and $b1 -eq 0x4B) { $isZipFile = $true }
+    } catch { $isZipFile = $false }
+  }
+  if ($isZipFile) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
     if (Test-Path $WebDistDir) { Remove-Item $WebDistDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force -Path $WebDistDir | Out-Null
     [System.IO.Compression.ZipFile]::ExtractToDirectory($bundleZip, $WebDistDir)
+    try {
+      $hdrVer = ""
+      if ($bundleResp -and $bundleResp.Headers["X-Web-Bundle-Version"]) {
+        $hdrVer = ([string]$bundleResp.Headers["X-Web-Bundle-Version"]).Trim()
+      }
+      if ($hdrVer) {
+        $hdrVer | Set-Content -Path (Join-Path $InstallDir "web-dist-version.txt") -Encoding UTF8 -NoNewline
+      }
+    } catch { }
     Write-Host "Offline Admin Web Portal extracted to: $WebDistDir" -ForegroundColor Green
+  } else {
+    if (Test-Path $bundleZip) { Remove-Item $bundleZip -Force -ErrorAction SilentlyContinue }
+    Write-Host "Note: Offline Web Bundle not built yet on server; will sync automatically." -ForegroundColor DarkYellow
   }
 } catch {
+  if (Test-Path $bundleZip) { Remove-Item $bundleZip -Force -ErrorAction SilentlyContinue }
   Write-Host "Note: Offline Web Bundle fetch skipped ($($_.Exception.Message)); will retry automatically when online." -ForegroundColor DarkYellow
 }
 
 try {
   $hdrs = @{ "X-Agent-Key" = $AgentKey }
-  $snapJson = Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-snapshot?shopId=$([uri]::EscapeDataString($ShopId))" -Headers $hdrs -TimeoutSec 20
+  $snapJson = Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-snapshot?shopId=$([uri]::EscapeDataString($ShopId))" -Headers $hdrs -TimeoutSec 20 -UseBasicParsing
   if ($snapJson -and $snapJson.Content) {
     $snapJson.Content | Set-Content -Path (Join-Path $InstallDir "offline-snapshot.json") -Encoding UTF8
     Write-Host "Initial Offline Sync Snapshot cached locally." -ForegroundColor Green
@@ -125,12 +187,7 @@ function Get-PrintFlowPrinterPayload {
     if (-not $hostAddr -and $portName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $hostAddr = $Matches[1] }
 
     $conn = "unknown"
-    if ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax|Document Writer') { $conn = "virtual" }
-    elseif ($portName -match '^USB\d*|^DOT4|USBPRINT') { $conn = "usb" }
-    elseif ($portName -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|^HPWSD|ipp|airprint|wifi|wlan') { $conn = "wifi" }
-    elseif ($hostAddr -or $portName -match '^IP_|^TCPIP|^9100|^LPR|Standard TCP') { $conn = "lan" }
-    elseif ($portName -match '^BTH|Bluetooth') { $conn = "bluetooth" }
-    elseif ($portName -match '^\\\\') { $conn = "shared" }
+    if ($portName -match 'PORTPROMPT|FILE:|NUL:|SHRFAX|Microsoft\.Office' -or $_.DriverName -match 'PDF|XPS|OneNote|Fax|Document Writer') { $conn = "virtual" } elseif ($portName -match '^USB\d*|^DOT4|USBPRINT') { $conn = "usb" } elseif ($portName -match '^WSD|^CNBJNP|^EP[A-Z0-9]|^BRN|^HPWSD|ipp|airprint|wifi|wlan') { $conn = "wifi" } elseif ($hostAddr -or $portName -match '^IP_|^TCPIP|^9100|^LPR|Standard TCP') { $conn = "lan" } elseif ($portName -match '^BTH|Bluetooth') { $conn = "bluetooth" } elseif ($portName -match '^\\\\') { $conn = "shared" }
 
     $workOffline = if ($cimObj -and $null -ne $cimObj.WorkOffline) { [bool]$cimObj.WorkOffline } else { $false }
     $statusStr = [string]$_.PrinterStatus
@@ -141,13 +198,13 @@ function Get-PrintFlowPrinterPayload {
       try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $ar = $tcp.BeginConnect($hostAddr, 9100, $null, $null)
-        if ($ar.AsyncWaitHandle.WaitOne(260, $false)) { $tcp.EndConnect($ar); $netOnline = $true }
-        else {
+        if ($ar.AsyncWaitHandle.WaitOne(260, $false)) {
+          $tcp.EndConnect($ar); $netOnline = $true
+        } else {
           $tcp.Close()
           $tcp631 = New-Object System.Net.Sockets.TcpClient
           $ar631 = $tcp631.BeginConnect($hostAddr, 631, $null, $null)
-          if ($ar631.AsyncWaitHandle.WaitOne(260, $false)) { $tcp631.EndConnect($ar631); $netOnline = $true }
-          else { $netOnline = $false }
+          if ($ar631.AsyncWaitHandle.WaitOne(260, $false)) { $tcp631.EndConnect($ar631); $netOnline = $true } else { $netOnline = $false }
           $tcp631.Close()
         }
         if ($tcp.Connected) { $tcp.Close() }
@@ -171,35 +228,229 @@ function Get-PrintFlowPrinterPayload {
   })
 }
 
-function Apply-PrinterPropertiesForJob([string]$printerName, [string]$printerProfile) {
-  if ([string]::IsNullOrWhiteSpace($printerName)) { return "" }
+function Get-PrintFlowInstalledBrowsers([string]$customExePath = "") {
+  $candidates = @(
+    @{ id = "edge"; name = "Microsoft Edge"; engine = "edge"; cdp = $true; exes = @(
+      "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+      "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+      "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+    ) },
+    @{ id = "chrome"; name = "Google Chrome"; engine = "chrome"; cdp = $true; exes = @(
+      "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+      "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+      "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    ) },
+    @{ id = "brave"; name = "Brave Browser"; engine = "brave"; cdp = $true; exes = @(
+      "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe",
+      "${env:ProgramFiles(x86)}\BraveSoftware\Brave-Browser\Application\brave.exe",
+      "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
+    ) },
+    @{ id = "vivaldi"; name = "Vivaldi"; engine = "vivaldi"; cdp = $true; exes = @(
+      "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe",
+      "$env:ProgramFiles\Vivaldi\Application\vivaldi.exe",
+      "${env:ProgramFiles(x86)}\Vivaldi\Application\vivaldi.exe"
+    ) },
+    @{ id = "opera"; name = "Opera / Opera GX"; engine = "opera"; cdp = $true; exes = @(
+      "$env:LOCALAPPDATA\Programs\Opera\opera.exe",
+      "$env:LOCALAPPDATA\Programs\Opera GX\opera.exe",
+      "$env:ProgramFiles\Opera\opera.exe",
+      "${env:ProgramFiles(x86)}\Opera\opera.exe"
+    ) },
+    @{ id = "chromium"; name = "Chromium"; engine = "chromium"; cdp = $true; exes = @(
+      "$env:LOCALAPPDATA\Chromium\Application\chrome.exe",
+      "$env:ProgramFiles\Chromium\Application\chrome.exe"
+    ) },
+    @{ id = "firefox"; name = "Mozilla Firefox"; engine = "firefox"; cdp = $false; exes = @(
+      "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+      "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
+      "$env:LOCALAPPDATA\Mozilla Firefox\firefox.exe"
+    ) }
+  )
+
+  # Also probe Windows App Paths registry keys for any non-standard install directories
+  $regRoots = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+  )
+  $appExeMap = @{
+    "msedge.exe" = "edge"; "chrome.exe" = "chrome"; "brave.exe" = "brave";
+    "vivaldi.exe" = "vivaldi"; "opera.exe" = "opera"; "firefox.exe" = "firefox"
+  }
+  foreach ($rk in $regRoots) {
+    foreach ($exeName in $appExeMap.Keys) {
+      try {
+        $prop = Get-ItemProperty -Path (Join-Path $rk $exeName) -ErrorAction SilentlyContinue
+        $regPath = if ($prop -and $prop.'(default)') { [string]$prop.'(default)' } else { "" }
+        $regPath = $regPath.Trim('"').Trim()
+        if ($regPath -and (Test-Path -LiteralPath $regPath -PathType Leaf)) {
+          $cid = $appExeMap[$exeName]
+          foreach ($c in $candidates) {
+            if ($c.id -eq $cid -and ($c.exes -notcontains $regPath)) {
+              $c.exes = @($regPath) + @($c.exes)
+            }
+          }
+        }
+      } catch { }
+    }
+  }
+
+  $found = @()
+  $seenPaths = @{}
+  foreach ($c in $candidates) {
+    $hitPath = $null
+    foreach ($p in $c.exes) {
+      if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+        $hitPath = $p
+        break
+      }
+    }
+    if (-not $hitPath) { continue }
+    $norm = $hitPath.ToLower()
+    if ($seenPaths.ContainsKey($norm)) { continue }
+    $seenPaths[$norm] = $true
+    $ver = ""
+    try { $ver = [string](Get-Item -LiteralPath $hitPath -ErrorAction SilentlyContinue).VersionInfo.ProductVersion } catch { }
+    $found += @{
+      id = $c.id
+      name = $c.name
+      engine = $c.engine
+      executablePath = $hitPath
+      version = if ($ver) { $ver.Trim() } else { "" }
+      cdpSupported = [bool]$c.cdp
+      isDefault = ($found.Count -eq 0 -and $c.cdp)
+      source = "system"
+    }
+  }
+
+  if ($customExePath -and $customExePath.Trim() -match '\.exe$' -and (Test-Path -LiteralPath $customExePath.Trim() -PathType Leaf)) {
+    $cp = $customExePath.Trim()
+    if (-not $seenPaths.ContainsKey($cp.ToLower())) {
+      $found += @{
+        id = "custom"
+        name = ("Custom: " + [IO.Path]::GetFileNameWithoutExtension($cp))
+        engine = "custom"
+        executablePath = $cp
+        version = ""
+        cdpSupported = ($cp -notmatch 'firefox\.exe$')
+        isDefault = $false
+        source = "custom"
+      }
+    }
+  }
+  return $found
+}
+
+function Apply-PrinterPropertiesForJob([string]$printerName, [string]$printerProfile, [string]$paperSize = "A4") {
+  if ([string]::IsNullOrWhiteSpace($printerName)) { return $null }
   try {
     $lps = New-Object System.Printing.LocalPrintServer
     $pq = $lps.GetPrintQueue($printerName)
-    if (-not $pq) { return "" }
-    $pt = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
-    if (-not $pt) { return "" }
-    if ($printerProfile -eq "high_photo_glossy") {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::PhotographicGlossy } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Photographic } catch {
-        try { $pt.OutputQuality = [System.Printing.OutputQuality]::High } catch { }
+    if (-not $pq) { return $null }
+    $ptUser = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
+    if (-not $ptUser) { return $null }
+
+    $prevMedia = $ptUser.PageMediaType
+    $prevQual = $ptUser.OutputQuality
+    $prevColor = $ptUser.OutputColor
+    $prevSize = $ptUser.PageMediaSize
+
+    $applyTicket = {
+      param($ticket)
+      if (-not $ticket) { return }
+      if ($printerProfile -eq "high_photo_glossy") {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::PhotographicGlossy } catch {
+          try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Photographic } catch { }
+        }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Photographic } catch {
+          try { $ticket.OutputQuality = [System.Printing.OutputQuality]::High } catch { }
+        }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+        if ($paperSize -eq "Photo_4x6") {
+          try { $ticket.PageMediaSize = New-Object System.Printing.PageMediaSize([System.Printing.PageMediaSizeName]::NorthAmerica4x6) } catch { }
+        }
+      } elseif ($printerProfile -eq "standard_color") {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Color } catch { }
+      } else {
+        try { $ticket.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
+        try { $ticket.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
+        try { $ticket.OutputColor = [System.Printing.OutputColor]::Monochrome } catch { }
       }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
-    } elseif ($printerProfile -eq "standard_color") {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Color } catch { }
-    } else {
-      try { $pt.PageMediaType = [System.Printing.PageMediaType]::Plain } catch { }
-      try { $pt.OutputQuality = [System.Printing.OutputQuality]::Normal } catch { }
-      try { $pt.OutputColor = [System.Printing.OutputColor]::Monochrome } catch { }
     }
-    $pq.UserPrintTicket = $pt
-    $pq.Commit()
-    return $printerProfile
+
+    & $applyTicket $ptUser
+    try { $pq.UserPrintTicket = $ptUser } catch { }
+    if ($pq.DefaultPrintTicket) {
+      try {
+        $ptDef = $pq.DefaultPrintTicket
+        & $applyTicket $ptDef
+        $pq.DefaultPrintTicket = $ptDef
+      } catch { }
+    }
+    try { $pq.Commit() } catch { }
+
+    return @{
+      PrinterName = $printerName
+      Profile = $printerProfile
+      WasGlossy = ($printerProfile -eq "high_photo_glossy")
+      PrevMediaType = $prevMedia
+      PrevQuality = $prevQual
+      PrevColor = $prevColor
+      PrevSize = $prevSize
+    }
   } catch {
-    return ""
+    return $null
   }
+}
+
+function Restore-PrinterPropertiesAfterJob($prevState) {
+  if (-not $prevState -or [string]::IsNullOrWhiteSpace([string]$prevState.PrinterName)) { return }
+  try {
+    # Brief pause so Windows spooler finishes latching DEVMODE before queue reset
+    if ($prevState.WasGlossy) { Start-Sleep -Milliseconds 700 }
+    $lps = New-Object System.Printing.LocalPrintServer
+    $pq = $lps.GetPrintQueue([string]$prevState.PrinterName)
+    if (-not $pq) { return }
+
+    $targetMedia = if ($prevState.WasGlossy -or -not $prevState.PrevMediaType -or $prevState.PrevMediaType -eq [System.Printing.PageMediaType]::PhotographicGlossy -or $prevState.PrevMediaType -eq [System.Printing.PageMediaType]::Photographic) {
+      [System.Printing.PageMediaType]::Plain
+    } else {
+      $prevState.PrevMediaType
+    }
+    $targetQual = if ($prevState.WasGlossy -or -not $prevState.PrevQuality -or $prevState.PrevQuality -eq [System.Printing.OutputQuality]::Photographic) {
+      [System.Printing.OutputQuality]::Normal
+    } else {
+      $prevState.PrevQuality
+    }
+
+    $restoreTicket = {
+      param($ticket)
+      if (-not $ticket) { return }
+      try { $ticket.PageMediaType = $targetMedia } catch { }
+      try { $ticket.OutputQuality = $targetQual } catch { }
+      if ($prevState.PrevColor) {
+        try { $ticket.OutputColor = $prevState.PrevColor } catch { }
+      }
+      if ($prevState.PrevSize) {
+        try { $ticket.PageMediaSize = $prevState.PrevSize } catch { }
+      }
+    }
+
+    $ptUser = if ($pq.UserPrintTicket) { $pq.UserPrintTicket } else { $pq.DefaultPrintTicket }
+    if ($ptUser) {
+      & $restoreTicket $ptUser
+      try { $pq.UserPrintTicket = $ptUser } catch { }
+    }
+    if ($pq.DefaultPrintTicket) {
+      try {
+        $ptDef = $pq.DefaultPrintTicket
+        & $restoreTicket $ptDef
+        $pq.DefaultPrintTicket = $ptDef
+      } catch { }
+    }
+    try { $pq.Commit() } catch { }
+  } catch { }
 }
 
 function New-IppAttr([byte]$tag, [string]$name, [byte[]]$valBytes) {
@@ -367,82 +618,86 @@ function Print-JobFileLocal($job, [string]$localFile, [string]$targetPrinter, [b
     if ($def) { $resolved = [string]$def.Name }
   }
 
-  $null = Apply-PrinterPropertiesForJob $resolved $printerProfile
-
-  if ($ext -in @(".jpg", ".jpeg", ".png", ".bmp", ".gif")) {
-    Send-ImagePrint $localFile $resolved $copies ($job.options -and $job.options.orientation -eq "landscape") $printerProfile $paperSize
-    return "Printed image ($resolved) $profileTag"
-  }
-  if ($ext -in @(".txt", ".csv")) {
-    $txt = Get-Content -Path $localFile -Raw
-    for ($c = 1; $c -le $copies; $c++) {
-      if ($resolved) { $txt | Out-Printer -Name $resolved } else { $txt | Out-Printer }
+  $prevPrinterState = Apply-PrinterPropertiesForJob $resolved $printerProfile $paperSize
+  $glossyNote = if ($printerProfile -eq "high_photo_glossy") { " [Photo Glossy -> Normal Restored]" } else { "" }
+  try {
+    if ($ext -in @(".jpg", ".jpeg", ".png", ".bmp", ".gif")) {
+      Send-ImagePrint $localFile $resolved $copies ($job.options -and $job.options.orientation -eq "landscape") $printerProfile $paperSize
+      return "Printed image ($resolved) $profileTag$glossyNote"
     }
-    return "Printed text ($resolved) $profileTag"
-  }
-  if ($ext -eq ".pdf") {
-    $exe = Find-PdfExe
-    if ($exe) {
-      if ($exe -like "*SumatraPDF*") {
-        $rawRange = if ($job.options -and $job.options.pageRange) { ([string]$job.options.pageRange).Trim() } else { "all" }
-        $cleanRange = ($rawRange -replace '\s+', '')
-        $settingsParts = @()
-        if (-not $isSliced -and -not [string]::IsNullOrWhiteSpace($cleanRange) -and $cleanRange.ToLower() -ne "all" -and ($cleanRange -match '^[0-9,\-]+$')) {
-          $settingsParts += $cleanRange
-        }
-        $settingsParts += $(if ($printerProfile -eq "standard_bw") { "monochrome" } else { "color" })
-        $settingsStr = ($settingsParts -join ",")
-        $rangeFlag = if ($settingsStr) { "-print-settings `"$settingsStr`" " } else { "" }
-        $arg = if ($resolved) { "-print-to `"$resolved`" $rangeFlag-silent `"$localFile`"" } else { "-print-to-default $rangeFlag-silent `"$localFile`"" }
-        for ($c = 1; $c -le $copies; $c++) {
-          $proc = Start-Process -FilePath $exe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
-        }
-        return "Printed PDF via SumatraPDF ($resolved) $profileTag"
-      } else {
-        for ($c = 1; $c -le $copies; $c++) {
-          Start-Process -FilePath $exe -ArgumentList "/n /t `"$localFile`" `"$resolved`"" -WindowStyle Hidden -Wait
-        }
-        return "Printed PDF via Reader ($resolved) $profileTag"
+    if ($ext -in @(".txt", ".csv")) {
+      $txt = Get-Content -Path $localFile -Raw
+      for ($c = 1; $c -le $copies; $c++) {
+        if ($resolved) { $txt | Out-Printer -Name $resolved } else { $txt | Out-Printer }
       }
+      return "Printed text ($resolved) $profileTag$glossyNote"
     }
-    if ($resolved) {
-      $pObj = Get-Printer -Name $resolved -ErrorAction SilentlyContinue
-      if ($pObj -and $pObj.PortName) {
-        $pt = Get-PrinterPort -Name $pObj.PortName -ErrorAction SilentlyContinue
-        $lanIp = if ($pt -and $pt.PrinterHostAddress) { [string]$pt.PrinterHostAddress } elseif ($pObj.PortName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $Matches[1] } else { "" }
-        if ($lanIp) {
-          $bytes = [System.IO.File]::ReadAllBytes($localFile)
-          try {
-            Send-Ipp "http://$lanIp`:631/ipp/print" "$($job.code)" "application/pdf" $copies $duplex $printerProfile $bytes $pcName
-            return "Printed PDF direct IPP ($lanIp) $profileTag"
-          } catch {
-            Send-Tcp9100 $lanIp 9100 $bytes $copies
-            return "Printed PDF direct TCP 9100 ($lanIp) $profileTag"
+    if ($ext -eq ".pdf") {
+      $exe = Find-PdfExe
+      if ($exe) {
+        if ($exe -like "*SumatraPDF*") {
+          $rawRange = if ($job.options -and $job.options.pageRange) { ([string]$job.options.pageRange).Trim() } else { "all" }
+          $cleanRange = ($rawRange -replace '\s+', '')
+          $settingsParts = @()
+          if (-not $isSliced -and -not [string]::IsNullOrWhiteSpace($cleanRange) -and $cleanRange.ToLower() -ne "all" -and ($cleanRange -match '^[0-9,\-]+$')) {
+            $settingsParts += $cleanRange
+          }
+          $settingsParts += $(if ($printerProfile -eq "standard_bw") { "monochrome" } else { "color" })
+          $settingsStr = ($settingsParts -join ",")
+          $rangeFlag = if ($settingsStr) { "-print-settings `"$settingsStr`" " } else { "" }
+          $arg = if ($resolved) { "-print-to `"$resolved`" $rangeFlag-silent `"$localFile`"" } else { "-print-to-default $rangeFlag-silent `"$localFile`"" }
+          for ($c = 1; $c -le $copies; $c++) {
+            $proc = Start-Process -FilePath $exe -ArgumentList $arg -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "SumatraPDF exit code $($proc.ExitCode)" }
+          }
+          return "Printed PDF via SumatraPDF ($resolved) $profileTag$glossyNote"
+        } else {
+          for ($c = 1; $c -le $copies; $c++) {
+            Start-Process -FilePath $exe -ArgumentList "/n /t `"$localFile`" `"$resolved`"" -WindowStyle Hidden -Wait
+          }
+          return "Printed PDF via Reader ($resolved) $profileTag$glossyNote"
+        }
+      }
+      if ($resolved) {
+        $pObj = Get-Printer -Name $resolved -ErrorAction SilentlyContinue
+        if ($pObj -and $pObj.PortName) {
+          $pt = Get-PrinterPort -Name $pObj.PortName -ErrorAction SilentlyContinue
+          $lanIp = if ($pt -and $pt.PrinterHostAddress) { [string]$pt.PrinterHostAddress } elseif ($pObj.PortName -match '(\d{1,3}(?:\.\d{1,3}){3})') { $Matches[1] } else { "" }
+          if ($lanIp) {
+            $bytes = [System.IO.File]::ReadAllBytes($localFile)
+            try {
+              Send-Ipp "http://$lanIp`:631/ipp/print" "$($job.code)" "application/pdf" $copies $duplex $printerProfile $bytes $pcName
+              return "Printed PDF direct IPP ($lanIp) $profileTag$glossyNote"
+            } catch {
+              Send-Tcp9100 $lanIp 9100 $bytes $copies
+              return "Printed PDF direct TCP 9100 ($lanIp) $profileTag$glossyNote"
+            }
           }
         }
       }
     }
-  }
 
-  $psi = New-Object System.Diagnostics.ProcessStartInfo $localFile
-  $hasPrintTo = $psi.Verbs -contains "PrintTo" -or $psi.Verbs -contains "printto"
-  $hasPrint = $psi.Verbs -contains "Print" -or $psi.Verbs -contains "print"
-  if (-not $hasPrintTo -and -not $hasPrint) {
-    throw "No silent print handler for $ext (install SumatraPDF or configure Network IP)"
-  }
-  for ($c = 1; $c -le $copies; $c++) {
-    if ($hasPrintTo -and $resolved) {
-      Start-Process -FilePath $localFile -Verb PrintTo -ArgumentList "`"$resolved`"" -WindowStyle Hidden -Wait
-    } else {
-      Start-Process -FilePath $localFile -Verb Print -WindowStyle Hidden -Wait
+    $psi = New-Object System.Diagnostics.ProcessStartInfo $localFile
+    $hasPrintTo = $psi.Verbs -contains "PrintTo" -or $psi.Verbs -contains "printto"
+    $hasPrint = $psi.Verbs -contains "Print" -or $psi.Verbs -contains "print"
+    if (-not $hasPrintTo -and -not $hasPrint) {
+      throw "No silent print handler for $ext (install SumatraPDF or configure Network IP)"
     }
+    for ($c = 1; $c -le $copies; $c++) {
+      if ($hasPrintTo -and $resolved) {
+        Start-Process -FilePath $localFile -Verb PrintTo -ArgumentList "`"$resolved`"" -WindowStyle Hidden -Wait
+      } else {
+        Start-Process -FilePath $localFile -Verb Print -WindowStyle Hidden -Wait
+      }
+    }
+    return "Printed via Windows Spooler ($resolved) $profileTag$glossyNote"
+  } finally {
+    Restore-PrinterPropertiesAfterJob $prevPrinterState
   }
-  return "Printed via Windows Spooler ($resolved) $profileTag"
 }
 '@
 $HelperScriptPath = Join-Path $InstallDir "PrintFlow-Helpers.ps1"
-$SharedHelperScript | Set-Content -Path $HelperScriptPath -Encoding UTF8
+[System.IO.File]::WriteAllText($HelperScriptPath, $SharedHelperScript, (New-Object System.Text.UTF8Encoding($true)))
 
 $AppScript = @'
 $ErrorActionPreference = "Continue"
@@ -450,9 +705,38 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.Windows.Forms.Application]::EnableVisualStyles()
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls
+} catch {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+}
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "PrintFlowAdminPC"
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$BootLogPath = Join-Path $InstallDir "app-boot.log"
+$StartupErrPath = Join-Path $InstallDir "startup-error.log"
+function Write-BootTrace([string]$msg) {
+  try {
+    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg`r`n"
+    [System.IO.File]::AppendAllText($BootLogPath, $line, (New-Object System.Text.UTF8Encoding($false)))
+  } catch { }
+}
+try {
+  if (Test-Path $BootLogPath) {
+    if ((Get-Item $BootLogPath).Length -gt 65536) { Remove-Item $BootLogPath -Force -ErrorAction SilentlyContinue }
+  }
+  if (Test-Path $StartupErrPath) { Remove-Item $StartupErrPath -Force -ErrorAction SilentlyContinue }
+} catch { }
+Write-BootTrace "App starting (PID=$PID, PS=$($PSVersionTable.PSVersion))"
+
+$psHttp = $null
+$psWorker = $null
+$rsHttp = $null
+$rs = $null
+$tray = $null
+$uiTimer = $null
+
+try {
 $ConfigPath = Join-Path $InstallDir "config.json"
 $HelperScriptPath = Join-Path $InstallDir "PrintFlow-Helpers.ps1"
 $TempDir = Join-Path $env:TEMP "PrintFlowJobs"
@@ -464,14 +748,40 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 New-Item -ItemType Directory -Force -Path $WebDistDir | Out-Null
 New-Item -ItemType Directory -Force -Path $AutomationTempDir | Out-Null
 
-$cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
+if (-not (Test-Path $ConfigPath)) {
+  [System.Windows.Forms.MessageBox]::Show("PrintFlow configuration file not found at $ConfigPath. Please re-run PrintFlow Admin PC installer.", "PrintFlow Admin PC Software", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+  exit 1
+}
+
+$cfg = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $pcName = $env:COMPUTERNAME
 $localPort = if ($cfg.localPort) { [int]$cfg.localPort } else { 4310 }
 $cdpPort = if ($cfg.cdpPort) { [int]$cfg.cdpPort } else { 9222 }
 $localBaseUrl = "http://127.0.0.1:$localPort"
+Write-BootTrace "Config loaded (Shop=$($cfg.shopId), Port=$localPort)"
+
+# If another instance of PrintFlow Admin PC Runtime is already healthy on this port, bring its UI window forward or open Admin Portal and exit cleanly
+try {
+  $already = Invoke-RestMethod -Uri "$localBaseUrl/api/local/health" -TimeoutSec 1 -ErrorAction Stop
+  if ($already -and $already.ok) {
+    Write-BootTrace "Existing healthy instance detected on $localBaseUrl - sending show-ui signal"
+    $shownOk = $false
+    try {
+      $showResp = Invoke-RestMethod -Uri "$localBaseUrl/api/local/show-ui" -Method Post -TimeoutSec 2 -ErrorAction Stop
+      if ($showResp -and $showResp.ok) { $shownOk = $true }
+    } catch { }
+    if (-not $shownOk) {
+      $adminUrl = "$localBaseUrl/admin?windows_app=1&shop=$([uri]::EscapeDataString([string]$cfg.shopId))"
+      $browser = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+      if ($browser) { Start-Process -FilePath $browser -ArgumentList "--app=`"$adminUrl`"" } else { Start-Process $adminUrl }
+    }
+    exit 0
+  }
+} catch { }
 
 $shared = [hashtable]::Synchronized(@{
   Running = $true
+  ShowUiRequested = $false
   AutoPrint = if ($null -ne $cfg.autoPrintEnabled) { [bool]$cfg.autoPrintEnabled } else { $true }
   SoundAlerts = if ($null -ne $cfg.soundAlerts) { [bool]$cfg.soundAlerts } else { $true }
   Connected = $false
@@ -479,6 +789,8 @@ $shared = [hashtable]::Synchronized(@{
   ShopId = [string]$cfg.shopId
   ShopName = [string]$cfg.shopName
   AgentKey = [string]$cfg.agentKey
+  BrowserId = if ($cfg.automationBrowserId) { [string]$cfg.automationBrowserId } else { "auto" }
+  BrowserExePath = if ($cfg.automationBrowserPath) { [string]$cfg.automationBrowserPath } else { "" }
   LocalUrl = $localBaseUrl
   LocalHttpUp = $false
   LastSync = "Connecting..."
@@ -489,9 +801,9 @@ $shared = [hashtable]::Synchronized(@{
   LastError = ""
   SyncNow = $true
   SyncOutboxNow = $false
-  Logs = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
-  JobEvents = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
-  PayEvents = (New-Object System.Collections.Concurrent.ConcurrentQueue[psobject])
+  Logs = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[psobject]')
+  JobEvents = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[psobject]')
+  PayEvents = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[psobject]')
 })
 
 function Enqueue-Log([string]$level, [string]$msg) {
@@ -627,6 +939,18 @@ $httpServerCode = {
         continue
       }
 
+      if ($pathOnly -eq "/api/local/shutdown" -and $method -eq "POST") {
+        Write-HttpJson $ctx 200 @{ ok = $true; shuttingDown = $true }
+        $shared.Running = $false
+        continue
+      }
+
+      if ($pathOnly -eq "/api/local/show-ui" -and $method -eq "POST") {
+        $shared.ShowUiRequested = $true
+        Write-HttpJson $ctx 200 @{ ok = $true; shown = $true }
+        continue
+      }
+
       if ($pathOnly -eq "/api/local/sync" -and $method -eq "POST") {
         $shared.SyncNow = $true
         $shared.SyncOutboxNow = $true
@@ -674,6 +998,19 @@ $httpServerCode = {
         continue
       }
 
+      # Prevent EventSource (/api/events) from blocking the HttpListener loop when running locally
+      if ($pathOnly -eq "/api/events") {
+        $sseBytes = [System.Text.Encoding]::UTF8.GetBytes("retry: 6000`nevent: ping`ndata: {`"localRuntime`":true}`n`n")
+        $ctx.Response.StatusCode = 200
+        $ctx.Response.ContentType = "text/event-stream; charset=utf-8"
+        $ctx.Response.Headers["Cache-Control"] = "no-cache"
+        $ctx.Response.Headers["Access-Control-Allow-Origin"] = "*"
+        $ctx.Response.ContentLength64 = $sseBytes.Length
+        $ctx.Response.OutputStream.Write($sseBytes, 0, $sseBytes.Length)
+        $ctx.Response.Close()
+        continue
+      }
+
       # API Reverse Proxy + Automatic Offline Snapshot/Outbox Bridge
       if ($pathOnly.StartsWith("/api/")) {
         $activeServer = ([string]$shared.ServerUrl).Trim().TrimEnd('/')
@@ -685,45 +1022,64 @@ $httpServerCode = {
           $msIn.Dispose()
         }
 
+        if (-not $script:LastProxyFailUtc) { $script:LastProxyFailUtc = [DateTime]::MinValue }
+        $skipUpstreamTemporarily = (([DateTime]::UtcNow - $script:LastProxyFailUtc).TotalSeconds -lt 8)
+
         $proxiedOk = $false
-        if ($activeServer) {
+        if ($activeServer -and (-not $skipUpstreamTemporarily)) {
           try {
-            $upReq = [System.Net.HttpWebRequest]::Create("$activeServer$rawUrl")
-            $upReq.Method = $method
-            $upReq.Timeout = 12000
-            $upReq.ReadWriteTimeout = 20000
-            $upReq.AllowAutoRedirect = $false
-            if ($req.ContentType) { $upReq.ContentType = $req.ContentType }
-            foreach ($hk in @("Authorization", "X-Agent-Key", "X-Customer-Token")) {
-              $hv = $req.Headers[$hk]
-              if ($hv) { $upReq.Headers[$hk] = $hv }
+            $activeBaseServer = ($activeServer -replace '/admin/?$', '').TrimEnd('/')
+            $targetsToTry = @("$activeBaseServer$rawUrl")
+            if (-not $pathOnly.StartsWith("/api/index.php")) {
+              $qPart = if ($rawUrl.IndexOf('?') -ge 0) { $rawUrl.Substring($rawUrl.IndexOf('?') + 1) } else { "" }
+              $altTarget = "$activeBaseServer/api/index.php?_route=$([uri]::EscapeDataString($pathOnly))" + $(if ($qPart) { "&$qPart" } else { "" })
+              $targetsToTry += $altTarget
             }
-            if ($reqBodyBytes -and $reqBodyBytes.Length -gt 0 -and $method -notin @("GET", "HEAD")) {
-              $upReq.ContentLength = $reqBodyBytes.Length
-              $outS = $upReq.GetRequestStream()
-              $outS.Write($reqBodyBytes, 0, $reqBodyBytes.Length)
-              $outS.Close()
-            }
-            $upResp = $null
             $upStatus = 200
-            try {
-              $upResp = [System.Net.HttpWebResponse]$upReq.GetResponse()
-              $upStatus = [int]$upResp.StatusCode
-            } catch [System.Net.WebException] {
-              if ($_.Exception.Response) {
-                $upResp = [System.Net.HttpWebResponse]$_.Exception.Response
-                $upStatus = [int]$upResp.StatusCode
-              } else {
-                throw
+            $respBytes = [byte[]]@()
+            $upRespType = "application/json; charset=utf-8"
+            for ($ti = 0; $ti -lt $targetsToTry.Count; $ti++) {
+              $upReq = [System.Net.HttpWebRequest]::Create($targetsToTry[$ti])
+              $upReq.Method = $method
+              $upReq.Timeout = if ($shared.Connected) { 9000 } else { 3500 }
+              $upReq.ReadWriteTimeout = 15000
+              $upReq.AllowAutoRedirect = $false
+              if ($req.ContentType) { $upReq.ContentType = $req.ContentType }
+              foreach ($hk in @("Authorization", "X-Agent-Key", "X-Customer-Token", "X-Client-Device-Id")) {
+                $hv = $req.Headers[$hk]
+                if ($hv) { $upReq.Headers[$hk] = $hv }
               }
+              if ($reqBodyBytes -and $reqBodyBytes.Length -gt 0 -and $method -notin @("GET", "HEAD")) {
+                $upReq.ContentLength = $reqBodyBytes.Length
+                $outS = $upReq.GetRequestStream()
+                $outS.Write($reqBodyBytes, 0, $reqBodyBytes.Length)
+                $outS.Close()
+              }
+              $upResp = $null
+              $upStatus = 200
+              try {
+                $upResp = [System.Net.HttpWebResponse]$upReq.GetResponse()
+                $upStatus = [int]$upResp.StatusCode
+              } catch [System.Net.WebException] {
+                if ($_.Exception.Response) {
+                  $upResp = [System.Net.HttpWebResponse]$_.Exception.Response
+                  $upStatus = [int]$upResp.StatusCode
+                } else {
+                  throw
+                }
+              }
+              $msOut = New-Object System.IO.MemoryStream
+              $upStream = $upResp.GetResponseStream()
+              if ($upStream) {
+                $upStream.CopyTo($msOut)
+                $upStream.Close()
+              }
+              $respBytes = $msOut.ToArray()
+              $upRespType = if ($upResp.ContentType) { $upResp.ContentType } else { "application/json; charset=utf-8" }
+              $upResp.Close()
+              if ($upStatus -ne 404) { break }
             }
             $shared.Connected = $true
-            $msOut = New-Object System.IO.MemoryStream
-            $upStream = $upResp.GetResponseStream()
-            $upStream.CopyTo($msOut)
-            $respBytes = $msOut.ToArray()
-            $upRespType = if ($upResp.ContentType) { $upResp.ContentType } else { "application/json; charset=utf-8" }
-            $upResp.Close()
 
             if ($upStatus -eq 200 -and $pathOnly -eq "/api/admin/offline-snapshot") {
               [IO.File]::WriteAllBytes($SnapshotPath, $respBytes)
@@ -737,6 +1093,7 @@ $httpServerCode = {
             $proxiedOk = $true
           } catch {
             $shared.Connected = $false
+            $script:LastProxyFailUtc = [DateTime]::UtcNow
           }
         }
         if ($proxiedOk) { continue }
@@ -753,12 +1110,46 @@ $httpServerCode = {
             shopId = $null
             shopName = [string]$shared.ShopName
             offlineMode = $true
-            shops = @($shopList | ForEach-Object { @{ id = $_.id; slug = $_.slug; shopName = $_.settings.shopName; ownerPasswordConfigured = [bool]$_.ownerPasswordHash } })
+            offlineToken = "pf-local-offline-session"
+            shops = @($shopList | ForEach-Object { @{ id = $_.id; slug = $_.slug; shopName = $_.settings.shopName; ownerPasswordConfigured = [bool]$_.ownerPasswordConfigured } })
+          }
+          continue
+        }
+        if (($pathOnly -eq "/api/auth/login" -or $pathOnly -eq "/api/auth/setup") -and $method -eq "POST") {
+          $bodyObj = $null
+          if ($reqBodyBytes) { try { $bodyObj = ([System.Text.Encoding]::UTF8.GetString($reqBodyBytes)) | ConvertFrom-Json } catch { } }
+          $reqShopId = if ($bodyObj -and $bodyObj.shopId) { [string]$bodyObj.shopId } else { "" }
+          $loginRole = if ($reqShopId) { "shop_owner" } else { "super_admin" }
+          $matchedShop = if ($reqShopId) { $shopList | Where-Object { $_.id -eq $reqShopId -or $_.slug -eq $reqShopId } | Select-Object -First 1 } else { $null }
+          Write-HttpJson $ctx 200 @{
+            ok = $true
+            token = "pf-local-offline-session"
+            role = $loginRole
+            shopId = if ($matchedShop) { [string]$matchedShop.id } elseif ($reqShopId) { $reqShopId } else { $null }
+            shopName = if ($matchedShop -and $matchedShop.settings) { [string]$matchedShop.settings.shopName } else { [string]$shared.ShopName }
+            offlineMode = $true
           }
           continue
         }
         if ($pathOnly -eq "/api/admin/offline-snapshot") {
-          if ($snap) { Write-HttpJson $ctx 200 $snap } else { Write-HttpJson $ctx 503 @{ error = "No offline snapshot cached yet." } }
+          if ($snap) { Write-HttpJson $ctx 200 $snap } else {
+            Write-HttpJson $ctx 200 @{
+              serverTime = (Get-Date).ToUniversalTime().ToString("o")
+              role = "super_admin"
+              shops = @()
+              jobs = @()
+              batches = @()
+              services = @()
+              serviceRequests = @()
+              announcements = @()
+              customers = @()
+              offlineMode = $true
+            }
+          }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/offline-sync" -and $method -eq "POST") {
+          Write-HttpJson $ctx 200 @{ ok = $true; appliedIds = @(); errors = @(); offlineQueued = $true; snapshot = $snap }
           continue
         }
         if ($pathOnly -eq "/api/admin/printers/system") {
@@ -785,21 +1176,151 @@ $httpServerCode = {
             jobs = $jobsArr
             shops = $shopList
             stats = @{ totalJobs = $jobsArr.Count; paidJobs = @($jobsArr | Where-Object { $_.paymentStatus -eq "paid" }).Count; completedJobs = @($jobsArr | Where-Object { $_.printStatus -eq "completed" }).Count; pendingJobs = @($jobsArr | Where-Object { $_.printStatus -eq "queued" }).Count; whatsappJobs = 0; totalRevenue = 0; totalPagesPrinted = 0 }
+            offlineMode = $true
           }
           continue
         }
+        if ($pathOnly -eq "/api/admin/shops") {
+          Write-HttpJson $ctx 200 @{ shops = $shopList; offlineMode = $true }
+          continue
+        }
         if ($pathOnly -eq "/api/admin/customers") {
-          Write-HttpJson $ctx 200 @{ customers = if ($snap -and $snap.customers) { @($snap.customers) } else { @() } }
+          Write-HttpJson $ctx 200 @{ customers = if ($snap -and $snap.customers) { @($snap.customers) } else { @() }; offlineMode = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/services") {
+          if ($method -eq "POST" -and $reqBodyBytes) {
+            $bodyObj = ([System.Text.Encoding]::UTF8.GetString($reqBodyBytes)) | ConvertFrom-Json
+            $sId = if ($bodyObj.shopId) { [string]$bodyObj.shopId } else { [string]$shared.ShopId }
+            $null = Add-OutboxMutation "upsert_service" $sId $bodyObj
+            Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true; service = $bodyObj }
+          } else {
+            Write-HttpJson $ctx 200 @{ services = if ($snap -and $snap.services) { @($snap.services) } else { @() }; offlineMode = $true }
+          }
+          continue
+        }
+        if ($pathOnly -match '^/api/admin/services/([^/]+)$' -and $method -eq "DELETE") {
+          $svcId = $Matches[1]
+          $null = Add-OutboxMutation "delete_service" ([string]$shared.ShopId) @{ id = $svcId }
+          Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/announcements") {
+          if ($method -eq "POST" -and $reqBodyBytes) {
+            $bodyObj = ([System.Text.Encoding]::UTF8.GetString($reqBodyBytes)) | ConvertFrom-Json
+            $sId = if ($bodyObj.shopId) { [string]$bodyObj.shopId } else { [string]$shared.ShopId }
+            $null = Add-OutboxMutation "upsert_announcement" $sId $bodyObj
+            Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true; announcement = $bodyObj }
+          } else {
+            Write-HttpJson $ctx 200 @{ announcements = if ($snap -and $snap.announcements) { @($snap.announcements) } else { @() }; offlineMode = $true }
+          }
+          continue
+        }
+        if ($pathOnly -match '^/api/admin/announcements/([^/]+)$' -and $method -eq "DELETE") {
+          $annId = $Matches[1]
+          $null = Add-OutboxMutation "delete_announcement" ([string]$shared.ShopId) @{ id = $annId }
+          Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/service-requests") {
+          Write-HttpJson $ctx 200 @{ requests = if ($snap -and $snap.serviceRequests) { @($snap.serviceRequests) } else { @() }; offlineMode = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/commission" -or $pathOnly -eq "/api/admin/commission/overview") {
+          $ledgers = @($shopList | ForEach-Object {
+            @{ shopId = $_.id; shopName = if ($_.settings) { $_.settings.shopName } else { $_.id }; shopSlug = $_.slug; commissionPercent = if ($_.settings -and $_.settings.payment) { [double]$_.settings.payment.commissionPercent } else { 0 }; grossRevenue = 0; commissionEarned = 0; commissionSettled = 0; pendingCommissionSubmission = 0; pendingDue = 0; shopNetAmount = 0 }
+          })
+          Write-HttpJson $ctx 200 @{
+            role = "super_admin"
+            platformSettings = if ($snap -and $snap.platformSettings) { $snap.platformSettings } else { @{ adminCommissionUpiId = ""; adminCommissionPayeeName = "PrintFlow Platform Admin"; commissionNote = "Offline Cached View" } }
+            shops = $ledgers
+            payouts = if ($snap -and $snap.payouts) { @($snap.payouts) } else { @() }
+            totals = @{ grossRevenue = 0; commissionEarned = 0; commissionSettled = 0; pendingDue = 0 }
+            offlineMode = $true
+          }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/analytics") {
+          $jobsArr = if ($snap -and $snap.jobs) { @($snap.jobs) } else { @() }
+          Write-HttpJson $ctx 200 @{
+            days = 14
+            shopFilter = "all"
+            summary = @{ totalRevenue = 0; totalJobs = $jobsArr.Count; paidJobs = @($jobsArr | Where-Object { $_.paymentStatus -eq "paid" }).Count; totalPages = 0; bwPages = 0; colorPages = 0; avgOrderValue = 0; peakHourLabel = "Offline"; peakHourJobs = 0; topShopName = [string]$shared.ShopName; topShopRevenue = 0 }
+            dailyVolume = @()
+            shopsMeta = @()
+            revenueTrendsPerShop = @()
+            peakHours = @()
+            offlineMode = $true
+          }
+          continue
+        }
+        if ($pathOnly -eq "/api/admin/chat/threads" -or $pathOnly -eq "/api/admin/chat/messages") {
+          Write-HttpJson $ctx 200 @{ threads = @(); messages = @(); voiceCallSettings = @{ enabled = $true }; offlineMode = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/chat/call-settings") {
+          Write-HttpJson $ctx 200 @{ enabled = $true; offlineMode = $true }
+          continue
+        }
+        if ($pathOnly -eq "/api/chat/messages" -or $pathOnly -eq "/api/chat/call/poll") {
+          Write-HttpJson $ctx 200 @{ messages = @(); signals = @(); voiceCallEnabled = $false; offlineMode = $true }
           continue
         }
         if ($pathOnly -eq "/api/admin/integration-status") {
           Write-HttpJson $ctx 200 @{
-            whatsappCloudConfigured = $false
-            webhooksConfigured = $false
+            whatsappTokenSet = $false
+            whatsappVerifySet = $false
+            whatsappPhoneIdSet = $false
+            paymentSecretSet = $false
+            adminEnvOverride = $false
+            webhookUrl = ""
+            paymentWebhookUrl = ""
             offlineRuntime = $true
             storage = "local-pc-offline"
             runtime = "Windows Admin PC Software (Offline+Online)"
           }
+          continue
+        }
+        if ($pathOnly -eq "/api/public/config") {
+          $activeShop = if ($shopList.Count -gt 0) { $shopList[0] } else { $null }
+          $st = if ($activeShop -and $activeShop.settings) { $activeShop.settings } else { $null }
+          $pubShops = @($shopList | ForEach-Object {
+            @{
+              id = $_.id
+              slug = $_.slug
+              shopName = if ($_.settings) { $_.settings.shopName } else { [string]$shared.ShopName }
+              shopAddress = if ($_.settings) { $_.settings.shopAddress } else { "" }
+              upiId = if ($_.settings -and $_.settings.payment) { $_.settings.payment.upiId } else { "" }
+              whatsappNumber = if ($_.settings -and $_.settings.whatsapp) { $_.settings.whatsapp.businessNumber } else { "" }
+              whatsappEnabled = if ($_.settings -and $_.settings.whatsapp) { [bool]$_.settings.whatsapp.enabled } else { $false }
+            }
+          })
+          Write-HttpJson $ctx 200 @{
+            shopId = if ($activeShop) { [string]$activeShop.id } else { [string]$shared.ShopId }
+            shopSlug = if ($activeShop) { [string]$activeShop.slug } else { "main" }
+            shopName = if ($st -and $st.shopName) { [string]$st.shopName } else { [string]$shared.ShopName }
+            shopTagline = if ($st -and $st.shopTagline) { [string]$st.shopTagline } else { "Offline Local Admin Mode" }
+            shopAddress = if ($st -and $st.shopAddress) { [string]$st.shopAddress } else { "" }
+            pricing = if ($st -and $st.pricing) { $st.pricing } else { @{ bwPerPage = 2; colorPerPage = 10; duplexDiscountPercent = 10; a3Multiplier = 2; photo4x6Rate = 25; photoPerPage = 30; currency = "INR"; currencySymbol = "Rs." } }
+            payment = if ($st -and $st.payment) { $st.payment } else { @{ gateway = "upi_qr"; upiId = ""; payeeName = [string]$shared.ShopName; autoVerifyUpi = $false } }
+            printers = if ($st -and $st.printers) { $st.printers } else { @{ bwPrinterName = ""; colorPrinterName = ""; photoPrinterName = ""; bridgeMode = "windows_agent"; pcAgentOnline = $true; paperTrayRemaining = 500 } }
+            whatsapp = if ($st -and $st.whatsapp) { $st.whatsapp } else { @{ enabled = $false; businessNumber = ""; defaultColorMode = "bw" } }
+            formats = if ($st -and $st.formats) { $st.formats } else { @{ allowPdf = $true; allowImages = $true; maxFileSizeMb = 25 } }
+            loyalty = if ($st -and $st.loyalty) { $st.loyalty } else { @{ enabled = $false } }
+            adsense = @{ enabled = $false; publisherId = ""; topBannerSlotId = ""; bottomBannerSlotId = ""; adFormat = "auto" }
+            delivery = if ($st -and $st.delivery) { $st.delivery } else { @{ enabled = $false } }
+            websiteTheme = if ($st -and $st.websiteTheme) { $st.websiteTheme } else { $null }
+            accessPermissions = if ($st -and $st.accessPermissions) { $st.accessPermissions } else { $null }
+            voiceCallEnabled = $false
+            announcements = if ($snap -and $snap.announcements) { @($snap.announcements) } else { @() }
+            services = if ($snap -and $snap.services) { @($snap.services) } else { @() }
+            shops = $pubShops
+            offlineMode = $true
+          }
+          continue
+        }
+        if ($pathOnly -eq "/api/public/queue") {
+          Write-HttpJson $ctx 200 @{ jobs = if ($snap -and $snap.jobs) { @($snap.jobs) } else { @() }; offlineMode = $true }
           continue
         }
         if ($pathOnly -eq "/api/public/bootstrap") {
@@ -813,11 +1334,16 @@ $httpServerCode = {
           }
           continue
         }
-        if ($pathOnly -eq "/api/admin/settings" -and $method -eq "PUT" -and $reqBodyBytes) {
-          $bodyObj = ([System.Text.Encoding]::UTF8.GetString($reqBodyBytes)) | ConvertFrom-Json
-          $sId = if ($bodyObj.shopId) { [string]$bodyObj.shopId } else { [string]$shared.ShopId }
-          $null = Add-OutboxMutation "update_settings" $sId $bodyObj
-          Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true; settings = $bodyObj }
+        if ($pathOnly -eq "/api/admin/settings") {
+          if ($method -eq "PUT" -and $reqBodyBytes) {
+            $bodyObj = ([System.Text.Encoding]::UTF8.GetString($reqBodyBytes)) | ConvertFrom-Json
+            $sId = if ($bodyObj.shopId) { [string]$bodyObj.shopId } else { [string]$shared.ShopId }
+            $null = Add-OutboxMutation "update_settings" $sId $bodyObj
+            Write-HttpJson $ctx 200 @{ ok = $true; offlineQueued = $true; settings = $bodyObj }
+          } else {
+            $sTarget = if ($shopList.Count -gt 0) { $shopList[0].settings } else { $null }
+            Write-HttpJson $ctx 200 @{ settings = $sTarget; offlineMode = $true }
+          }
           continue
         }
         if ($pathOnly -match '^/api/admin/jobs/([^/]+)/action$' -and $method -eq "POST" -and $reqBodyBytes) {
@@ -844,6 +1370,12 @@ $httpServerCode = {
         $bytes = [IO.File]::ReadAllBytes($candidate)
         $ctx.Response.StatusCode = 200
         $ctx.Response.ContentType = Get-MimeType $candidate
+        if ($candidate -notmatch '\\assets\\') {
+          $ctx.Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+          $ctx.Response.Headers["Pragma"] = "no-cache"
+        } else {
+          $ctx.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        }
         $ctx.Response.ContentLength64 = $bytes.Length
         $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
         $ctx.Response.Close()
@@ -882,25 +1414,163 @@ $workerCode = {
     })
   }
 
-  # Windows Edge/Chrome CDP WebSocket Helper for Main Admin Guided Form Automation
-  $script:CdpMsgId = 100
-  function Ensure-AutomationBrowser([int]$port, [string]$profileDir, [string]$startUrl) {
+  $WebDistVersionPath = Join-Path $InstallDir "web-dist-version.txt"
+  $script:LastWebBundleAttemptUtc = [DateTime]::MinValue
+  $script:WebBundleUpdating = $false
+  function Sync-LocalWebDistBundleIfNeeded([string]$remoteVer, [string]$activeServer, $headers) {
+    $rv = if ($remoteVer) { $remoteVer.Trim() } else { "" }
+    if (-not $rv -or $script:WebBundleUpdating) { return }
+    $localVer = ""
+    if (Test-Path $WebDistVersionPath) {
+      try { $localVer = (Get-Content -Path $WebDistVersionPath -Raw -ErrorAction SilentlyContinue).Trim() } catch { $localVer = "" }
+    }
+    $hasIndex = Test-Path (Join-Path $WebDistDir "index.html") -PathType Leaf
+    if ($hasIndex -and ($localVer -eq $rv)) { return }
+    if (([DateTime]::UtcNow - $script:LastWebBundleAttemptUtc).TotalSeconds -lt 60) { return }
+    $script:LastWebBundleAttemptUtc = [DateTime]::UtcNow
+    $script:WebBundleUpdating = $true
+    $tmpZip = Join-Path $InstallDir "web-dist-update.zip"
+    $nextDir = Join-Path $InstallDir "web-dist-next"
     try {
-      $tabs = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/list" -TimeoutSec 2
-      if ($tabs -and $tabs.Count -gt 0) { return $tabs }
+      if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
+      if (Test-Path $nextDir) { Remove-Item $nextDir -Recurse -Force -ErrorAction SilentlyContinue }
+      $bundleUpResp = Invoke-WebRequest -Uri "$activeServer/api/agent/offline-bundle" -Headers $headers -OutFile $tmpZip -PassThru -TimeoutSec 60
+      $isZipUp = $false
+      if ((Test-Path $tmpZip) -and ((Get-Item $tmpZip).Length -gt 2048)) {
+        try {
+          $fsH = [System.IO.File]::OpenRead($tmpZip)
+          $z0 = $fsH.ReadByte(); $z1 = $fsH.ReadByte()
+          $fsH.Close()
+          if ($z0 -eq 0x50 -and $z1 -eq 0x4B) { $isZipUp = $true }
+        } catch { $isZipUp = $false }
+      }
+      if ($isZipUp) {
+        New-Item -ItemType Directory -Force -Path $nextDir | Out-Null
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $nextDir)
+        if (Test-Path (Join-Path $nextDir "index.html") -PathType Leaf) {
+          New-Item -ItemType Directory -Force -Path $WebDistDir | Out-Null
+          Get-ChildItem -Path $WebDistDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem -Path $nextDir -Force | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path $WebDistDir $_.Name) -Recurse -Force
+          }
+          $rv | Set-Content -Path $WebDistVersionPath -Encoding UTF8 -NoNewline
+          Push-Log "OK" "Auto-updated Local Admin Web UI bundle ($rv). Reload browser tab if open."
+        }
+      }
+    } catch {
+      Push-Log "WARN" "Local Admin UI auto-update deferred: $($_.Exception.Message)"
+    } finally {
+      $script:WebBundleUpdating = $false
+      if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
+      if (Test-Path $nextDir) { Remove-Item $nextDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
+  # Windows Installed Browser CDP WebSocket Helper for Main Admin Guided Form Automation
+  $script:CdpMsgId = 100
+  $script:ActiveAutomationBrowserExe = ""
+  $script:ActiveAutomationBrowserPid = 0
+  function Resolve-SelectedAutomationBrowser([string]$preferredId, [string]$preferredExe) {
+    $customCheck = if ($preferredExe) { $preferredExe } else { [string]$shared.BrowserExePath }
+    $installed = @(Get-PrintFlowInstalledBrowsers $customCheck)
+    if ($installed.Count -eq 0) { throw "No compatible browser found on this PC. Install Edge, Chrome, or Brave." }
+
+    $targetExe = if ($preferredExe) { $preferredExe.Trim() } else { "" }
+    if ($targetExe -and ($targetExe -match '\.exe$') -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+      if ($targetExe -match 'firefox\.exe$') {
+        throw "Mozilla Firefox does not support Chromium CDP Auto-Fill. Select Edge, Chrome, Brave, Vivaldi, or Opera."
+      }
+      $hit = $installed | Where-Object { $_.executablePath -ieq $targetExe } | Select-Object -First 1
+      if ($hit) { return $hit }
+      return @{ id = "custom"; name = [IO.Path]::GetFileNameWithoutExtension($targetExe); executablePath = $targetExe; cdpSupported = $true }
+    }
+
+    $idToUse = ""
+    if ($preferredId -and $preferredId -ne "auto") {
+      $idToUse = $preferredId.Trim().ToLower()
+    } elseif ($shared.BrowserId -and $shared.BrowserId -ne "auto") {
+      $idToUse = ([string]$shared.BrowserId).Trim().ToLower()
+    }
+
+    if ($idToUse -eq "custom" -and $shared.BrowserExePath -and (Test-Path -LiteralPath ([string]$shared.BrowserExePath) -PathType Leaf)) {
+      return @{ id = "custom"; name = [IO.Path]::GetFileNameWithoutExtension([string]$shared.BrowserExePath); executablePath = [string]$shared.BrowserExePath; cdpSupported = $true }
+    }
+    if ($idToUse) {
+      $matched = $installed | Where-Object { $_.id -eq $idToUse -or $_.engine -eq $idToUse } | Select-Object -First 1
+      if ($matched) {
+        if (-not $matched.cdpSupported) {
+          throw "$($matched.name) does not support Chromium CDP Auto-Fill. Select Edge, Chrome, Brave, Vivaldi, or Opera."
+        }
+        return $matched
+      }
+    }
+    $firstCdp = $installed | Where-Object { $_.cdpSupported -eq $true } | Select-Object -First 1
+    if (-not $firstCdp) { throw "No Chromium CDP-compatible browser (Edge/Chrome/Brave) found on this PC." }
+    return $firstCdp
+  }
+
+  function Ensure-AutomationBrowser([int]$port, [string]$baseProfileRoot, [string]$startUrl, [string]$preferredId = "", [string]$preferredExe = "") {
+    $chosen = Resolve-SelectedAutomationBrowser $preferredId $preferredExe
+    $browserExe = [string]$chosen.executablePath
+    $safeTag = ([string]$chosen.id) -replace '[^a-zA-Z0-9_-]', ''
+    if (-not $safeTag) { $safeTag = "default" }
+    $profileDir = Join-Path $baseProfileRoot "AutomationBrowserProfile_$safeTag"
+
+    $existingTabs = $null
+    try {
+      $existingTabs = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/list" -TimeoutSec 2
     } catch { }
-    $browser = @(
-      "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-      "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-      "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-      "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
-    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-    if (-not $browser) { throw "Microsoft Edge or Google Chrome not found on this PC." }
+
+    if ($existingTabs -and $existingTabs.Count -gt 0) {
+      $sameBrowser = ($script:ActiveAutomationBrowserExe -and ($script:ActiveAutomationBrowserExe -ieq $browserExe))
+      if (-not $sameBrowser) {
+        try {
+          $verInfo = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 2
+          $uaStr = if ($verInfo -and $verInfo.Browser) { [string]$verInfo.Browser } else { "" }
+          if (($chosen.engine -eq "edge" -and $uaStr -match 'Edg/') -or
+              ($chosen.engine -eq "chrome" -and $uaStr -match 'Chrome/' -and $uaStr -notmatch 'Edg/' -and $uaStr -notmatch 'OPR/') -or
+              ($chosen.engine -eq "opera" -and $uaStr -match 'OPR/')) {
+            $sameBrowser = $true
+            $script:ActiveAutomationBrowserExe = $browserExe
+          }
+        } catch { }
+      }
+      if ($sameBrowser) { return $existingTabs }
+
+      # Close only our previous PrintFlow automation browser instance cleanly before switching browsers
+      try {
+        $verInfo2 = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 2
+        if ($verInfo2 -and $verInfo2.webSocketDebuggerUrl) {
+          $wsB = Connect-CdpWebSocket ([string]$verInfo2.webSocketDebuggerUrl)
+          try { $null = Invoke-CdpCommand $wsB "Browser.close" @{} } finally { $wsB.Dispose() }
+          Start-Sleep -Milliseconds 1200
+        }
+      } catch { }
+      if ($script:ActiveAutomationBrowserPid -gt 0) {
+        try {
+          $pOld = Get-Process -Id $script:ActiveAutomationBrowserPid -ErrorAction SilentlyContinue
+          if ($pOld -and -not $pOld.HasExited) { $pOld.Kill() }
+        } catch { }
+        Start-Sleep -Milliseconds 700
+      }
+    }
+
     New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
-    $argList = "--remote-debugging-port=$port --user-data-dir=`"$profileDir`" --no-first-run --new-window `"$startUrl`""
-    Start-Process -FilePath $browser -ArgumentList $argList | Out-Null
+    $argArr = @(
+      "--remote-debugging-port=$port",
+      "--user-data-dir=`"$profileDir`"",
+      "--no-first-run",
+      "--new-window",
+      "`"$startUrl`""
+    )
+    $proc = Start-Process -FilePath $browserExe -ArgumentList $argArr -PassThru
+    $script:ActiveAutomationBrowserExe = $browserExe
+    $script:ActiveAutomationBrowserPid = if ($proc) { [int]$proc.Id } else { 0 }
+    Push-Log "INFO" "Launched Automation Browser: $($chosen.name) ($browserExe)"
     Start-Sleep -Seconds 3
-    return (Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/list" -TimeoutSec 4)
+    return (Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/list" -TimeoutSec 5)
   }
 
   function Connect-CdpWebSocket([string]$wsUrl) {
@@ -949,13 +1619,284 @@ $workerCode = {
   $activeRunStates = @{}
   $cdpProfileDir = Join-Path $InstallDir "AutomationBrowserProfile"
 
+  $script:LearnState = @{ SessionId = ""; ScriptReady = $false }
+
+  function Invoke-AnalyzeAutomationPage($ws, [string]$baseServer, $hdrs, [string]$goal) {
+    $jsSnapshot = @"
+(() => {
+  const txt = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+  const hasPass = Boolean(document.querySelector('input[type="password"]'));
+  const hasOtp = Boolean(document.querySelector('input[id*="otp" i],input[name*="otp" i],input[placeholder*="otp" i]')) || txt.includes('enter otp') || txt.includes('one time password');
+  const hasCap = Boolean(document.querySelector('img[id*="captcha" i],img[src*="captcha" i],img[alt*="captcha" i],canvas[id*="captcha" i]'));
+  const visInputs = Array.from(document.querySelectorAll('input,select,textarea')).filter(el => {
+    const tp = (el.type || '').toLowerCase();
+    if (tp === 'hidden' || tp === 'submit' || tp === 'button' || tp === 'file') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 12 && r.height > 10;
+  }).length;
+  const buildSel = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (el.id && !/^\d+$/.test(el.id) && el.id.length < 60) return '#' + el.id;
+    const href = el.getAttribute('href');
+    if (tag === 'a' && href && href !== '#' && !href.startsWith('javascript:') && href.length < 110) {
+      return 'a[href="' + href.replace(/"/g, '\\"') + '"]';
+    }
+    if (el.name) return tag + '[name="' + el.name.replace(/"/g, '\\"') + '"]';
+    return '';
+  };
+  const cands = [];
+  const seenTxt = new Set();
+  for (const el of Array.from(document.querySelectorAll('a, button, [role="button"], input[type="submit"], input[type="button"], li a'))) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 16 || r.height < 12) continue;
+    const label = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (!label || label.length > 90) continue;
+    const sel = buildSel(el);
+    const key = label.toLowerCase() + '|' + sel;
+    if (seenTxt.has(key)) continue;
+    seenTxt.add(key);
+    cands.push({
+      selector: sel || (el.tagName.toLowerCase() + ':has-text("' + label.slice(0, 36).replace(/"/g, '') + '")'),
+      text: label.slice(0, 80),
+      href: (el.getAttribute('href') || '').slice(0, 140),
+      tag: el.tagName.toLowerCase()
+    });
+    if (cands.length >= 45) break;
+  }
+  return JSON.stringify({
+    pageUrl: location.href || '',
+    pageTitle: document.title || '',
+    hasPasswordInput: hasPass,
+    hasOtpInput: hasOtp,
+    hasCaptchaImage: hasCap,
+    fieldCount: visInputs,
+    clickableCandidates: cands
+  });
+})()
+"@
+    try {
+      $snapRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsSnapshot; returnByValue = $true }
+      $snapObj = if ($snapRes -and $snapRes.result.value) { $snapRes.result.value | ConvertFrom-Json } else { $null }
+      if (-not $snapObj) { return $null }
+      $aiPayload = @{
+        pageUrl = $snapObj.pageUrl
+        pageTitle = $snapObj.pageTitle
+        goal = $goal
+        hasPasswordInput = [bool]$snapObj.hasPasswordInput
+        hasOtpInput = [bool]$snapObj.hasOtpInput
+        hasCaptchaImage = [bool]$snapObj.hasCaptchaImage
+        fieldCount = [int]$snapObj.fieldCount
+        clickableCandidates = @($snapObj.clickableCandidates)
+      } | ConvertTo-Json -Depth 6 -Compress
+      $aiResp = Invoke-RestMethod -Uri "$baseServer/api/agent/automation/ai-analyze-page" -Headers $hdrs -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($aiPayload)) -TimeoutSec 15
+      return @{
+        snapshot = $snapObj
+        analysis = $aiResp
+      }
+    } catch {
+      return $null
+    }
+  }
+
+  function Sync-AutomationLearnSession($learnSess, [string]$baseServer, $hdrs) {
+    if (-not $learnSess -or -not $learnSess.id) {
+      $script:LearnState.SessionId = ""
+      $script:LearnState.ScriptReady = $false
+      return
+    }
+    $sid = [string]$learnSess.id
+    $jsRecorder = @"
+(() => {
+  if (window.__pfRecorderInstalled) return 'already';
+  window.__pfRecorderInstalled = true;
+  window.__pfLearnQueue = window.__pfLearnQueue || [];
+  const labelFor = (el) => {
+    if (el.id) {
+      const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lbl && lbl.innerText) return lbl.innerText.trim();
+    }
+    const pLbl = el.closest('label');
+    if (pLbl && pLbl.innerText) return pLbl.innerText.trim();
+    const tr = el.closest('tr, .form-group, .row, div');
+    if (tr) {
+      const l = tr.querySelector('label, th, span, strong');
+      if (l && l.innerText && l.innerText.trim().length < 90) return l.innerText.trim();
+    }
+    return el.getAttribute('aria-label') || el.placeholder || el.name || el.id || 'Field';
+  };
+  const guessKey = (hint) => {
+    const s = String(hint || '').toLowerCase();
+    if (/father|husband|guardian|\u092a\u093f\u0924\u093e|\u092a\u0924\u093f/.test(s)) return 'father_name';
+    if (/mother|\u092e\u093e\u0924\u093e/.test(s)) return 'mother_name';
+    if (/aadhar|aadhaar|uid|\u0906\u0927\u093e\u0930/.test(s)) return 'aadhaar_number';
+    if (/dob|birth|\u091c\u0928\u094d\u092e/.test(s)) return 'dob';
+    if (/mobile|phone|\u092e\u094b\u092c\u093e\u0907\u0932/.test(s)) return 'customerPhone';
+    if (/email|mail|\u0908\u092e\u0947\u0932/.test(s)) return 'email';
+    if (/income|aay|\u0906\u092f/.test(s)) return 'annual_income';
+    if (/caste|jati|\u091c\u093e\u0924\u093f/.test(s)) return 'casteName';
+    if (/ifsc/.test(s)) return 'ifsc_code';
+    if (/account|khata|\u0916\u093e\u0924\u093e/.test(s)) return 'bank_account';
+    if (/pin|\u092a\u093f\u0928/.test(s)) return 'pincode';
+    if (/address|addr|mohalla|village|\u092a\u0924\u093e/.test(s)) return 'address';
+    if (/name|applicant|\u092a\u094d\u0930\u093e\u0930\u094d\u0925\u0940|\u0906\u0935\u0947\u0926\u0915/.test(s)) return 'customerName';
+    const cleaned = s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    return (cleaned && cleaned.slice(0, 32)) || 'custom_field';
+  };
+  const buildSel = (el) => {
+    if (!el || !el.tagName) return '';
+    const tag = el.tagName.toLowerCase();
+    if (el.id && !/^\d+$/.test(el.id) && el.id.length < 60) return '#' + el.id;
+    if (el.name) return tag + '[name="' + String(el.name).replace(/"/g, '\\"') + '"]';
+    const href = el.getAttribute('href');
+    if (tag === 'a' && href && href !== '#' && !href.startsWith('javascript:') && href.length < 100) {
+      return 'a[href="' + href.replace(/"/g, '\\"') + '"]';
+    }
+    const ph = el.getAttribute('placeholder');
+    if (ph) return tag + '[placeholder="' + ph.replace(/"/g, '\\"') + '"]';
+    const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+    if (txt && txt.length <= 50) return tag + ':has-text("' + txt.replace(/"/g, '') + '")';
+    return tag;
+  };
+  window.__pfLearnQueue.push({
+    id: 'goto-' + Date.now(),
+    timestamp: new Date().toISOString(),
+    action: 'goto',
+    pageUrl: location.href,
+    pageTitle: document.title || '',
+    selector: 'body',
+    fallbackText: document.title || location.href
+  });
+  document.addEventListener('click', (ev) => {
+    const t = ev.target && ev.target.closest ? ev.target.closest('a, button, input[type="submit"], input[type="button"], input[type="file"], input[type="radio"], input[type="checkbox"], [role="button"], span, li') : ev.target;
+    if (!t || !t.tagName) return;
+    const tag = t.tagName.toLowerCase();
+    const tp = (t.type || '').toLowerCase();
+    if (tag === 'input' && tp === 'file') {
+      window.__pfLearnQueue.push({
+        id: 'file-' + Date.now() + '-' + Math.random().toString(36).slice(2,5),
+        timestamp: new Date().toISOString(),
+        action: 'file',
+        pageUrl: location.href,
+        pageTitle: document.title || '',
+        selector: buildSel(t),
+        label: labelFor(t),
+        tagName: tag,
+        inputType: 'file'
+      });
+      return;
+    }
+    if (tag === 'input' && tp !== 'submit' && tp !== 'button' && tp !== 'radio' && tp !== 'checkbox') return;
+    if (tag === 'select' || tag === 'textarea') return;
+    const txt = (t.innerText || t.textContent || t.value || t.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (!txt && tag === 'span') return;
+    window.__pfLearnQueue.push({
+      id: 'clk-' + Date.now() + '-' + Math.random().toString(36).slice(2,5),
+      timestamp: new Date().toISOString(),
+      action: 'click',
+      pageUrl: location.href,
+      pageTitle: document.title || '',
+      selector: buildSel(t),
+      fallbackText: txt.slice(0, 80),
+      label: txt.slice(0, 80),
+      tagName: tag,
+      inputType: tp
+    });
+  }, true);
+  const onVal = (ev) => {
+    const el = ev.target;
+    if (!el || !el.tagName) return;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return;
+    const tp = (el.type || tag).toLowerCase();
+    if (tp === 'hidden' || tp === 'submit' || tp === 'button' || tp === 'file') return;
+    const lbl = labelFor(el);
+    const val = tp === 'checkbox' ? (el.checked ? 'true' : 'false') : (el.value || '');
+    const sens = tp === 'password' || /captcha|otp|pass|pin/i.test(lbl + ' ' + (el.name || '') + ' ' + (el.id || ''));
+    window.__pfLearnQueue.push({
+      id: 'inp-' + Date.now() + '-' + Math.random().toString(36).slice(2,5),
+      timestamp: new Date().toISOString(),
+      action: tag === 'select' ? 'select' : 'input',
+      pageUrl: location.href,
+      pageTitle: document.title || '',
+      selector: buildSel(el),
+      label: lbl.slice(0, 80),
+      tagName: tag,
+      inputType: tp,
+      sampleValue: sens ? '' : String(val).slice(0, 100),
+      suggestedSourceKey: guessKey(lbl + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')),
+      isSensitive: sens
+    });
+  };
+  document.addEventListener('change', onVal, true);
+  document.addEventListener('blur', onVal, true);
+  return 'installed';
+})()
+"@
+    $ws = $null
+    try {
+      $startUrl = if ($learnSess.portalUrl) { [string]$learnSess.portalUrl } else { "about:blank" }
+      $prefBid = if ($learnSess.browserId) { [string]$learnSess.browserId } else { "" }
+      $prefBexe = if ($learnSess.browserExecutablePath) { [string]$learnSess.browserExecutablePath } else { "" }
+      $tabs = Ensure-AutomationBrowser $cdpPort $InstallDir $startUrl $prefBid $prefBexe
+      $targetTabs = @($tabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" })
+      if ($targetTabs.Count -eq 0) {
+        $nt = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/new?$([uri]::EscapeDataString($startUrl))" -Method Put -TimeoutSec 4
+        if ($nt) { $targetTabs = @($nt) }
+      }
+      if ($script:LearnState.SessionId -ne $sid) {
+        $script:LearnState.SessionId = $sid
+        $script:LearnState.ScriptReady = $false
+        $mainTab = $targetTabs[0]
+        if ($mainTab -and $mainTab.webSocketDebuggerUrl) {
+          $wsFirst = Connect-CdpWebSocket ([string]$mainTab.webSocketDebuggerUrl)
+          try {
+            $null = Invoke-CdpCommand $wsFirst "Page.enable" @{}
+            $null = Invoke-CdpCommand $wsFirst "Page.addScriptToEvaluateOnNewDocument" @{ source = $jsRecorder }
+            if ($learnSess.portalUrl) {
+              $null = Invoke-CdpCommand $wsFirst "Page.navigate" @{ url = [string]$learnSess.portalUrl }
+              Start-Sleep -Seconds 2
+            }
+            $null = Invoke-CdpCommand $wsFirst "Runtime.evaluate" @{ expression = $jsRecorder }
+            $script:LearnState.ScriptReady = $true
+            Push-Log "INFO" "Learn Mode active - record clicks & inputs in Edge/Chrome for [$($learnSess.portalName)]."
+          } finally { $wsFirst.Dispose() }
+        }
+        return
+      }
+
+      # Poll queue from every open non-devtools tab so target=_blank navigations are also captured
+      $collected = @()
+      foreach ($tb in $targetTabs) {
+        if (-not $tb.webSocketDebuggerUrl) { continue }
+        try {
+          $ws = Connect-CdpWebSocket ([string]$tb.webSocketDebuggerUrl)
+          $chk = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = "Boolean(window.__pfRecorderInstalled)"; returnByValue = $true }
+          if (-not ($chk -and $chk.result.value -eq $true)) {
+            $null = Invoke-CdpCommand $ws "Page.enable" @{}
+            $null = Invoke-CdpCommand $ws "Page.addScriptToEvaluateOnNewDocument" @{ source = $jsRecorder }
+            $null = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsRecorder }
+          }
+          $flushRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = "(() => { const q = (window.__pfLearnQueue || []).splice(0, 40); return JSON.stringify(q); })()"; returnByValue = $true }
+          if ($flushRes -and $flushRes.result.value) {
+            $arr = $flushRes.result.value | ConvertFrom-Json
+            if ($arr) { $collected += @($arr) }
+          }
+        } catch { } finally { if ($ws) { try { $ws.Dispose() } catch { } $ws = $null } }
+      }
+      if ($collected.Count -gt 0) {
+        $evBody = @{ sessionId = $sid; events = @($collected) } | ConvertTo-Json -Depth 8 -Compress
+        Invoke-RestMethod -Uri "$baseServer/api/agent/automation/learn-events" -Headers $hdrs -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($evBody)) -TimeoutSec 10 | Out-Null
+      }
+    } catch { }
+  }
+
   function Inspect-AutomationBrowserPage($inspReq, [string]$baseServer, $hdrs) {
     if (-not $inspReq -or -not $inspReq.requestId) { return }
     $reqId = [string]$inspReq.requestId
     $ws = $null
     try {
       $fallbackUrl = if ($inspReq.targetUrl) { [string]$inspReq.targetUrl } else { "about:blank" }
-      $tabs = Ensure-AutomationBrowser $cdpPort $cdpProfileDir $fallbackUrl
+      $tabs = Ensure-AutomationBrowser $cdpPort $InstallDir $fallbackUrl "" ""
       $targetTab = $tabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" } | Select-Object -First 1
       if (-not $targetTab) {
         $targetTab = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/new?$([uri]::EscapeDataString($fallbackUrl))" -Method Put -TimeoutSec 4
@@ -964,10 +1905,18 @@ $workerCode = {
       $ws = Connect-CdpWebSocket ([string]$targetTab.webSocketDebuggerUrl)
       $null = Invoke-CdpCommand $ws "Page.enable" @{}
 
-      if ($inspReq.targetUrl -and ([string]$targetTab.url -eq "about:blank" -or [string]$targetTab.url -like "chrome://*" -or [string]$targetTab.url -like "edge://*")) {
+      $curUrl = [string]$targetTab.url
+      $shouldNav = $false
+      if ($inspReq.targetUrl) {
+        if ($inspReq.forceNavigate -eq $true -and $curUrl -ne [string]$inspReq.targetUrl) { $shouldNav = $true }
+        elseif ($curUrl -eq "about:blank" -or $curUrl -like "chrome://*" -or $curUrl -like "edge://*") { $shouldNav = $true }
+      }
+      if ($shouldNav) {
         $null = Invoke-CdpCommand $ws "Page.navigate" @{ url = [string]$inspReq.targetUrl }
         Start-Sleep -Seconds 3
       }
+
+      $aiPage = Invoke-AnalyzeAutomationPage $ws $baseServer $hdrs "Find login gateway or form fields"
 
       $jsInspect = @"
 (() => {
@@ -987,24 +1936,24 @@ $workerCode = {
   };
   const guessKey = (hint) => {
     const s = String(hint || '').toLowerCase();
-    if (/father|husband|guardian|पिता|पति/.test(s)) return 'father_name';
-    if (/mother|माता/.test(s)) return 'mother_name';
-    if (/aadhar|aadhaar|uid|आधार/.test(s)) return 'aadhaar_number';
-    if (/dob|birth|जन्म/.test(s)) return 'dob';
-    if (/mobile|phone|मोबाइल/.test(s)) return 'customerPhone';
-    if (/email|mail|ईमेल/.test(s)) return 'email';
-    if (/income|aay|आय/.test(s)) return 'annual_income';
-    if (/caste|jati|जाति/.test(s)) return 'casteName';
+    if (/father|husband|guardian|\u092a\u093f\u0924\u093e|\u092a\u0924\u093f/.test(s)) return 'father_name';
+    if (/mother|\u092e\u093e\u0924\u093e/.test(s)) return 'mother_name';
+    if (/aadhar|aadhaar|uid|\u0906\u0927\u093e\u0930/.test(s)) return 'aadhaar_number';
+    if (/dob|birth|\u091c\u0928\u094d\u092e/.test(s)) return 'dob';
+    if (/mobile|phone|\u092e\u094b\u092c\u093e\u0907\u0932/.test(s)) return 'customerPhone';
+    if (/email|mail|\u0908\u092e\u0947\u0932/.test(s)) return 'email';
+    if (/income|aay|\u0906\u092f/.test(s)) return 'annual_income';
+    if (/caste|jati|\u091c\u093e\u0924\u093f/.test(s)) return 'casteName';
     if (/ifsc/.test(s)) return 'ifsc_code';
-    if (/account|khata|खाता/.test(s)) return 'bank_account';
-    if (/pin|पिन/.test(s)) return 'pincode';
-    if (/address|addr|mohalla|village|पता/.test(s)) return 'address';
-    if (/tehsil|तहसील/.test(s)) return 'tehsil';
-    if (/district|जिला/.test(s)) return 'district';
+    if (/account|khata|\u0916\u093e\u0924\u093e/.test(s)) return 'bank_account';
+    if (/pin|\u092a\u093f\u0928/.test(s)) return 'pincode';
+    if (/address|addr|mohalla|village|\u092a\u0924\u093e/.test(s)) return 'address';
+    if (/tehsil|\u0924\u0939\u0938\u0940\u0932/.test(s)) return 'tehsil';
+    if (/district|\u091c\u093f\u0932\u093e/.test(s)) return 'district';
     if (/first/.test(s)) return 'first_name';
-    if (/school|college|inst|संस्थान/.test(s)) return 'instituteName';
+    if (/school|college|inst|\u0938\u0902\u0938\u094d\u0925\u093e\u0928/.test(s)) return 'instituteName';
     if (/roll/.test(s)) return 'roll_number';
-    if (/name|applicant|प्रार्थी|आवेदक/.test(s)) return 'customerName';
+    if (/name|applicant|\u092a\u094d\u0930\u093e\u0930\u094d\u0925\u0940|\u0906\u0935\u0947\u0926\u0915/.test(s)) return 'customerName';
     const cleaned = s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     return (cleaned && cleaned.slice(0, 32)) || 'custom_field';
   };
@@ -1029,6 +1978,9 @@ $workerCode = {
     if (!sel || seen.has(sel)) continue;
     seen.add(sel);
     const lbl = labelFor(el).replace(/\s+/g, ' ').slice(0, 90);
+    const selOpts = el.tagName.toLowerCase() === 'select'
+      ? Array.from(el.options || []).map(o => (o.text || o.value || '').trim()).filter(x => x && !/^--?select/i.test(x)).slice(0, 60)
+      : [];
     fields.push({
       tagName: el.tagName.toLowerCase(),
       inputType: (el.type || el.tagName).toLowerCase(),
@@ -1037,6 +1989,7 @@ $workerCode = {
       nameAttr: el.name || '',
       idAttr: el.id || '',
       placeholder: el.placeholder || '',
+      options: selOpts,
       suggestedSourceKey: guessKey(lbl + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || ''))
     });
   }
@@ -1056,14 +2009,19 @@ $workerCode = {
       $scanRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsInspect; returnByValue = $true }
       $parsed = if ($scanRes.result.value) { $scanRes.result.value | ConvertFrom-Json } else { $null }
       if ($parsed) {
+        $aiInf = if ($aiPage -and $aiPage.analysis) { $aiPage.analysis } else { $null }
         $inspBody = @{
           requestId = $reqId
           pageTitle = $parsed.pageTitle
           pageUrl = $parsed.pageUrl
           fields = @($parsed.fields)
+          detectedGatewaySelector = if ($aiInf -and $aiInf.recommendedAction -eq "click_gateway") { [string]$aiInf.recommendedSelector } else { "" }
+          detectedGatewayLabel = if ($aiInf -and $aiInf.recommendedAction -eq "click_gateway") { [string]$aiInf.recommendedText } else { "" }
+          detectedLoginPage = ($aiInf -and $aiInf.pageKind -eq "login_page")
           detectedCaptchaSelector = $parsed.detectedCaptchaSelector
           detectedSubmitSelector = $parsed.detectedSubmitSelector
           detectedFileSelectors = @($parsed.detectedFileSelectors)
+          aiSummary = if ($aiInf -and $aiInf.reason) { [string]$aiInf.reason } else { "" }
         } | ConvertTo-Json -Depth 6 -Compress
         Invoke-RestMethod -Uri "$baseServer/api/agent/automation/inspect-result" -Headers $hdrs -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($inspBody)) -TimeoutSec 12 | Out-Null
         Push-Log "OK" "Scanned $(@($parsed.fields).Count) live form field(s) from [$($parsed.pageTitle)]"
@@ -1082,11 +2040,11 @@ $workerCode = {
     $runId = [string]$run.id
     $st = [string]$run.status
     $authMode = if ($tpl.authMode) { [string]$tpl.authMode } else { "login_captcha_otp" }
-    $targetUrl = if ($tpl.loginUrl) { [string]$tpl.loginUrl } elseif ($tpl.portalUrl) { [string]$tpl.portalUrl } else { [string]$run.portalUrl }
+    $targetUrl = if ($tpl.portalUrl) { [string]$tpl.portalUrl } elseif ($tpl.loginUrl) { [string]$tpl.loginUrl } else { [string]$run.portalUrl }
     if (-not $runId -or -not $targetUrl) { return }
 
     if (-not $activeRunStates.ContainsKey($runId)) {
-      $activeRunStates[$runId] = @{ LastStage = ""; WsUrl = ""; LoginAttempted = $false; OtpChecked = $false; FilledDone = $false }
+      $activeRunStates[$runId] = @{ LastStage = ""; WsUrl = ""; LoginAttempted = $false; AutoCaptchaTries = 0; OtpChecked = $false; FilledDone = $false }
     }
     $state = $activeRunStates[$runId]
 
@@ -1137,7 +2095,9 @@ const setNativeVal = (el, v) => {
 
     $ws = $null
     try {
-      $tabs = Ensure-AutomationBrowser $cdpPort $cdpProfileDir $targetUrl
+      $runBrowserId = if ($run.browserId) { [string]$run.browserId } elseif ($tpl.preferredBrowserId) { [string]$tpl.preferredBrowserId } else { "" }
+      $runBrowserExe = if ($run.browserExecutablePath) { [string]$run.browserExecutablePath } else { "" }
+      $tabs = Ensure-AutomationBrowser $cdpPort $InstallDir $targetUrl $runBrowserId $runBrowserExe
       $targetTab = $tabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" } | Select-Object -First 1
       if (-not $targetTab) {
         $targetTab = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/new?$([uri]::EscapeDataString($targetUrl))" -Method Put -TimeoutSec 4
@@ -1147,6 +2107,8 @@ const setNativeVal = (el, v) => {
       $null = Invoke-CdpCommand $ws "Page.enable" @{}
       $null = Invoke-CdpCommand $ws "DOM.enable" @{}
 
+      $jsGwSel = ([string]$tpl.loginGatewaySelector) | ConvertTo-Json -Compress
+      $jsGwKws = (@($tpl.loginGatewayKeywords) | ConvertTo-Json -Compress)
       $jsUserSel = ([string]$tpl.usernameSelector) | ConvertTo-Json -Compress
       $jsPassSel = ([string]$tpl.passwordSelector) | ConvertTo-Json -Compress
       $jsCapSel = ([string]$tpl.captchaSelector) | ConvertTo-Json -Compress
@@ -1155,12 +2117,12 @@ const setNativeVal = (el, v) => {
       $jsUserVal = if ($authMode -eq "otp_only" -and -not $tpl.portalUsername) { ([string]$run.customerPhone) | ConvertTo-Json -Compress } else { ([string]$tpl.portalUsername) | ConvertTo-Json -Compress }
       $jsPassVal = ([string]$tpl.portalPassword) | ConvertTo-Json -Compress
 
-      # Stage 1: Direct Form Mode OR Open Portal + Login Credentials
-      if ($st -eq "queued_for_pc" -or ($st -eq "opening_portal" -and -not $state.LoginAttempted)) {
+      # Stage 1: Open Link -> Analyze Page -> Click Login Gateway if needed -> Login + Auto-Solve CAPTCHA
+      if ($st -eq "queued_for_pc" -or ($st -in @("opening_portal", "analyzing_page") -and -not $state.LoginAttempted)) {
         Post-AutomationUpdate $baseServer $hdrs $runId @{
           status = "opening_portal"
           statusMessage = "Opening portal URL in Edge/Chrome via PrintFlow PC Automation..."
-          logMessage = "Opening portal URL ($authMode) via PrintFlow PC Automation..."
+          logMessage = "Opening URL ($targetUrl) [$authMode]..."
           logLevel = "info"
         }
         $curTabUrl = [string]$targetTab.url
@@ -1168,6 +2130,72 @@ const setNativeVal = (el, v) => {
           $null = Invoke-CdpCommand $ws "Page.navigate" @{ url = $targetUrl }
           Start-Sleep -Seconds 3
         }
+
+        Post-AutomationUpdate $baseServer $hdrs $runId @{
+          status = "analyzing_page"
+          statusMessage = "Analyzing page to locate Login Gateway / Login Form / Target Fields..."
+          logMessage = "Analyzing landing page structure & gateway buttons..."
+          logLevel = "info"
+        }
+
+        $aiCheck = Invoke-AnalyzeAutomationPage $ws $baseServer $hdrs ("Find Login Gateway or Login Form for " + [string]$tpl.name)
+        $snap = if ($aiCheck) { $aiCheck.snapshot } else { $null }
+        $analysis = if ($aiCheck) { $aiCheck.analysis } else { $null }
+
+        if ($authMode -ne "direct_form" -and (-not $snap -or (-not $snap.hasPasswordInput -and -not $snap.hasOtpInput))) {
+          # Click Login Gateway (learned/configured selector -> gateway keywords -> AI recommended selector)
+          $aiRecSel = if ($analysis -and $analysis.recommendedAction -eq "click_gateway") { [string]$analysis.recommendedSelector } else { "" }
+          $jsAiRecSel = $aiRecSel | ConvertTo-Json -Compress
+          $jsClickGw = @"
+(() => {
+  $jsSafePickHelper
+  const aiEl = $jsAiRecSel ? pick($jsAiRecSel) : null;
+  const cfgEl = $jsGwSel ? pick($jsGwSel) : null;
+  let kwEl = null;
+  const kws = ($jsGwKws || []).map(k => String(k || '').toLowerCase()).filter(Boolean);
+  if (kws.length > 0) {
+    const els = Array.from(document.querySelectorAll('a,button,[role="button"],li a,span'));
+    for (const kw of kws) {
+      kwEl = els.find(e => (e.innerText || e.textContent || '').toLowerCase().includes(kw));
+      if (kwEl) break;
+    }
+  }
+  const hit = cfgEl || kwEl || aiEl;
+  if (!hit) return '';
+  const lbl = (hit.innerText || hit.textContent || hit.value || 'Login Gateway').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const href = hit.tagName === 'A' ? hit.getAttribute('href') : '';
+  const tgt = hit.tagName === 'A' ? hit.getAttribute('target') : '';
+  if (tgt === '_blank' && href && !href.startsWith('#') && !href.startsWith('javascript:')) {
+    location.href = href;
+  } else {
+    hit.click();
+  }
+  return lbl;
+})()
+"@
+          $gwClickRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsClickGw; returnByValue = $true }
+          $clickedGwLbl = if ($gwClickRes -and $gwClickRes.result.value) { [string]$gwClickRes.result.value } else { "" }
+          if ($clickedGwLbl) {
+            Post-AutomationUpdate $baseServer $hdrs $runId @{
+              status = "analyzing_page"
+              statusMessage = "Clicked Login Gateway [$clickedGwLbl] - waiting for login screen..."
+              analyzedGatewayInfo = "Gateway: $clickedGwLbl"
+              logMessage = "Page Analyzer clicked Login Gateway: [$clickedGwLbl]"
+              logLevel = "ok"
+            }
+            Start-Sleep -Seconds 3
+            # Re-attach in case a popup/new tab became active
+            $freshTabs = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/list" -TimeoutSec 3
+            $latestTab = $freshTabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" } | Select-Object -Last 1
+            if ($latestTab -and $latestTab.webSocketDebuggerUrl -and ([string]$latestTab.id -ne [string]$targetTab.id)) {
+              $ws.Dispose()
+              $ws = Connect-CdpWebSocket ([string]$latestTab.webSocketDebuggerUrl)
+              $null = Invoke-CdpCommand $ws "Page.enable" @{}
+              $null = Invoke-CdpCommand $ws "DOM.enable" @{}
+            }
+          }
+        }
+
         $state.LoginAttempted = $true
 
         if ($authMode -eq "direct_form") {
@@ -1175,8 +2203,8 @@ const setNativeVal = (el, v) => {
         } else {
           Post-AutomationUpdate $baseServer $hdrs $runId @{
             status = "filling_login"
-            statusMessage = "Filling Portal Login / Mobile ID..."
-            logMessage = "Filling Portal Login / Mobile ID..."
+            statusMessage = "Filling Portal Login ID & Password..."
+            logMessage = "Entering Admin Portal ID / Password..."
             logLevel = "info"
           }
           $jsLoginFill = @"
@@ -1184,7 +2212,7 @@ const setNativeVal = (el, v) => {
   $jsSafePickHelper
   const u = pick($jsUserSel) || document.querySelector('input[type="text"][name*="user" i],input[id*="user" i],input[name*="login" i],input[name*="mobile" i]');
   const p = pick($jsPassSel) || document.querySelector('input[type="password"]');
-  const okU = setNativeVal(u, $jsUserVal);
+  const okU = $jsUserVal ? setNativeVal(u, $jsUserVal) : false;
   const okP = $jsPassVal ? setNativeVal(p, $jsPassVal) : false;
   const capImg = pick($jsCapSel) || document.querySelector('img[id*="captcha" i],img[src*="captcha" i],img[alt*="captcha" i],canvas[id*="captcha" i]');
   let rect = null;
@@ -1192,7 +2220,7 @@ const setNativeVal = (el, v) => {
     const r = capImg.getBoundingClientRect();
     if (r.width > 10 && r.height > 10) rect = { x: r.left, y: r.top, width: r.width, height: r.height, scale: window.devicePixelRatio || 1 };
   }
-  return JSON.stringify({ okU, okP, hasCaptcha: Boolean(capImg), rect });
+  return JSON.stringify({ okU, okP, hasLoginInputs: Boolean(u || p), hasCaptcha: Boolean(capImg), rect });
 })()
 "@
           $evalRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsLoginFill; returnByValue = $true }
@@ -1211,15 +2239,75 @@ const setNativeVal = (el, v) => {
             }
             $shot = Invoke-CdpCommand $ws "Page.captureScreenshot" $shotParams
             $capDataUrl = if ($shot -and $shot.data) { "data:image/png;base64,$($shot.data)" } else { "" }
-            Post-AutomationUpdate $baseServer $hdrs $runId @{
-              status = "waiting_captcha"
-              statusMessage = "CAPTCHA captured — waiting for Main Admin to read & submit CAPTCHA."
-              captchaPreviewBase64 = $capDataUrl
-              logMessage = "CAPTCHA captured! Waiting for Main Admin to read & submit CAPTCHA."
-              logLevel = "warn"
+
+            $allowAiCap = ($tpl.autoSolveCaptcha -ne $false) -and ($state.AutoCaptchaTries -lt 2) -and (-not [string]::IsNullOrEmpty($capDataUrl))
+            $aiSolvedCode = ""
+            if ($allowAiCap) {
+              Post-AutomationUpdate $baseServer $hdrs $runId @{
+                status = "solving_captcha"
+                statusMessage = "AI Vision reading CAPTCHA automatically..."
+                captchaPreviewBase64 = $capDataUrl
+                logMessage = "CAPTCHA detected - attempting automatic AI Vision solve..."
+                logLevel = "info"
+              }
+              try {
+                $capBody = @{ runId = $runId; imageBase64 = $capDataUrl } | ConvertTo-Json -Compress
+                $capResp = Invoke-RestMethod -Uri "$baseServer/api/agent/automation/solve-captcha" -Headers $hdrs -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($capBody)) -TimeoutSec 22
+                if ($capResp -and $capResp.solved -eq $true -and $capResp.text) {
+                  $aiSolvedCode = ([string]$capResp.text).Trim()
+                  $state.AutoCaptchaTries = [int]$state.AutoCaptchaTries + 1
+                }
+              } catch { }
             }
-            Push-Log "INFO" "Automation [$($run.runCode)] paused for Admin CAPTCHA input."
-            return
+
+            if ($aiSolvedCode) {
+              $jsAiCapVal = $aiSolvedCode | ConvertTo-Json -Compress
+              $jsAutoCapSubmit = @"
+(() => {
+  $jsSafePickHelper
+  const capCand = pick($jsCapSel);
+  const c = (capCand && capCand.tagName === 'INPUT') ? capCand : document.querySelector('input[id*="captcha" i],input[name*="captcha" i],input[placeholder*="captcha" i]');
+  if (c) setNativeVal(c, $jsAiCapVal);
+  const b = pick($jsLoginBtnSel) || document.querySelector('button[type="submit"],input[type="submit"]');
+  if (b) { b.click(); return true; }
+  return false;
+})()
+"@
+              $null = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsAutoCapSubmit }
+              Start-Sleep -Seconds 3
+              # Check if login page STILL shows password input (login rejected / wrong captcha) -> fall back to manual CAPTCHA prompt
+              $postCapChk = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = 'Boolean(document.querySelector(''input[type="password"]''))'; returnByValue = $true }
+              if ($postCapChk -and $postCapChk.result.value -eq $true) {
+                # Capture fresh captcha screenshot for manual Admin review
+                $freshShot = Invoke-CdpCommand $ws "Page.captureScreenshot" $shotParams
+                $freshDataUrl = if ($freshShot -and $freshShot.data) { "data:image/png;base64,$($freshShot.data)" } else { $capDataUrl }
+                Post-AutomationUpdate $baseServer $hdrs $runId @{
+                  status = "waiting_captcha"
+                  statusMessage = "AI CAPTCHA attempt ($aiSolvedCode) did not advance login - please read CAPTCHA & submit manually."
+                  captchaPreviewBase64 = $freshDataUrl
+                  logMessage = "AI CAPTCHA [$aiSolvedCode] paused for Main Admin verification."
+                  logLevel = "warn"
+                }
+                return
+              }
+              Post-AutomationUpdate $baseServer $hdrs $runId @{
+                status = "selecting_service"
+                statusMessage = "AI solved CAPTCHA [$aiSolvedCode] & logged in!"
+                logMessage = "Auto-solved CAPTCHA [$aiSolvedCode] -> Login submitted!"
+                logLevel = "ok"
+              }
+              $st = "selecting_service"
+            } else {
+              Post-AutomationUpdate $baseServer $hdrs $runId @{
+                status = "waiting_captcha"
+                statusMessage = "CAPTCHA captured - waiting for Main Admin to read & submit CAPTCHA."
+                captchaPreviewBase64 = $capDataUrl
+                logMessage = "CAPTCHA captured! Waiting for Main Admin to read & submit CAPTCHA."
+                logLevel = "warn"
+              }
+              Push-Log "INFO" "Automation [$($run.runCode)] paused for Admin CAPTCHA input."
+              return
+            }
           } else {
             $jsClickLogin = @"
 (() => {
@@ -1244,19 +2332,19 @@ const setNativeVal = (el, v) => {
             if ($authMode -eq "otp_only" -or ($otpEval1 -and $otpEval1.result.value -eq $true)) {
               Post-AutomationUpdate $baseServer $hdrs $runId @{
                 status = "waiting_otp"
-                statusMessage = "OTP verification active — waiting for Main Admin to enter OTP."
+                statusMessage = "OTP verification active - waiting for Main Admin to enter OTP."
                 logMessage = "OTP verification prompt detected. Waiting for Main Admin OTP."
                 logLevel = "warn"
               }
               Push-Log "INFO" "Automation [$($run.runCode)] waiting for Admin OTP."
               return
             }
-            $st = "filling_login"
+            $st = "selecting_service"
           }
         }
       }
 
-      # Stage 2: Admin submitted CAPTCHA -> inject into portal & click Login
+      # Stage 2: Admin manually submitted CAPTCHA -> inject into portal & click Login
       if ($st -eq "waiting_captcha" -and -not [string]::IsNullOrWhiteSpace([string]$run.captchaInput)) {
         $jsCapVal = (([string]$run.captchaInput).Trim()) | ConvertTo-Json -Compress
         $jsOtpKws = (@($tpl.otpPromptKeywords) | ConvertTo-Json -Compress)
@@ -1286,8 +2374,8 @@ const setNativeVal = (el, v) => {
         if ($otpEval -and $otpEval.result.value -eq $true) {
           Post-AutomationUpdate $baseServer $hdrs $runId @{
             status = "waiting_otp"
-            statusMessage = "OTP verification detected on portal — waiting for Main Admin to enter OTP."
-            logMessage = "OTP verification detected on portal. Waiting for Main Admin to enter OTP."
+            statusMessage = "OTP verification detected on portal - waiting for Main Admin to enter OTP."
+            logMessage = "OTP verification detected on portal. Waiting for Main Admin OTP."
             logLevel = "warn"
           }
           Push-Log "INFO" "Automation [$($run.runCode)] waiting for Admin OTP."
@@ -1315,8 +2403,38 @@ const setNativeVal = (el, v) => {
         $st = "selecting_service"
       }
 
-      # Stage 4: Service Selection + Self-Healing Bilingual Form Fill + Multi-File Staging -> Pause at Admin Submit Gate
-      if (($st -in @("filling_login", "selecting_service", "filling_fields")) -and -not $state.FilledDone) {
+      # Stage 4: Replay Learned Navigation Steps + Service Selection + Self-Healing Bilingual Form Fill + Multi-File Staging
+      if (($st -in @("filling_login", "selecting_service", "playing_learned_steps", "filling_fields")) -and -not $state.FilledDone) {
+        $navSteps = @($tpl.learnedSteps | Where-Object { $_ -and $_.stage -ne "gateway" -and $_.action -eq "click" -and $_.selector })
+        if ($navSteps.Count -gt 0) {
+          Post-AutomationUpdate $baseServer $hdrs $runId @{
+            status = "playing_learned_steps"
+            statusMessage = "Replaying $($navSteps.Count) learned navigation step(s)..."
+            logMessage = "Replaying $($navSteps.Count) learned portal click step(s)..."
+            logLevel = "info"
+          }
+          foreach ($lStep in $navSteps) {
+            $jsLSel = ([string]$lStep.selector) | ConvertTo-Json -Compress
+            $jsLFb = ([string]$lStep.fallbackText) | ConvertTo-Json -Compress
+            $jsRunStep = @"
+(() => {
+  $jsSafePickHelper
+  let el = pick($jsLSel);
+  if (!el && $jsLFb) {
+    const low = String($jsLFb).toLowerCase();
+    el = Array.from(document.querySelectorAll('a,button,span,li,[role="button"]')).find(e => (e.innerText || e.textContent || '').toLowerCase().includes(low));
+  }
+  if (el) { el.click(); return true; }
+  return false;
+})()
+"@
+            $srHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsRunStep; returnByValue = $true }
+            if ($srHit -and $srHit.result.value -eq $true) {
+              Start-Sleep -Seconds 2
+            }
+          }
+        }
+
         if ($tpl.serviceSelectKeywords -and @($tpl.serviceSelectKeywords).Count -gt 0) {
           Post-AutomationUpdate $baseServer $hdrs $runId @{
             status = "selecting_service"
@@ -1340,6 +2458,22 @@ const setNativeVal = (el, v) => {
 "@
           $svcRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsSelectSvc; returnByValue = $true }
           if ($svcRes -and $svcRes.result.value) { Start-Sleep -Seconds 2 }
+        }
+
+        # Fallback: If still on dashboard with <3 form inputs, let AI Page Analyzer locate the target service link
+        $svcCheck = Invoke-AnalyzeAutomationPage $ws $baseServer $hdrs ("Open target application form for service: " + [string]$tpl.name)
+        if ($svcCheck -and $svcCheck.snapshot.fieldCount -lt 3 -and $svcCheck.analysis.recommendedAction -eq "click_service" -and $svcCheck.analysis.recommendedSelector) {
+          $jsSvcAiSel = ([string]$svcCheck.analysis.recommendedSelector) | ConvertTo-Json -Compress
+          $jsClickAiSvc = @"
+(() => {
+  $jsSafePickHelper
+  const el = pick($jsSvcAiSel);
+  if (el) { el.click(); return true; }
+  return false;
+})()
+"@
+          $aiSvcHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsClickAiSvc; returnByValue = $true }
+          if ($aiSvcHit -and $aiSvcHit.result.value -eq $true) { Start-Sleep -Seconds 2 }
         }
 
         Post-AutomationUpdate $baseServer $hdrs $runId @{
@@ -1466,10 +2600,10 @@ const setNativeVal = (el, v) => {
           status = "awaiting_admin_submit_permission"
           statusMessage = "$stagedMsg Pausing for Main Admin final review & submit approval."
           stagingFolderPath = $runFolder
-          logMessage = "$stagedMsg Pausing cleanly — verify portal browser & click 'Grant Final Permission & Submit' in Admin Panel."
+          logMessage = "$stagedMsg Pausing cleanly - verify portal browser & click 'Grant Final Permission & Submit' in Admin Panel."
           logLevel = "ok"
         }
-        Push-Log "OK" "Automation [$($run.runCode)] filled form & staged docs — awaiting Admin final submit approval."
+        Push-Log "OK" "Automation [$($run.runCode)] filled form & staged docs - awaiting Admin final submit approval."
         return
       }
 
@@ -1529,11 +2663,12 @@ const setNativeVal = (el, v) => {
         $shared.SyncNow = $false
         $printers = Get-PrintFlowPrinterPayload
         $readyPrinters = @($printers | Where-Object { $_.isReady -eq $true })
+        $browsersList = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
         $shared.PrinterCount = $printers.Count
         $shared.ReadyPrinterCount = $readyPrinters.Count
-        $payload = @{ pcName = $pcName; printers = $printers } | ConvertTo-Json -Depth 4
+        $payload = @{ pcName = $pcName; printers = $printers; browsers = $browsersList } | ConvertTo-Json -Depth 5
         Invoke-RestMethod -Uri "$activeServer/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
-        Push-Log "OK" "Synced $($readyPrinters.Count) ready / $($printers.Count) total Windows printer(s)"
+        Push-Log "OK" "Synced $($readyPrinters.Count) ready printer(s) & $($browsersList.Count) browser(s)"
       }
 
       # Two-Way Outbox Sync & Snapshot Cache Refresh when Connected
@@ -1549,8 +2684,7 @@ const setNativeVal = (el, v) => {
               $appliedSet = @{}
               foreach ($aid in @($syncRes.appliedIds)) { $appliedSet[[string]$aid] = $true }
               $rem = @($obArr | Where-Object { -not $appliedSet.ContainsKey([string]$_.mutationId) })
-              if ($rem.Count -eq 0) { Remove-Item $OutboxPath -Force -ErrorAction SilentlyContinue }
-              else { $rem | ConvertTo-Json -Depth 12 | Set-Content -Path $OutboxPath -Encoding UTF8 }
+              if ($rem.Count -eq 0) { Remove-Item $OutboxPath -Force -ErrorAction SilentlyContinue } else { $rem | ConvertTo-Json -Depth 12 | Set-Content -Path $OutboxPath -Encoding UTF8 }
               $shared.OutboxCount = $rem.Count
               if ($syncRes.snapshot) {
                 $syncRes.snapshot | ConvertTo-Json -Depth 12 -Compress | Set-Content -Path $SnapshotPath -Encoding UTF8
@@ -1575,6 +2709,9 @@ const setNativeVal = (el, v) => {
         $shared.Connected = $true
         $shared.LastSync = (Get-Date -Format "HH:mm:ss")
         $shared.LastError = ""
+        if ($resp -and $resp.webBundleVersion) {
+          Sync-LocalWebDistBundleIfNeeded ([string]$resp.webBundleVersion) $activeServer $headers
+        }
 
         if ($resp.recentPaidJobs) {
           $paidList = @($resp.recentPaidJobs)
@@ -1604,10 +2741,10 @@ const setNativeVal = (el, v) => {
           if (-not $shared.Running -or -not $shared.AutoPrint) { break }
           $targetPrinter = if ($job.assignedPrinter) { [string]$job.assignedPrinter } elseif ($job.options.colorMode -eq "color") { [string]$cfg.colorPrinter } else { [string]$cfg.bwPrinter }
           $jobProfile = Resolve-JobPrinterProfile $job
-          Push-JobEvent $job.code $job.originalFilename $targetPrinter "Printing" "Profile: $jobProfile — downloading..."
+          Push-JobEvent $job.code $job.originalFilename $targetPrinter "Printing" "Profile: $jobProfile - downloading..."
           Push-Log "INFO" "Dispatching $($job.code) ($($job.originalFilename)) -> $targetPrinter [$jobProfile]"
           try {
-            $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) — printing on $targetPrinter ($jobProfile)..." } | ConvertTo-Json
+            $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) - printing on $targetPrinter ($jobProfile)..." } | ConvertTo-Json
             Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $pBody -TimeoutSec 10 | Out-Null
 
             $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
@@ -1637,18 +2774,41 @@ const setNativeVal = (el, v) => {
         }
       } else {
         $hbBody = @{ pcName = $pcName } | ConvertTo-Json
-        Invoke-RestMethod -Uri "$activeServer/api/agent/heartbeat" -Headers $headers -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 10 | Out-Null
+        $hbResp = Invoke-RestMethod -Uri "$activeServer/api/agent/heartbeat" -Headers $headers -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 10
         $shared.Connected = $true
         $shared.LastSync = "$(Get-Date -Format 'HH:mm:ss') (Paused)"
+        if ($hbResp -and $hbResp.webBundleVersion) {
+          Sync-LocalWebDistBundleIfNeeded ([string]$hbResp.webBundleVersion) $activeServer $headers
+        }
       }
 
-      # Poll Main-Admin Guided Form Automation Queue + Live DOM Inspect Scanner
+      # Poll Main-Admin Guided Form Automation Queue + Live DOM Inspect + Teach/Learn Mode Recorder + Browser Sync
       if ($tick % 2 -eq 0) {
         try {
           $autoResp = Invoke-RestMethod -Uri "$activeServer/api/agent/automation/pending" -Headers $headers -Method Get -TimeoutSec 10
+          if ($autoResp -and $autoResp.preferredBrowser) {
+            $pb = $autoResp.preferredBrowser
+            if ($pb.mode -eq "auto") {
+              $shared.BrowserId = "auto"
+              $shared.BrowserExePath = ""
+            } elseif ($pb.executablePath) {
+              $shared.BrowserId = if ($pb.browserId) { [string]$pb.browserId } else { "custom" }
+              $shared.BrowserExePath = [string]$pb.executablePath
+            } elseif ($pb.browserId) {
+              $shared.BrowserId = [string]$pb.browserId
+              $shared.BrowserExePath = ""
+            }
+          }
+          if ($autoResp -and $autoResp.scanBrowsersNow) {
+            $bListNow = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
+            $bBody = @{ pcName = $pcName; browsers = $bListNow } | ConvertTo-Json -Depth 5 -Compress
+            Invoke-RestMethod -Uri "$activeServer/api/agent/automation/browsers" -Headers $headers -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($bBody)) -TimeoutSec 10 | Out-Null
+            Push-Log "INFO" "Uploaded $($bListNow.Count) installed browser(s) to Admin Dashboard."
+          }
           if ($autoResp -and $autoResp.inspectRequest) {
             Inspect-AutomationBrowserPage $autoResp.inspectRequest $activeServer $headers
           }
+          Sync-AutomationLearnSession $(if ($autoResp) { $autoResp.learnSession } else { $null }) $activeServer $headers
           if ($autoResp -and $autoResp.runs) {
             foreach ($arun in @($autoResp.runs)) {
               Process-AutomationRun $arun $activeServer $headers
@@ -1703,7 +2863,7 @@ $headerPanel.Padding = New-Object System.Windows.Forms.Padding(16, 12, 16, 12)
 $form.Controls.Add($headerPanel)
 
 $lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = "PrintFlow Admin PC Software — $($cfg.shopName) (Online + Offline)"
+$lblTitle.Text = "PrintFlow Admin PC Software - $($cfg.shopName) (Online + Offline)"
 $lblTitle.ForeColor = [System.Drawing.Color]::White
 $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 13)
 $lblTitle.AutoSize = $true
@@ -1831,6 +2991,104 @@ $btnServerCfg.Add_Click({
 })
 $toolPanel.Controls.Add($btnServerCfg)
 
+$btnAutoBrowser = New-Object System.Windows.Forms.Button
+$btnAutoBrowser.Text = "Browser"
+$btnAutoBrowser.Size = New-Object System.Drawing.Size(88, 34)
+$btnAutoBrowser.FlatStyle = "Flat"
+$btnAutoBrowser.BackColor = [System.Drawing.Color]::FromArgb(224, 231, 255)
+$btnAutoBrowser.ForeColor = [System.Drawing.Color]::FromArgb(49, 46, 129)
+$btnAutoBrowser.Add_Click({
+  $installed = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = "Choose Automation Browser"
+  $dlg.Size = New-Object System.Drawing.Size(500, 250)
+  $dlg.StartPosition = "CenterParent"
+  $dlg.FormBorderStyle = "FixedDialog"
+  $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+
+  $l1 = New-Object System.Windows.Forms.Label
+  $l1.Text = "Select Installed Browser for Form Automation:"
+  $l1.Location = New-Object System.Drawing.Point(16, 14); $l1.AutoSize = $true
+  $dlg.Controls.Add($l1)
+
+  $cmb = New-Object System.Windows.Forms.ComboBox
+  $cmb.DropDownStyle = "DropDownList"
+  $cmb.Location = New-Object System.Drawing.Point(16, 38)
+  $cmb.Size = New-Object System.Drawing.Size(450, 26)
+  $choices = @(@{ id = "auto"; label = "Auto-Detect Best Chromium Browser (Recommended)"; exe = ""; cdp = $true })
+  foreach ($b in $installed) {
+    $tag = if ($b.cdpSupported) { "CDP Auto-Fill Ready" } else { "No CDP Auto-Fill" }
+    $verTxt = if ($b.version) { " v$($b.version)" } else { "" }
+    $choices += @{ id = [string]$b.id; label = "$($b.name)$verTxt [$tag]"; exe = [string]$b.executablePath; cdp = [bool]$b.cdpSupported }
+  }
+  foreach ($ch in $choices) { [void]$cmb.Items.Add($ch.label) }
+  $selIdx = 0
+  for ($i = 0; $i -lt $choices.Count; $i++) {
+    if ($shared.BrowserExePath -and $choices[$i].exe -ieq [string]$shared.BrowserExePath) { $selIdx = $i; break }
+    if ($choices[$i].id -eq [string]$shared.BrowserId) { $selIdx = $i }
+  }
+  if ($cmb.Items.Count -gt 0) { $cmb.SelectedIndex = $selIdx }
+  $dlg.Controls.Add($cmb)
+
+  $l2 = New-Object System.Windows.Forms.Label
+  $l2.Text = "Or Custom Browser .exe Path (Optional):"
+  $l2.Location = New-Object System.Drawing.Point(16, 78); $l2.AutoSize = $true
+  $dlg.Controls.Add($l2)
+
+  $tCustom = New-Object System.Windows.Forms.TextBox
+  $tCustom.Text = [string]$shared.BrowserExePath
+  $tCustom.Location = New-Object System.Drawing.Point(16, 100)
+  $tCustom.Size = New-Object System.Drawing.Size(356, 24)
+  $dlg.Controls.Add($tCustom)
+
+  $btnBrowse = New-Object System.Windows.Forms.Button
+  $btnBrowse.Text = "Browse..."
+  $btnBrowse.Location = New-Object System.Drawing.Point(380, 98)
+  $btnBrowse.Size = New-Object System.Drawing.Size(86, 26)
+  $btnBrowse.Add_Click({
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Filter = "Browser Executable (*.exe)|*.exe"
+    if ($ofd.ShowDialog($dlg) -eq [System.Windows.Forms.DialogResult]::OK) { $tCustom.Text = $ofd.FileName }
+  })
+  $dlg.Controls.Add($btnBrowse)
+
+  $btnSaveB = New-Object System.Windows.Forms.Button
+  $btnSaveB.Text = "Save & Sync to Dashboard"
+  $btnSaveB.Location = New-Object System.Drawing.Point(286, 154)
+  $btnSaveB.Size = New-Object System.Drawing.Size(180, 32)
+  $btnSaveB.DialogResult = [System.Windows.Forms.DialogResult]::OK
+  $dlg.Controls.Add($btnSaveB); $dlg.AcceptButton = $btnSaveB
+
+  if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+    $picked = $choices[[Math]::Max(0, $cmb.SelectedIndex)]
+    $customVal = ($tCustom.Text).Trim()
+    if ($customVal -and (Test-Path -LiteralPath $customVal -PathType Leaf) -and ($customVal -ne $picked.exe)) {
+      $shared.BrowserId = "custom"
+      $shared.BrowserExePath = $customVal
+      $prefObj = @{ mode = "custom_path"; browserId = "custom"; browserName = [IO.Path]::GetFileNameWithoutExtension($customVal); executablePath = $customVal }
+    } elseif ($picked.id -eq "auto") {
+      $shared.BrowserId = "auto"
+      $shared.BrowserExePath = ""
+      $prefObj = @{ mode = "auto" }
+    } else {
+      $shared.BrowserId = [string]$picked.id
+      $shared.BrowserExePath = [string]$picked.exe
+      $prefObj = @{ mode = "browser_id"; browserId = [string]$picked.id; browserName = [string]$picked.label; executablePath = [string]$picked.exe }
+    }
+    $cfg | Add-Member -NotePropertyName "automationBrowserId" -NotePropertyValue ([string]$shared.BrowserId) -Force
+    $cfg | Add-Member -NotePropertyName "automationBrowserPath" -NotePropertyValue ([string]$shared.BrowserExePath) -Force
+    try { $cfg | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding UTF8 } catch { }
+    try {
+      $bLatest = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
+      $syncPayload = @{ browsers = $bLatest; preferredBrowser = $prefObj } | ConvertTo-Json -Depth 5 -Compress
+      $hdrNow = @{ "X-Agent-Key" = [string]$shared.AgentKey; "X-PC-Name" = $pcName }
+      Invoke-RestMethod -Uri "$(([string]$shared.ServerUrl).Trim().TrimEnd('/'))/api/agent/automation/browsers" -Headers $hdrNow -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($syncPayload)) -TimeoutSec 8 | Out-Null
+    } catch { }
+    Enqueue-Log "OK" ("Automation Browser updated -> " + $(if ($shared.BrowserExePath) { $shared.BrowserExePath } else { $shared.BrowserId }))
+  }
+})
+$toolPanel.Controls.Add($btnAutoBrowser)
+
 $btnHideTray = New-Object System.Windows.Forms.Button
 $btnHideTray.Text = "Tray"
 $btnHideTray.Size = New-Object System.Drawing.Size(70, 34)
@@ -1847,7 +3105,7 @@ $payBannerPanel.Padding = New-Object System.Windows.Forms.Padding(16, 8, 16, 6)
 $form.Controls.Add($payBannerPanel)
 
 $lblLastPay = New-Object System.Windows.Forms.Label
-$lblLastPay.Text = "Full Offline+Online Admin Runtime Ready ($localBaseUrl/admin) — Waiting for jobs or offline prints"
+$lblLastPay.Text = "Full Offline+Online Admin Runtime Ready ($localBaseUrl/admin) - Waiting for jobs or offline prints"
 $lblLastPay.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
 $lblLastPay.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9.5)
 $lblLastPay.Dock = "Fill"
@@ -1855,9 +3113,12 @@ $lblLastPay.TextAlign = "MiddleLeft"
 $payBannerPanel.Controls.Add($lblLastPay)
 
 $split = New-Object System.Windows.Forms.SplitContainer
-$split.Dock = "Fill"
 $split.Orientation = "Horizontal"
-$split.SplitterDistance = 240
+$split.Size = New-Object System.Drawing.Size(920, 440)
+$split.Panel1MinSize = 110
+$split.Panel2MinSize = 110
+$split.SplitterDistance = 210
+$split.Dock = "Fill"
 $split.Padding = New-Object System.Windows.Forms.Padding(12)
 $form.Controls.Add($split)
 $split.BringToFront()
@@ -1891,7 +3152,9 @@ $split.Panel2.Controls.Add($txtLog)
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = [System.Drawing.SystemIcons]::Application
-$tray.Text = "PrintFlow Admin PC Software ($($cfg.shopName))"
+$rawTrayText = "PrintFlow PC ($($cfg.shopName))"
+if ($rawTrayText.Length -gt 60) { $rawTrayText = $rawTrayText.Substring(0, 60) }
+$tray.Text = $rawTrayText
 $tray.Visible = $true
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -1907,6 +3170,15 @@ $miExit.Add_Click({ $shared.Running = $false; $tray.Visible = $false; $form.Tag 
 $tray.ContextMenuStrip = $trayMenu
 $tray.Add_DoubleClick({ $form.Show(); $form.WindowState = "Normal"; $form.Activate() })
 
+$form.Add_Shown({
+  try {
+    $h = $split.ClientSize.Height
+    if ($h -ge 240) { $split.SplitterDistance = [Math]::Min(230, [Math]::Max(120, [int]($h * 0.48))) }
+  } catch { }
+  $form.WindowState = "Normal"
+  $form.Activate()
+})
+
 $form.Add_FormClosing({
   param($s, $e)
   if ($form.Tag -ne "ForceClose" -and $e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
@@ -1919,55 +3191,124 @@ $form.Add_FormClosing({
   }
 })
 
+$script:ReportedHttpFail = $false
+$script:ReportedWorkerFail = $false
 $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 400
 $uiTimer.Add_Tick({
-  if ($shared.Connected) {
-    $lblStatusBadge.Text = if ($shared.AutoPrint) { "  ONLINE · LIVE SYNC  " } else { "  ONLINE · PAUSED  " }
-    $lblStatusBadge.BackColor = if ($shared.AutoPrint) { [System.Drawing.Color]::FromArgb(22, 163, 74) } else { [System.Drawing.Color]::FromArgb(217, 119, 6) }
-  } else {
-    $lblStatusBadge.Text = "  OFFLINE · LOCAL MODE  "
-    $lblStatusBadge.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
-  }
-  $outboxStr = if ([int]$shared.OutboxCount -gt 0) { " | Queued Sync: $($shared.OutboxCount)" } else { "" }
-  $lblSub.Text = "PC: $pcName  |  Portal: $($shared.LocalUrl)/admin  |  Ready Printers: $($shared.ReadyPrinterCount)/$($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)$outboxStr"
+  try {
+    if (-not $shared.Running) {
+      $form.Tag = "ForceClose"
+      $form.Close()
+      return
+    }
+    if ($shared.ShowUiRequested) {
+      $shared.ShowUiRequested = $false
+      $form.Show()
+      $form.WindowState = "Normal"
+      $form.Activate()
+    }
+    if (-not $script:ReportedHttpFail -and $psHttp -and $psHttp.InvocationStateInfo.State -eq "Failed") {
+      $script:ReportedHttpFail = $true
+      $rMsg = if ($psHttp.InvocationStateInfo.Reason) { $psHttp.InvocationStateInfo.Reason.Message } else { "Unknown error" }
+      Enqueue-Log "ERR" "Local Web Server stopped: $rMsg"
+      Write-BootTrace "Runspace HTTP failed: $rMsg"
+    }
+    if (-not $script:ReportedWorkerFail -and $psWorker -and $psWorker.InvocationStateInfo.State -eq "Failed") {
+      $script:ReportedWorkerFail = $true
+      $rMsg = if ($psWorker.InvocationStateInfo.Reason) { $psWorker.InvocationStateInfo.Reason.Message } else { "Unknown error" }
+      Enqueue-Log "ERR" "Background Sync stopped: $rMsg"
+      Write-BootTrace "Runspace Worker failed: $rMsg"
+    }
+    if ($shared.Connected) {
+      $lblStatusBadge.Text = if ($shared.AutoPrint) { "  ONLINE | LIVE SYNC  " } else { "  ONLINE | PAUSED  " }
+      $lblStatusBadge.BackColor = if ($shared.AutoPrint) { [System.Drawing.Color]::FromArgb(22, 163, 74) } else { [System.Drawing.Color]::FromArgb(217, 119, 6) }
+    } else {
+      $lblStatusBadge.Text = "  OFFLINE | LOCAL MODE  "
+      $lblStatusBadge.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+    }
+    $outboxStr = if ([int]$shared.OutboxCount -gt 0) { " | Queued Sync: $($shared.OutboxCount)" } else { "" }
+    $lblSub.Text = "PC: $pcName  |  Portal: $($shared.LocalUrl)/admin  |  Ready Printers: $($shared.ReadyPrinterCount)/$($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)$outboxStr"
 
-  $logEntry = $null
-  while ($shared.Logs.TryDequeue([ref]$logEntry)) {
-    $txtLog.AppendText("[$($logEntry.Time)] [$($logEntry.Level)] $($logEntry.Message)`r`n")
-  }
-  $jobEv = $null
-  while ($shared.JobEvents.TryDequeue([ref]$jobEv)) {
-    $item = New-Object System.Windows.Forms.ListViewItem($jobEv.Time)
-    $null = $item.SubItems.Add([string]$jobEv.Code)
-    $null = $item.SubItems.Add([string]$jobEv.File)
-    $null = $item.SubItems.Add([string]$jobEv.Printer)
-    $null = $item.SubItems.Add([string]$jobEv.Status)
-    $null = $item.SubItems.Add([string]$jobEv.Detail)
-    $lvJobs.Items.Insert(0, $item)
-    if ($lvJobs.Items.Count -gt 100) { $lvJobs.Items.RemoveAt($lvJobs.Items.Count - 1) }
-  }
-  $payEv = $null
-  while ($shared.PayEvents.TryDequeue([ref]$payEv)) {
-    $payBannerPanel.BackColor = [System.Drawing.Color]::FromArgb(209, 250, 229)
-    $lblLastPay.ForeColor = [System.Drawing.Color]::FromArgb(6, 95, 70)
-    $lblLastPay.Text = "Latest Payment Received: Rs.$($payEv.Amount)  |  $($payEv.Code)  |  $($payEv.Customer) ($($payEv.Method)) at $($payEv.Time)"
-    $tray.ShowBalloonTip(7000, "Payment Received: Rs.$($payEv.Amount)", "Job $($payEv.Code) - $($payEv.Customer)`n$($payEv.File)", [System.Windows.Forms.ToolTipIcon]::Info)
-    if ($shared.SoundAlerts) { try { [System.Media.SystemSounds]::Asterisk.Play() } catch { } }
-  }
+    $logEntry = $null
+    while ($shared.Logs.TryDequeue([ref]$logEntry)) {
+      $txtLog.AppendText("[$($logEntry.Time)] [$($logEntry.Level)] $($logEntry.Message)`r`n")
+    }
+    $jobEv = $null
+    while ($shared.JobEvents.TryDequeue([ref]$jobEv)) {
+      $item = New-Object System.Windows.Forms.ListViewItem($jobEv.Time)
+      $null = $item.SubItems.Add([string]$jobEv.Code)
+      $null = $item.SubItems.Add([string]$jobEv.File)
+      $null = $item.SubItems.Add([string]$jobEv.Printer)
+      $null = $item.SubItems.Add([string]$jobEv.Status)
+      $null = $item.SubItems.Add([string]$jobEv.Detail)
+      $lvJobs.Items.Insert(0, $item)
+      if ($lvJobs.Items.Count -gt 100) { $lvJobs.Items.RemoveAt($lvJobs.Items.Count - 1) }
+    }
+    $payEv = $null
+    while ($shared.PayEvents.TryDequeue([ref]$payEv)) {
+      $payBannerPanel.BackColor = [System.Drawing.Color]::FromArgb(209, 250, 229)
+      $lblLastPay.ForeColor = [System.Drawing.Color]::FromArgb(6, 95, 70)
+      $lblLastPay.Text = "Latest Payment Received: Rs.$($payEv.Amount)  |  $($payEv.Code)  |  $($payEv.Customer) ($($payEv.Method)) at $($payEv.Time)"
+      $tray.ShowBalloonTip(7000, "Payment Received: Rs.$($payEv.Amount)", "Job $($payEv.Code) - $($payEv.Customer)`n$($payEv.File)", [System.Windows.Forms.ToolTipIcon]::Info)
+      if ($shared.SoundAlerts) { try { [System.Media.SystemSounds]::Asterisk.Play() } catch { } }
+    }
+  } catch { }
 })
 $uiTimer.Start()
 
+Write-BootTrace "GUI built cleanly - opening window"
 [void]$form.ShowDialog()
-$shared.Running = $false
-$uiTimer.Stop()
-$tray.Dispose()
-try { $psWorker.Stop(); $psWorker.Dispose(); $rs.Close(); $rs.Dispose() } catch { }
-try { $psHttp.Stop(); $psHttp.Dispose(); $rsHttp.Close(); $rsHttp.Dispose() } catch { }
+} catch {
+  $errDetails = "PrintFlow Admin PC Software failed to start:`r`n$($_.Exception.Message)`r`n`r`n$($_.ScriptStackTrace)"
+  Write-BootTrace "FATAL: $($_.Exception.Message)"
+  try { [System.IO.File]::WriteAllText($StartupErrPath, $errDetails, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+  try {
+    [System.Windows.Forms.MessageBox]::Show("PrintFlow Admin PC Software failed to start:`n`n$($_.Exception.Message)`n`nDetails saved to: $StartupErrPath", "PrintFlow Admin PC Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+  } catch { }
+} finally {
+  if ($shared) { $shared.Running = $false }
+  try { if ($uiTimer) { $uiTimer.Stop(); $uiTimer.Dispose() } } catch { }
+  try { if ($tray) { $tray.Visible = $false; $tray.Dispose() } } catch { }
+  try { if ($psWorker) { $psWorker.Stop(); $psWorker.Dispose() } } catch { }
+  try { if ($rs) { $rs.Close(); $rs.Dispose() } } catch { }
+  try { if ($psHttp) { $psHttp.Stop(); $psHttp.Dispose() } } catch { }
+  try { if ($rsHttp) { $rsHttp.Close(); $rsHttp.Dispose() } } catch { }
+}
 '@
 
 $AppScriptPath = Join-Path $InstallDir "PrintFlow-Admin-PC-App.ps1"
-$AppScript | Set-Content -Path $AppScriptPath -Encoding UTF8
+[System.IO.File]::WriteAllText($AppScriptPath, $AppScript, (New-Object System.Text.UTF8Encoding($true)))
+
+# Validate generated PowerShell scripts using .NET Language Parser before launching
+foreach ($psCheckPath in @($HelperScriptPath, $AppScriptPath)) {
+  try {
+    $parseErrs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($psCheckPath, [ref]$null, [ref]$parseErrs)
+    if ($parseErrs -and $parseErrs.Count -gt 0) {
+      Write-Host "[ERROR] PowerShell syntax error in ${psCheckPath}:" -ForegroundColor Red
+      foreach ($pe in $parseErrs) {
+        Write-Host "  Line $($pe.Extent.StartLineNumber): $($pe.Message)" -ForegroundColor Yellow
+      }
+      Read-Host "Press Enter to exit"
+      exit 1
+    }
+  } catch { }
+}
+
+# Create Windows Script Host silent launcher (.vbs - built-in signed Microsoft binary, never blocked by AV/SmartScreen)
+$VbsLauncherPath = Join-Path $InstallDir "Launch-PrintFlow-Admin-PC.vbs"
+$PsExeSystem = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+if (-not (Test-Path $PsExeSystem)) { $PsExeSystem = "powershell.exe" }
+$VbsSafeDir = $InstallDir.Replace('"', '""')
+$VbsSafeApp = $AppScriptPath.Replace('"', '""')
+$VbsSafePs = $PsExeSystem.Replace('"', '""')
+$VbsContent = @'
+Set sh = CreateObject("WScript.Shell")
+sh.CurrentDirectory = "__DIR__"
+sh.Run """__PS__"" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""__APP__""", 0, False
+'@.Replace("__DIR__", $VbsSafeDir).Replace("__PS__", $VbsSafePs).Replace("__APP__", $VbsSafeApp)
+[System.IO.File]::WriteAllText($VbsLauncherPath, $VbsContent, [System.Text.Encoding]::ASCII)
 
 # Compile native PrintFlowAdmin.exe using built-in Windows .NET csc.exe (zero console flash)
 $ExeOutPath = Join-Path $InstallDir "PrintFlowAdmin.exe"
@@ -1977,61 +3318,132 @@ $CscExe = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 $ExeBuilt = $false
+$SafeShopIdForCs = ($ShopId -replace '[^a-zA-Z0-9_-]', '')
+if (-not $SafeShopIdForCs) { $SafeShopIdForCs = "default" }
 if ($CscExe) {
   try {
+    if (Test-Path $ExeOutPath) { Remove-Item $ExeOutPath -Force -ErrorAction SilentlyContinue }
     $CsSource = @"
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 static class Program {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
+
   [STAThread]
   static void Main() {
-    bool createdNew;
-    using (var mutex = new Mutex(true, "Global\\PrintFlowAdminPC_$ShopId", out createdNew)) {
-      string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrintFlowAdminPC");
-      string ps1 = Path.Combine(dir, "PrintFlow-Admin-PC-App.ps1");
-      if (!File.Exists(ps1)) return;
-      var psi = new ProcessStartInfo {
-        FileName = "powershell.exe",
-        Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"",
-        WorkingDirectory = dir,
-        UseShellExecute = false,
-        CreateNoWindow = true,
-        WindowStyle = ProcessWindowStyle.Hidden
-      };
-      Process.Start(psi);
+    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrintFlowAdminPC");
+    string ps1 = Path.Combine(dir, "PrintFlow-Admin-PC-App.ps1");
+    string errLog = Path.Combine(dir, "launcher-error.log");
+    try {
+      if (!File.Exists(ps1)) {
+        MessageBox(IntPtr.Zero, "PrintFlow app script missing: " + ps1 + "\nPlease re-run PrintFlow Admin PC installer.", "PrintFlow Admin PC", 0x10);
+        return;
+      }
+      string psExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\WindowsPowerShell\v1.0\powershell.exe");
+      if (!File.Exists(psExe)) psExe = "powershell.exe";
+      bool createdNew = true;
+      Mutex mutex = null;
+      try { mutex = new Mutex(true, "Local\\PrintFlowAdminPC_$SafeShopIdForCs", out createdNew); } catch { }
+      try {
+        var psi = new ProcessStartInfo {
+          FileName = psExe,
+          Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"",
+          WorkingDirectory = dir,
+          UseShellExecute = false,
+          CreateNoWindow = true,
+          WindowStyle = ProcessWindowStyle.Hidden
+        };
+        var p = Process.Start(psi);
+        if (p == null) {
+          throw new Exception("Process.Start returned null for " + psExe);
+        }
+      } finally {
+        if (mutex != null) { try { mutex.Dispose(); } catch { } }
+      }
+    } catch (Exception ex) {
+      try { File.WriteAllText(errLog, ex.ToString()); } catch { }
+      try { MessageBox(IntPtr.Zero, "Could not start PrintFlow Admin PC:\n\n" + ex.Message, "PrintFlow Admin PC", 0x10); } catch { }
     }
   }
 }
 "@
     $CsPath = Join-Path $InstallDir "PrintFlowAdmin.cs"
-    $CsSource | Set-Content -Path $CsPath -Encoding UTF8
-    $null = & $CscExe /nologo /target:winexe /out:"$ExeOutPath" "$CsPath" 2>&1
+    [System.IO.File]::WriteAllText($CsPath, $CsSource, (New-Object System.Text.UTF8Encoding($false)))
+    $cscOut = & $CscExe /nologo /target:winexe /out:"$ExeOutPath" "$CsPath" 2>&1
     if (Test-Path $ExeOutPath) {
       $ExeBuilt = $true
       Write-Host "Built native Windows executable: $ExeOutPath" -ForegroundColor Green
+    } else {
+      Write-Host "Note: Native .exe compile skipped ($($cscOut -join ' ')); using silent Windows Script launcher." -ForegroundColor DarkYellow
     }
   } catch {
-    Write-Host "Note: Native .exe compile skipped ($($_.Exception.Message)); using PowerShell launcher." -ForegroundColor DarkYellow
+    Write-Host "Note: Native .exe compile skipped ($($_.Exception.Message)); using silent Windows Script launcher." -ForegroundColor DarkYellow
   }
 }
 
 $LauncherCmdPath = Join-Path $InstallDir "Launch-PrintFlow-Admin-PC.cmd"
-"@echo off`r`nstart `"`" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"`r`n" | Set-Content -Path $LauncherCmdPath -Encoding ASCII
+"@echo off`r`nstart `"`" /min `"$PsExeSystem`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"`r`n" | Set-Content -Path $LauncherCmdPath -Encoding ASCII
+
+Write-Host "`nLaunching PrintFlow Admin PC Software window now..." -ForegroundColor Cyan
+
+# Test native .exe first; if blocked by Defender/SmartScreen (port 4310 stays down), fall back to built-in wscript.exe .vbs launcher
+$UseExeShortcut = $false
+$RuntimeHealthy = $false
+$StartupErrLog = Join-Path $InstallDir "startup-error.log"
+$LauncherErrLog = Join-Path $InstallDir "launcher-error.log"
+
+if ($ExeBuilt) {
+  try {
+    Start-Process -FilePath $ExeOutPath -WorkingDirectory $InstallDir -ErrorAction Stop
+    for ($i = 0; $i -lt 10; $i++) {
+      Start-Sleep -Milliseconds 500
+      try {
+        $hc = Invoke-RestMethod -Uri "http://127.0.0.1:4310/api/local/health" -TimeoutSec 1 -ErrorAction Stop
+        if ($hc -and $hc.ok) {
+          $RuntimeHealthy = $true
+          $UseExeShortcut = $true
+          break
+        }
+      } catch { }
+      if (Test-Path $StartupErrLog) { break }
+    }
+  } catch {
+    Write-Host "Native .exe launch note: $($_.Exception.Message)" -ForegroundColor DarkYellow
+  }
+}
+
+if (-not $RuntimeHealthy -and -not (Test-Path $StartupErrLog)) {
+  Write-Host "Using silent Windows Script launcher (PrintFlow Admin PC)..." -ForegroundColor Cyan
+  Start-Process -FilePath "wscript.exe" -ArgumentList "//B `"$VbsLauncherPath`"" -WorkingDirectory $InstallDir
+  for ($i = 0; $i -lt 12; $i++) {
+    Start-Sleep -Milliseconds 500
+    try {
+      $hc2 = Invoke-RestMethod -Uri "http://127.0.0.1:4310/api/local/health" -TimeoutSec 1 -ErrorAction Stop
+      if ($hc2 -and $hc2.ok) {
+        $RuntimeHealthy = $true
+        break
+      }
+    } catch { }
+    if (Test-Path $StartupErrLog) { break }
+  }
+}
 
 $DesktopPath = [Environment]::GetFolderPath("Desktop")
 $WshShell = New-Object -ComObject WScript.Shell
 
 $PcAppShortcutPath = Join-Path $DesktopPath "PrintFlow Admin PC Software ($ShopName).lnk"
 $Sc1 = $WshShell.CreateShortcut($PcAppShortcutPath)
-if ($ExeBuilt) {
+if ($UseExeShortcut) {
   $Sc1.TargetPath = $ExeOutPath
   $Sc1.Arguments = ""
 } else {
-  $Sc1.TargetPath = "powershell.exe"
-  $Sc1.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`""
+  $Sc1.TargetPath = "wscript.exe"
+  $Sc1.Arguments = "//B `"$VbsLauncherPath`""
 }
 $Sc1.WorkingDirectory = $InstallDir
 $Sc1.IconLocation = "$env:SystemRoot\System32\shell32.dll,16"
@@ -2039,10 +3451,10 @@ $Sc1.Save()
 
 $LocalAdminUrl = "http://127.0.0.1:4310/admin?windows_app=1&shop=$([uri]::EscapeDataString($ShopId))"
 $AppBrowser = @(
-  "$env:ProgramFiles(x86)\Microsoft\Edge\Application\msedge.exe",
+  "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
   "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
   "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-  "$env:ProgramFiles(x86)\Google\Chrome\Application\chrome.exe",
+  "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
   "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
@@ -2058,7 +3470,7 @@ $Sc2.Save()
 
 try {
   $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-  $StartupCmd = if ($ExeBuilt) { "`"$ExeOutPath`"" } else { "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"" }
+  $StartupCmd = if ($UseExeShortcut) { "`"$ExeOutPath`"" } else { "wscript.exe //B `"$VbsLauncherPath`"" }
   Set-ItemProperty -Path $RegPath -Name "PrintFlowAdminPC_$ShopId" -Value $StartupCmd
   Write-Host "Registered PrintFlow Admin PC Software to start automatically with Windows." -ForegroundColor Green
 } catch {
@@ -2067,15 +3479,51 @@ try {
 
 Write-Host "`nInstalled PrintFlow Full Admin PC Software cleanly!" -ForegroundColor Green
 Write-Host "Install Folder      : $InstallDir"
-if ($ExeBuilt) { Write-Host "Executable App      : $ExeOutPath" }
+if ($UseExeShortcut) { Write-Host "Executable App      : $ExeOutPath" } else { Write-Host "Silent Launcher     : $VbsLauncherPath" }
 Write-Host "Offline+Online UI   : $LocalAdminUrl"
 Write-Host "Desktop PC Software : $PcAppShortcutPath"
 Write-Host "Desktop Admin Portal: $WebShortcutPath"
-Write-Host "`nLaunching PrintFlow Admin PC Software window now..." -ForegroundColor Cyan
 
-if ($ExeBuilt) {
-  Start-Process -FilePath $ExeOutPath -WorkingDirectory $InstallDir
+if ($RuntimeHealthy) {
+  Write-Host "`n[OK] PrintFlow Admin PC Software is RUNNING live at $LocalAdminUrl!" -ForegroundColor Green
+  Start-Sleep -Seconds 2
 } else {
-  Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppScriptPath`"" -WorkingDirectory $InstallDir
+  Write-Host "`n[WARNING] PrintFlow Admin PC runtime did not report healthy on port 4310." -ForegroundColor Red
+  if (Test-Path $StartupErrLog) {
+    Write-Host "Startup Error Log:" -ForegroundColor Red
+    Get-Content -Path $StartupErrLog | Write-Host -ForegroundColor Yellow
+  }
+  if (Test-Path $LauncherErrLog) {
+    Write-Host "Launcher Error Log:" -ForegroundColor Red
+    Get-Content -Path $LauncherErrLog | Write-Host -ForegroundColor Yellow
+  }
+  $bootLogFile = Join-Path $InstallDir "app-boot.log"
+  if (Test-Path $bootLogFile) {
+    Write-Host "Boot Log ($bootLogFile):" -ForegroundColor DarkYellow
+    Get-Content -Path $bootLogFile | Write-Host -ForegroundColor Gray
+  } else {
+    Write-Host "Boot log not created - capturing PowerShell startup diagnostics..." -ForegroundColor DarkYellow
+    $diagOut = Join-Path $InstallDir "diag-stdout.log"
+    $diagErr = Join-Path $InstallDir "diag-stderr.log"
+    try {
+      $dp = Start-Process -FilePath $PsExeSystem -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$AppScriptPath`"" -WorkingDirectory $InstallDir -RedirectStandardOutput $diagOut -RedirectStandardError $diagErr -PassThru -WindowStyle Hidden
+      Start-Sleep -Seconds 3
+      if (-not $dp.HasExited) {
+        Write-Host "Diagnostic direct launch started (PID $($dp.Id))!" -ForegroundColor Green
+      }
+      if (Test-Path $diagErr) {
+        $errTxt = Get-Content -Path $diagErr -Raw -ErrorAction SilentlyContinue
+        if ($errTxt) { Write-Host $errTxt -ForegroundColor Yellow }
+      }
+      if (Test-Path $diagOut) {
+        $outTxt = Get-Content -Path $diagOut -Raw -ErrorAction SilentlyContinue
+        if ($outTxt) { Write-Host $outTxt -ForegroundColor Gray }
+      }
+    } catch {
+      Write-Host "Diagnostic launch failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
+  }
+  Read-Host "Press Enter to exit"
 }
-Start-Sleep -Seconds 2
+
+

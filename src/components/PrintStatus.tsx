@@ -22,6 +22,7 @@ import {
 } from '../i18n';
 import { DeliveryLiveMap } from './DeliveryLiveMap';
 import type {
+  BlankPageApprovalStatus,
   DeliveryLocationPoint,
   DeliveryStatus,
   Language,
@@ -133,6 +134,8 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
           data.job.loyaltyAwarded ? '1' : '0',
           data.job.photoApprovalStatus || '',
           data.job.photoApprovalNote || '',
+          data.job.blankApprovalStatus || '',
+          data.job.blankApprovalNote || '',
           data.job.printerProfile || '',
           data.job.options?.paperType || '',
           data.job.fulfillmentMode || '',
@@ -204,13 +207,19 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
   const jobCode = snapshot?.code ?? effectiveJob?.code ?? jobId;
   const photoApprovalStatus: PhotoApprovalStatus | undefined = effectiveJob?.photoApprovalStatus;
   const photoApprovalNote = effectiveJob?.photoApprovalNote;
+  const blankApprovalStatus: BlankPageApprovalStatus | undefined = effectiveJob?.blankApprovalStatus;
+  const blankApprovalNote = effectiveJob?.blankApprovalNote;
+  const blankPageCheck = effectiveJob?.blankPageCheck;
   const printerProfile: PrinterPropertyProfile | undefined = effectiveJob?.printerProfile;
   const paperType: PaperType | undefined = effectiveJob?.options?.paperType;
 
   const isAwaitingPhotoApproval = photoApprovalStatus === 'pending_approval';
   const isPhotoRejected = photoApprovalStatus === 'rejected';
+  const isAwaitingBlankApproval = blankApprovalStatus === 'pending_approval';
+  const isBlankRejected = blankApprovalStatus === 'rejected';
   const isError =
     isPhotoRejected ||
+    isBlankRejected ||
     statusLabel === 'Error' ||
     effectiveStatus === 'error' ||
     dispatchStage === 'dispatch_failed' ||
@@ -337,7 +346,35 @@ export const PrintStatus: React.FC<PrintStatusProps> = ({
               </div>
             )}
 
-            {lastPrinterError && !isPhotoRejected && (
+            {isAwaitingBlankApproval && (
+              <div className="mt-2 rounded-lg border border-amber-300 bg-amber-100/90 px-2.5 py-1.5 text-[11px] font-semibold text-amber-950">
+                {lang === 'hi'
+                  ? `AI चेतावनी: पेज पूरी तरह काला/सफ़ेद या खाली लग रहा है — शॉप एडमिन की मंज़ूरी के बाद ही प्रिंट होगा। ${
+                      blankPageCheck?.summary ? `(${blankPageCheck.summary})` : ''
+                    }`
+                  : `AI Alert: Blank/all-black/solid monochrome page detected — waiting for Shop Admin approval before printing. ${
+                      blankPageCheck?.summary ? `(${blankPageCheck.summary})` : ''
+                    }`}
+              </div>
+            )}
+
+            {isBlankRejected && (
+              <div className="mt-2 rounded-lg border border-red-300 bg-red-100/80 px-2.5 py-1.5 text-[11px] font-semibold text-red-900">
+                {lang === 'hi'
+                  ? `खाली/एक-रंग पेज अस्वीकृत (Rejected)${blankApprovalNote ? `: ${blankApprovalNote}` : ''}`
+                  : `Blank/solid page rejected by Shop Admin${blankApprovalNote ? `: ${blankApprovalNote}` : ''}`}
+              </div>
+            )}
+
+            {blankApprovalStatus === 'approved' && (
+              <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-100/70 px-2.5 py-1 text-[11px] font-semibold text-emerald-900">
+                {lang === 'hi'
+                  ? '✓ शॉप एडमिन द्वारा खाली/काला पेज प्रिंट मंज़ूर किया गया'
+                  : '✓ Monochrome/blank page print approved by Shop Admin'}
+              </div>
+            )}
+
+            {lastPrinterError && !isPhotoRejected && !isBlankRejected && (
               <p className="mt-1.5 rounded-md bg-white/80 border border-red-200 px-2.5 py-1 text-[11px] font-mono text-red-700">
                 {lastPrinterError}
               </p>
