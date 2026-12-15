@@ -28,7 +28,7 @@ import { apiUrl, computeServiceAutoQuote, getAppBasePath } from '../utils/api';
 import { generateQrDataUrl } from '../utils/qrHelper';
 import { PortalAdBanner } from './PortalAdBanner';
 
-interface GatewaySessionInfo {
+export interface GatewaySessionInfo {
   gateway: PaymentGatewayProvider;
   orderId: string;
   checkoutUrl?: string;

@@ -104,8 +104,23 @@ $DetectedPrinters | ForEach-Object {
 } | Format-Table -AutoSize
 
 try {
+  try {
+    $proto = [Net.SecurityProtocolType]::Tls12
+    try { $proto = $proto -bor [Net.SecurityProtocolType]3072 } catch { }
+    try { $proto = $proto -bor [Net.SecurityProtocolType]12288 } catch { }
+    [Net.ServicePointManager]::SecurityProtocol = $proto
+  } catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+  }
+  [Net.ServicePointManager]::Expect100Continue = $false
   $printerPayload = @{ pcName = $env:COMPUTERNAME; printers = $DetectedPrinters } | ConvertTo-Json -Depth 4
-  Invoke-RestMethod -Uri "$($ServerUrl.TrimEnd('/'))/api/agent/printers" -Headers @{ "X-Agent-Key" = $AgentKey } -Method Post -ContentType "application/json" -Body $printerPayload -TimeoutSec 10 | Out-Null
+  $preUri = "$($ServerUrl.TrimEnd('/'))/api/agent/printers?agentKey=$([uri]::EscapeDataString($AgentKey))"
+  try {
+    Invoke-RestMethod -Uri $preUri -Headers @{ "X-Agent-Key" = $AgentKey } -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($printerPayload)) -TimeoutSec 10 | Out-Null
+  } catch {
+    $fbUri = "$($ServerUrl.TrimEnd('/'))/api/index.php?_route=$([uri]::EscapeDataString('/api/agent/printers'))&agentKey=$([uri]::EscapeDataString($AgentKey))"
+    Invoke-RestMethod -Uri $fbUri -Headers @{ "X-Agent-Key" = $AgentKey } -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($printerPayload)) -TimeoutSec 10 | Out-Null
+  }
   Write-Host "Synced $($DetectedPrinters.Count) Windows printer(s) to Admin Panel ($($env:COMPUTERNAME) ONLINE)." -ForegroundColor Green
 } catch {
   Write-Host "Note: Could not pre-sync printers during setup ($($_.Exception.Message)). Agent will sync automatically when started." -ForegroundColor DarkYellow
@@ -132,6 +147,15 @@ $ConfigObj | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigPath -Encoding U
 
 $AgentScript = @'
 $ErrorActionPreference = "Continue"
+try {
+  $proto = [Net.SecurityProtocolType]::Tls12
+  try { $proto = $proto -bor [Net.SecurityProtocolType]3072 } catch { }
+  try { $proto = $proto -bor [Net.SecurityProtocolType]12288 } catch { }
+  [Net.ServicePointManager]::SecurityProtocol = $proto
+} catch {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+}
+try { [Net.ServicePointManager]::Expect100Continue = $false } catch { }
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Printing -ErrorAction SilentlyContinue
 Add-Type -AssemblyName ReachFramework -ErrorAction SilentlyContinue
@@ -143,6 +167,36 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 $cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
 $pcName = $env:COMPUTERNAME
 $headers = @{ "X-Agent-Key" = $cfg.agentKey; "X-PC-Name" = $pcName }
+
+function Invoke-PrintFlowAgentApi {
+  param(
+    [string]$ApiPath,
+    [string]$Method = "Get",
+    $Body = $null,
+    [int]$TimeoutSec = 12
+  )
+  $base = ([string]$cfg.serverUrl).Trim().TrimEnd('/')
+  $normPath = if ($ApiPath.StartsWith('/')) { $ApiPath } else { "/$ApiPath" }
+  $sep = if ($normPath.Contains('?')) { '&' } else { '?' }
+  $keyQs = "${sep}agentKey=$([uri]::EscapeDataString([string]$cfg.agentKey))"
+  $primaryUri = "$base$normPath$keyQs"
+  $routeOnly = $normPath; $extraQs = ""
+  $qp = $normPath.IndexOf('?')
+  if ($qp -ge 0) { $routeOnly = $normPath.Substring(0, $qp); $extraQs = $normPath.Substring($qp + 1) }
+  $fbUri = "$base/api/index.php?_route=$([uri]::EscapeDataString($routeOnly))"
+  if ($extraQs) { $fbUri += "&$extraQs" }
+  $fbUri += "&agentKey=$([uri]::EscapeDataString([string]$cfg.agentKey))"
+  $callOnce = {
+    param([string]$u)
+    $p = @{ Uri = $u; Headers = $headers; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true }
+    if ($null -ne $Body -and $Method -ne "Get") { $p["ContentType"] = "application/json; charset=utf-8"; $p["Body"] = $Body }
+    $r = Invoke-WebRequest @p
+    if ([string]$r.Content -and ([string]$r.Content).TrimStart().StartsWith('<')) { throw "HTML response from $u" }
+    if ([string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
+    return (([string]$r.Content) | ConvertFrom-Json)
+  }
+  try { return (& $callOnce $primaryUri) } catch { return (& $callOnce $fbUri) }
+}
 
 function Get-InstalledPrinterTable {
   $portMap = @{}
@@ -193,7 +247,7 @@ function Sync-InstalledPrinters {
   try {
     $list = Get-InstalledPrinterTable
     $payload = @{ pcName = $pcName; printers = $list } | ConvertTo-Json -Depth 4
-    Invoke-RestMethod -Uri "$($cfg.serverUrl)/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
+    $null = Invoke-PrintFlowAgentApi -ApiPath "/api/agent/printers" -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 10
   } catch { }
 }
 
@@ -639,8 +693,8 @@ while ($true) {
       Sync-InstalledPrinters
     }
 
-    $pendingUrl = "$($cfg.serverUrl)/api/agent/pending?shopId=$([uri]::EscapeDataString($cfg.shopId))&pcName=$([uri]::EscapeDataString($pcName))"
-    $resp = Invoke-RestMethod -Uri $pendingUrl -Headers $headers -Method Get -TimeoutSec 15
+    $pendingPath = "/api/agent/pending?shopId=$([uri]::EscapeDataString($cfg.shopId))&pcName=$([uri]::EscapeDataString($pcName))"
+    $resp = Invoke-PrintFlowAgentApi -ApiPath $pendingPath -Method Get -TimeoutSec 15
 
     foreach ($job in $resp.jobs) {
       $targetPrinter = if ($job.assignedPrinter) {

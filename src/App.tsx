@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { AdminPanel } from './components/AdminPanel';
+import { DirectSharePage } from './components/DirectSharePage';
 import { KioskDisplay } from './components/KioskDisplay';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PrintStudio } from './components/PrintStudio';
@@ -23,10 +24,13 @@ import { copy } from './i18n';
 import {
   apiUrl,
   getAppBasePath,
+  getDirectShareRoute,
   isAdminUrlEntry,
   isPhpDirectRouteMode,
   isSupportUrlEntry,
+  setDetectedAppBasePath,
   setPhpDirectRouteMode,
+  type DirectShareRouteMatch,
 } from './utils/api';
 import type {
   AppTab,
@@ -41,6 +45,9 @@ import type {
 export default function App() {
   const [lang, setLang] = useState<Language>('hi');
   const [adminAccessAllowed, setAdminAccessAllowed] = useState<boolean>(() => isAdminUrlEntry());
+  const [directShareRoute, setDirectShareRoute] = useState<DirectShareRouteMatch | null>(() =>
+    getDirectShareRoute()
+  );
   const [activeTab, setActiveTab] = useState<AppTab>(() =>
     isAdminUrlEntry() ? 'admin' : isSupportUrlEntry() ? 'support' : 'print'
   );
@@ -69,6 +76,7 @@ export default function App() {
     if (!isAdminUrlEntry()) {
       window.history.pushState(null, '', targetPath);
     }
+    setDirectShareRoute(null);
     setAdminAccessAllowed(true);
     setActiveTab('admin');
   }, []);
@@ -84,6 +92,7 @@ export default function App() {
     if (!isSupportUrlEntry()) {
       window.history.pushState(null, '', targetPath);
     }
+    setDirectShareRoute(null);
     setAdminAccessAllowed(false);
     setActiveTab('support');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -95,9 +104,13 @@ export default function App() {
     params.delete('windows_app');
     params.delete('tab');
     params.delete('support');
+    params.delete('form');
+    params.delete('post');
+    params.delete('share');
     const qs = params.toString();
     const rootTarget = `${base || '/'}${qs ? `?${qs}` : ''}`;
     window.history.pushState(null, '', rootTarget);
+    setDirectShareRoute(null);
     setAdminAccessAllowed(false);
     setActiveTab('print');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -108,8 +121,8 @@ export default function App() {
       const qParam = shopSlugOrId ? `?shop=${encodeURIComponent(shopSlugOrId)}` : '';
       const cfgTarget = apiUrl(`/api/public/config${qParam}`);
       let [cfgRes, qRes] = await Promise.all([
-        fetch(cfgTarget),
-        fetch(apiUrl(`/api/public/queue${qParam}`)),
+        fetch(cfgTarget, { cache: 'no-store' }),
+        fetch(apiUrl(`/api/public/queue${qParam}`), { cache: 'no-store' }),
       ]);
       const cfgCt = cfgRes.headers.get('content-type') || '';
 
@@ -125,6 +138,33 @@ export default function App() {
           }
         } catch {
           // Ignore probe error and report original failure below
+        }
+      }
+
+      // If hosted in a subfolder (e.g. yourdomain.com/printshop/formlink), probe first segment as base path
+      if (!cfgRes.ok || !(cfgRes.headers.get('content-type') || '').includes('application/json')) {
+        const segs = (window.location.pathname || '/').split('/').filter(Boolean);
+        if (segs.length >= 1) {
+          const candidateBase = `/${segs[0]}`;
+          for (const useDirectPhp of [false, true]) {
+            try {
+              const probeUrl = useDirectPhp
+                ? `${candidateBase}/api/index.php?_route=/api/public/config${shopSlugOrId ? `&shop=${encodeURIComponent(shopSlugOrId)}` : ''}`
+                : `${candidateBase}/api/public/config${qParam}`;
+              const probeRes = await fetch(probeUrl);
+              const probeCt = probeRes.headers.get('content-type') || '';
+              if (probeRes.ok && probeCt.includes('application/json')) {
+                setDetectedAppBasePath(candidateBase);
+                if (useDirectPhp) setPhpDirectRouteMode(true);
+                setDirectShareRoute(getDirectShareRoute());
+                cfgRes = probeRes;
+                qRes = await fetch(apiUrl(`/api/public/queue${qParam}`));
+                break;
+              }
+            } catch {
+              // Ignore probe error
+            }
+          }
         }
       }
 
@@ -171,10 +211,13 @@ export default function App() {
       const supportEntry = isSupportUrlEntry();
       setAdminAccessAllowed(allowed);
       if (allowed) {
+        setDirectShareRoute(null);
         setActiveTab('admin');
       } else if (supportEntry) {
+        setDirectShareRoute(null);
         setActiveTab('support');
       } else {
+        setDirectShareRoute(getDirectShareRoute());
         setActiveTab((prev) => (prev === 'admin' || prev === 'support' ? 'print' : prev));
       }
     };
@@ -410,6 +453,23 @@ export default function App() {
       ? { backgroundColor: wTheme.primaryColor }
       : undefined;
   const canUseWhatsappNav = config?.accessPermissions?.whatsapp !== false;
+  const brandName = (config?.platformPublic?.websiteBrandName || '').trim() || t.brand;
+
+  useEffect(() => {
+    const tagline = (config?.shopTagline || '').trim();
+    const fullTitle = tagline
+      ? `${brandName} — ${tagline}`
+      : lang === 'hi'
+      ? `${brandName} — स्मार्ट QR व WhatsApp प्रिंट सेवा`
+      : `${brandName} — Smart QR & WhatsApp Print Service`;
+    document.title = fullTitle;
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute('content', fullTitle);
+    const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+    if (appleTitle) appleTitle.setAttribute('content', brandName);
+    const appName = document.querySelector('meta[name="application-name"]');
+    if (appName) appName.setAttribute('content', brandName);
+  }, [brandName, config?.shopTagline, lang]);
 
   return (
     <div
@@ -445,7 +505,7 @@ export default function App() {
               }
               if (activeTab === 'support') {
                 exitAdminView();
-              } else {
+              } else if (!directShareRoute) {
                 setActiveTab('print');
               }
             }}
@@ -453,7 +513,7 @@ export default function App() {
               headerIsDark || headerIsBrand ? 'text-white' : 'text-slate-900'
             }`}
           >
-            {t.brand}
+            {brandName}
           </button>
 
           {adminAccessAllowed && (
@@ -545,7 +605,7 @@ export default function App() {
       {/* Main Content Container */}
       <main className="mx-auto max-w-7xl px-4 sm:px-6 pt-5 sm:pt-7">
         {/* Workspace Bar: Shop Selector + PWA Install */}
-        {config && (
+        {config && !directShareRoute && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3 empty:hidden no-print">
             {config.shops.length > 1 && activeTab !== 'admin' ? (
               <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5">
@@ -597,6 +657,14 @@ export default function App() {
               <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
             </div>
           )
+        ) : directShareRoute && activeTab !== 'admin' ? (
+          <DirectSharePage
+            lang={lang}
+            shareMatch={directShareRoute}
+            config={config}
+            onSyncShop={handleShopSwitch}
+            onBackToMainSite={exitAdminView}
+          />
         ) : (
           <>
             {activeTab === 'print' && (
@@ -644,7 +712,7 @@ export default function App() {
       </main>
 
       {/* Slim Customer Support Footer Link (Print Studio & Public Views) */}
-      {activeTab !== 'support' && activeTab !== 'admin' && (
+      {activeTab !== 'support' && activeTab !== 'admin' && !directShareRoute && (
         <footer className="mx-auto max-w-7xl px-4 sm:px-6 pt-6 pb-2 no-print">
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">

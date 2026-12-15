@@ -1,4 +1,5 @@
 // server.ts
+import dotenv from "dotenv";
 import "dotenv/config";
 import { execFile, execSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -12,11 +13,3314 @@ import zlib from "node:zlib";
 import express from "express";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import multer from "multer";
+import mysql from "mysql2/promise";
 import { PDFDocument } from "pdf-lib";
 import QRCode from "qrcode";
-
-// src/data/formAutomationPresets.ts
+var execFileAsync = promisify(execFile);
+var SECRET_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 var LATEST_PRESET_PACK_VERSION = 3;
+var RAW_PORT = process.env.PORT?.trim();
+var PORT = RAW_PORT ? /^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT : 3e3;
+var ROOT_DIR = process.env.PRINTFLOW_ROOT_DIR?.trim() ? path.resolve(process.env.PRINTFLOW_ROOT_DIR.trim()) : process.cwd();
+var DATA_DIR = process.env.PRINTFLOW_DATA_DIR?.trim() ? path.resolve(process.env.PRINTFLOW_DATA_DIR.trim()) : path.resolve(ROOT_DIR, "data");
+var UPLOAD_DIR = path.resolve(DATA_DIR, "uploads");
+var STORE_PATH = path.resolve(DATA_DIR, "store.json");
+var STORE_BACKUP_PATH = path.resolve(DATA_DIR, "store.backup.json");
+var SECRET_FILE_PATH = path.resolve(DATA_DIR, ".session-secret");
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+try {
+  for (const envCandidate of [path.resolve(ROOT_DIR, ".env"), path.resolve(DATA_DIR, ".env")]) {
+    if (fs.existsSync(envCandidate)) {
+      dotenv.config({ path: envCandidate, override: false });
+    }
+  }
+} catch {
+}
+function resolvePersistentSessionSecret() {
+  const envSecret = process.env.SESSION_SECRET?.trim() || "";
+  if (envSecret.length >= 16) {
+    return envSecret;
+  }
+  try {
+    if (fs.existsSync(SECRET_FILE_PATH)) {
+      const saved = fs.readFileSync(SECRET_FILE_PATH, "utf8").trim();
+      if (saved.length >= 32) {
+        return saved;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString("hex");
+    fs.writeFileSync(SECRET_FILE_PATH, generated, { encoding: "utf8", mode: 384 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString("hex");
+  }
+}
+var SESSION_SECRET = resolvePersistentSessionSecret();
+var pendingAutomationInspectRequest = null;
+var latestAutomationInspectResult = null;
+var activeLearnSession = null;
+var pendingBrowserScan = false;
+function sanitizeExecutablePath(raw) {
+  const cleaned = String(raw || "").replace(/[\0\r\n"'`;&|<>]/g, "").trim().slice(0, 260);
+  if (!cleaned) return "";
+  if (!/\.exe$/i.test(cleaned)) return "";
+  return cleaned;
+}
+function sanitizeInstalledBrowsers(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const validEngines = /* @__PURE__ */ new Set([
+    "edge",
+    "chrome",
+    "brave",
+    "vivaldi",
+    "opera",
+    "chromium",
+    "firefox",
+    "custom"
+  ]);
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of rawList.slice(0, 20)) {
+    const rec = item || {};
+    const exePath = sanitizeExecutablePath(rec.executablePath);
+    const id = String(rec.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
+    const name = String(rec.name || "").trim().slice(0, 80);
+    if (!id || !name || !exePath || seen.has(exePath.toLowerCase())) continue;
+    seen.add(exePath.toLowerCase());
+    const rawEng = String(rec.engine || "custom").trim().toLowerCase();
+    const engine = validEngines.has(rawEng) ? rawEng : "custom";
+    out.push({
+      id,
+      name,
+      engine,
+      executablePath: exePath,
+      ...typeof rec.version === "string" && rec.version.trim() ? { version: rec.version.trim().slice(0, 40) } : {},
+      cdpSupported: typeof rec.cdpSupported === "boolean" ? rec.cdpSupported : engine !== "firefox",
+      ...rec.isDefault ? { isDefault: true } : {},
+      source: rec.source === "registry" || rec.source === "custom" ? rec.source : "system"
+    });
+  }
+  return out;
+}
+function sanitizeBrowserPreference(raw, current) {
+  const rec = raw || {};
+  const rawMode = String(rec.mode || current?.mode || "auto").trim();
+  const mode = rawMode === "browser_id" || rawMode === "custom_path" ? rawMode : "auto";
+  const browserId = String(rec.browserId ?? current?.browserId ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
+  const browserName = String(rec.browserName ?? current?.browserName ?? "").trim().slice(0, 80);
+  const executablePath = sanitizeExecutablePath(rec.executablePath ?? current?.executablePath);
+  if (mode === "auto") {
+    return { mode: "auto", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+  }
+  if (mode === "custom_path" && !executablePath) {
+    return { mode: "auto", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+  }
+  return {
+    mode,
+    ...browserId ? { browserId } : {},
+    ...browserName ? { browserName } : {},
+    ...executablePath ? { executablePath } : {},
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function resolveRunBrowserChoice(requestedBrowserId, requestedExePath, templatePreferredId) {
+  const installed = store.installedAutomationBrowsers || [];
+  const customExe = sanitizeExecutablePath(requestedExePath);
+  if (customExe) {
+    const hit = installed.find((b) => b.executablePath.toLowerCase() === customExe.toLowerCase());
+    return {
+      browserId: hit?.id || "custom",
+      browserName: hit?.name || path.basename(customExe),
+      browserExecutablePath: customExe
+    };
+  }
+  const reqId = String(requestedBrowserId || "").trim().toLowerCase();
+  if (reqId === "auto") {
+    return { browserId: "auto", browserName: "Auto-Detect Chromium Browser" };
+  }
+  if (reqId) {
+    const hit = installed.find((b) => b.id === reqId);
+    if (hit) {
+      return { browserId: hit.id, browserName: hit.name, browserExecutablePath: hit.executablePath };
+    }
+    return { browserId: reqId, browserName: reqId.toUpperCase() };
+  }
+  if (templatePreferredId && templatePreferredId !== "auto") {
+    const hit = installed.find((b) => b.id === templatePreferredId);
+    if (hit) {
+      return { browserId: hit.id, browserName: hit.name, browserExecutablePath: hit.executablePath };
+    }
+    return { browserId: templatePreferredId, browserName: templatePreferredId.toUpperCase() };
+  }
+  const pref = store.automationBrowserPreference || { mode: "auto" };
+  if (pref.mode === "custom_path" && pref.executablePath) {
+    return {
+      browserId: pref.browserId || "custom",
+      browserName: pref.browserName || path.basename(pref.executablePath),
+      browserExecutablePath: pref.executablePath
+    };
+  }
+  if (pref.mode === "browser_id" && pref.browserId) {
+    const hit = installed.find((b) => b.id === pref.browserId);
+    return {
+      browserId: pref.browserId,
+      browserName: hit?.name || pref.browserName || pref.browserId.toUpperCase(),
+      ...hit?.executablePath || pref.executablePath ? { browserExecutablePath: hit?.executablePath || pref.executablePath } : {}
+    };
+  }
+  return { browserId: "auto", browserName: "Auto-Detect Chromium Browser" };
+}
+function getServerGeminiApiKey() {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_GENAI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.API_KEY
+  ];
+  for (const raw of candidates) {
+    const k = String(raw || "").trim();
+    if (k && k !== "MY_GEMINI_API_KEY") {
+      return k;
+    }
+  }
+  return "";
+}
+function getServerGeminiClient() {
+  const apiKey = getServerGeminiApiKey();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+}
+function formatGeminiApiError(err, featureName) {
+  const rawMsg = err instanceof Error ? err.message : String(err || "");
+  const upper = rawMsg.toUpperCase();
+  if (upper.includes("API_KEY_INVALID") || upper.includes("INVALID_ARGUMENT") && upper.includes("API KEY")) {
+    return {
+      status: 400,
+      message: `The Gemini API key is invalid for ${featureName}. Please check GEMINI_API_KEY in the Settings > Secrets panel (or your server .env file).`
+    };
+  }
+  if (upper.includes("PERMISSION_DENIED") || upper.includes("403")) {
+    return {
+      status: 403,
+      message: `Permission denied by Gemini API for ${featureName}. Please check your API key in the Settings > Secrets panel.`
+    };
+  }
+  if (upper.includes("RESOURCE_EXHAUSTED") || upper.includes("429")) {
+    return {
+      status: 429,
+      message: `Gemini API rate limit or quota reached for ${featureName}. Please wait a moment or check your billing/quota in the Settings > Secrets panel.`
+    };
+  }
+  return {
+    status: 502,
+    message: rawMsg || `${featureName} request failed.`
+  };
+}
+function createDefaultDigitalServicesForShop(shopId) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  return [
+    {
+      id: `svc-${shopId}-estamp`,
+      shopId,
+      code: "ESTAMP",
+      title: "e-Stamp Paper Print",
+      titleHi: "\u0908-\u0938\u094D\u091F\u093E\u092E\u094D\u092A \u092A\u0947\u092A\u0930 \u092A\u094D\u0930\u093F\u0902\u091F (e-Stamp)",
+      category: "Stamp & Legal",
+      description: "Apply for e-Stamp paper print (Affidavit, Rent Agreement, Loan, Indemnity). Fee depends on stamp duty.",
+      pricingMode: "quote_later",
+      basePrice: 0,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: "state",
+          label: "State / Jurisdiction",
+          labelHi: "\u0930\u093E\u091C\u094D\u092F \u091A\u0941\u0928\u0947\u0902",
+          type: "select",
+          required: true,
+          options: ["Uttar Pradesh", "Delhi", "Madhya Pradesh", "Bihar", "Maharashtra", "Rajasthan", "Other"]
+        },
+        {
+          id: "stamp_value",
+          label: "Stamp Duty Amount (INR)",
+          labelHi: "\u0938\u094D\u091F\u093E\u092E\u094D\u092A \u0915\u0940\u092E\u0924 (\u20B9 \u091C\u0948\u0938\u0947 10, 50, 100, 500)",
+          type: "number",
+          required: true,
+          placeholder: "100"
+        },
+        {
+          id: "purpose",
+          label: "Purpose / Article",
+          labelHi: "\u0915\u093F\u0938 \u0915\u093E\u092E \u0915\u0947 \u0932\u093F\u090F (\u091C\u0948\u0938\u0947 \u0936\u092A\u0925 \u092A\u0924\u094D\u0930 / \u0915\u093F\u0930\u093E\u092F\u093E\u0928\u093E\u092E\u093E)",
+          type: "text",
+          required: true,
+          placeholder: "Affidavit / Rent Agreement"
+        },
+        {
+          id: "first_party",
+          label: "First Party Name",
+          labelHi: "\u092A\u094D\u0930\u0925\u092E \u092A\u0915\u094D\u0937 \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true,
+          placeholder: "Full legal name"
+        },
+        {
+          id: "second_party",
+          label: "Second Party Name",
+          labelHi: "\u0926\u094D\u0935\u093F\u0924\u0940\u092F \u092A\u0915\u094D\u0937 \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true,
+          placeholder: "Other party / Self / Authority"
+        },
+        {
+          id: "draft_doc",
+          label: "Aadhaar / Draft Document (Optional)",
+          labelHi: "\u0906\u0927\u093E\u0930 \u0915\u093E\u0930\u094D\u0921 \u092F\u093E \u0921\u094D\u0930\u093E\u092B\u094D\u091F \u0905\u092A\u0932\u094B\u0921 (\u0935\u0948\u0915\u0932\u094D\u092A\u093F\u0915)",
+          type: "file",
+          required: false
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: `svc-${shopId}-pan`,
+      shopId,
+      code: "PANCARD",
+      title: "PAN Card Form / Correction",
+      titleHi: "\u092A\u0948\u0928 \u0915\u093E\u0930\u094D\u0921 \u0928\u092F\u093E \u092B\u0949\u0930\u094D\u092E / \u0938\u0941\u0927\u093E\u0930 \u0906\u0935\u0947\u0926\u0928",
+      category: "PAN & Tax",
+      description: "New PAN Card (Form 49A), Name/DOB correction, or Reprint request.",
+      pricingMode: "fixed",
+      basePrice: 150,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: "pan_type",
+          label: "Application Type",
+          labelHi: "\u0906\u0935\u0947\u0926\u0928 \u0915\u093E \u092A\u094D\u0930\u0915\u093E\u0930",
+          type: "select",
+          required: true,
+          options: ["New PAN Card (Form 49A)", "PAN Correction / Update", "Lost PAN Reprint"]
+        },
+        {
+          id: "applicant_name",
+          label: "Applicant Full Name",
+          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u092A\u0942\u0930\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true,
+          placeholder: "As per Aadhaar"
+        },
+        {
+          id: "father_name",
+          label: "Father's Full Name",
+          labelHi: "\u092A\u093F\u0924\u093E \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true,
+          placeholder: "Father's full name"
+        },
+        {
+          id: "dob",
+          label: "Date of Birth",
+          labelHi: "\u091C\u0928\u094D\u092E \u0924\u093F\u0925\u093F",
+          type: "date",
+          required: true
+        },
+        {
+          id: "aadhaar_no",
+          label: "Aadhaar / Old PAN Number",
+          labelHi: "\u0906\u0927\u093E\u0930 \u0928\u0902\u092C\u0930 (\u092F\u093E \u092A\u0941\u0930\u093E\u0928\u093E \u092A\u0948\u0928 \u0928\u0902\u092C\u0930)",
+          type: "text",
+          required: true,
+          placeholder: "12-digit Aadhaar"
+        },
+        {
+          id: "pan_docs",
+          label: "Aadhaar + Passport Photo Upload",
+          labelHi: "\u0906\u0927\u093E\u0930 \u0915\u093E\u0930\u094D\u0921 \u0935 \u092B\u094B\u091F\u094B \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0947\u0902",
+          type: "file",
+          required: true
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: `svc-${shopId}-income`,
+      shopId,
+      code: "INCOME",
+      title: "Income Certificate (Aay)",
+      titleHi: "\u0906\u092F \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Income Certificate)",
+      category: "Govt Certificates",
+      description: "Online form submission and verified print for State Income Certificate.",
+      pricingMode: "fixed",
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: "applicant_name",
+          label: "Applicant Full Name",
+          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "guardian_name",
+          label: "Father / Husband Name",
+          labelHi: "\u092A\u093F\u0924\u093E / \u092A\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "annual_income",
+          label: "Total Annual Family Income (INR)",
+          labelHi: "\u0935\u093E\u0930\u094D\u0937\u093F\u0915 \u092A\u093E\u0930\u093F\u0935\u093E\u0930\u093F\u0915 \u0906\u092F (\u20B9)",
+          type: "number",
+          required: true,
+          placeholder: "48000"
+        },
+        {
+          id: "address",
+          label: "Full Residential Address & Tehsil",
+          labelHi: "\u092A\u0942\u0930\u093E \u092A\u0924\u093E, \u0917\u094D\u0930\u093E\u092E/\u0935\u093E\u0930\u094D\u0921 \u0935 \u0924\u0939\u0938\u0940\u0932",
+          type: "textarea",
+          required: true
+        },
+        {
+          id: "income_docs",
+          label: "Aadhaar + Photo + Self Declaration",
+          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u0938\u094D\u0935\u092A\u094D\u0930\u092E\u093E\u0923\u093F\u0924 \u0918\u094B\u0937\u0923\u093E \u092A\u0924\u094D\u0930 \u0905\u092A\u0932\u094B\u0921",
+          type: "file",
+          required: true
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: `svc-${shopId}-caste`,
+      shopId,
+      code: "CASTE",
+      title: "Caste Certificate (Jati)",
+      titleHi: "\u091C\u093E\u0924\u093F \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Caste Certificate)",
+      category: "Govt Certificates",
+      description: "Apply for OBC / SC / ST / EWS Caste Certificate online with print.",
+      pricingMode: "fixed",
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: "applicant_name",
+          label: "Applicant Full Name",
+          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "father_name",
+          label: "Father Name",
+          labelHi: "\u092A\u093F\u0924\u093E \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "caste_category",
+          label: "Category",
+          labelHi: "\u0936\u094D\u0930\u0947\u0923\u0940 \u091A\u0941\u0928\u0947\u0902",
+          type: "select",
+          required: true,
+          options: ["OBC", "SC", "ST", "EWS", "General"]
+        },
+        {
+          id: "sub_caste",
+          label: "Caste / Sub-Caste Name",
+          labelHi: "\u091C\u093E\u0924\u093F / \u0909\u092A\u091C\u093E\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "address",
+          label: "Full Address & Tehsil",
+          labelHi: "\u092A\u0942\u0930\u093E \u092A\u0924\u093E \u0935 \u0924\u0939\u0938\u0940\u0932",
+          type: "textarea",
+          required: true
+        },
+        {
+          id: "caste_docs",
+          label: "Aadhaar + Photo + Proof Document",
+          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u092A\u094D\u0930\u092E\u093E\u0923 \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0947\u0902",
+          type: "file",
+          required: true
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: `svc-${shopId}-niwas`,
+      shopId,
+      code: "NIWAS",
+      title: "Domicile Certificate (Niwas)",
+      titleHi: "\u0928\u093F\u0935\u093E\u0938 \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Domicile / Niwas)",
+      category: "Govt Certificates",
+      description: "State Domicile / Residence Certificate application and print service.",
+      pricingMode: "fixed",
+      basePrice: 100,
+      active: true,
+      isDefault: true,
+      fields: [
+        {
+          id: "applicant_name",
+          label: "Applicant Full Name",
+          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "guardian_name",
+          label: "Father / Husband Name",
+          labelHi: "\u092A\u093F\u0924\u093E / \u092A\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
+          type: "text",
+          required: true
+        },
+        {
+          id: "years_stay",
+          label: "Residing Since (Years or Birth)",
+          labelHi: "\u0928\u093F\u0935\u093E\u0938 \u0905\u0935\u0927\u093F (\u0935\u0930\u094D\u0937 \u092F\u093E \u091C\u0928\u094D\u092E \u0938\u0947)",
+          type: "text",
+          required: true,
+          placeholder: "Since Birth / 15 Years"
+        },
+        {
+          id: "address",
+          label: "Full Permanent Address",
+          labelHi: "\u092A\u0942\u0930\u093E \u0938\u094D\u0925\u093E\u092F\u0940 \u092A\u0924\u093E",
+          type: "textarea",
+          required: true
+        },
+        {
+          id: "niwas_docs",
+          label: "Aadhaar + Photo + Ration/Electricity Proof",
+          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u0928\u093F\u0935\u093E\u0938 \u092A\u094D\u0930\u092E\u093E\u0923 \u0905\u092A\u0932\u094B\u0921",
+          type: "file",
+          required: true
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
+    }
+  ];
+}
+var DEFAULT_SETTINGS = {
+  shopName: "PrintFlow Digital Hub",
+  shopTagline: "Scan QR, Pay via UPI, Collect Instant Prints",
+  shopAddress: "Shop 14, Ground Floor, Tech Plaza",
+  gstNumber: "",
+  pricing: {
+    bwPerPage: 2,
+    colorPerPage: 10,
+    duplexDiscountPercent: 10,
+    a3Multiplier: 2,
+    photo4x6Rate: 25,
+    photoPerUnitRate: 5,
+    paper80GsmExtra: 1,
+    paper100GsmExtra: 3,
+    paperGlossyExtra: 15,
+    minOrderAmount: 5
+  },
+  payment: {
+    upiId: "printflow@upi",
+    upiPayeeName: "PrintFlow Digital Hub",
+    upiQrEnabled: true,
+    commissionPercent: 0,
+    autoPrintOnPayment: true,
+    requirePhotoAdminApproval: true,
+    requireBlankPageAdminApproval: true,
+    requireCustomerPhone: false,
+    sandboxInstantPayEnabled: true,
+    activeGateway: "upi_qr",
+    gatewayEnvironment: "sandbox",
+    cashfree: {
+      enabled: false,
+      appId: "",
+      secretKey: ""
+    },
+    razorpay: {
+      enabled: false,
+      keyId: "",
+      keySecret: ""
+    },
+    phonepe: {
+      enabled: false,
+      merchantId: "",
+      saltKey: "",
+      saltIndex: "1"
+    },
+    paytm: {
+      enabled: false,
+      merchantId: "",
+      merchantKey: "",
+      websiteName: "WEBSTAGING"
+    }
+  },
+  printers: {
+    bwPrinterName: "HP LaserJet Pro M404dn (B&W)",
+    colorPrinterName: "Epson EcoTank L8050 (Color)",
+    photoPrinterName: "Canon PIXMA G670 (Photo)",
+    bridgeMode: "browser_auto",
+    ippEndpoint: "",
+    paperTrayRemaining: 450
+  },
+  whatsapp: {
+    enabled: true,
+    businessNumber: "+919876543210",
+    welcomeMessage: 'Namaste! Send any PDF, Document, or Photo here. Reply with options like "Color 2 copies" to get your instant QR payment link.',
+    autoReplyOnUpload: true,
+    defaultColorMode: "bw"
+  },
+  formats: {
+    allowedExtensions: [
+      ".pdf",
+      ".doc",
+      ".docx",
+      ".xls",
+      ".xlsx",
+      ".ppt",
+      ".pptx",
+      ".jpg",
+      ".jpeg",
+      ".png",
+      ".webp",
+      ".txt",
+      ".csv"
+    ],
+    maxFileSizeMb: 25,
+    autoDeleteHours: 24
+  },
+  loyalty: {
+    enabled: true,
+    earnMode: "per_rupee",
+    earnRate: 1
+  },
+  adsense: {
+    enabled: false,
+    publisherId: "",
+    topBannerSlotId: "",
+    bottomBannerSlotId: "",
+    postInlineSlotId: "",
+    formSidebarSlotId: "",
+    adFormat: "auto",
+    manualAdsEnabled: false,
+    manualAds: []
+  },
+  delivery: {
+    enabled: false,
+    minPages: 100,
+    deliveryCharge: 40,
+    cashOnDeliveryEnabled: false,
+    shopLocation: void 0
+  },
+  serviceAutoFee: {
+    enabled: false,
+    flatFee: 30,
+    percentFee: 0,
+    autoApplyToNewServices: true
+  },
+  websiteTheme: {
+    templateId: "modern_glass",
+    headerStyle: "light",
+    primaryColor: "#4f46e5",
+    accentColor: "#059669",
+    surfaceColor: "#f8fafc",
+    bannerText: "",
+    motionEnabled: true,
+    motionTemplateId: "ae_kinetic_prism",
+    motionIntensity: "balanced",
+    motionParticles: true,
+    motionShowInteractiveCards: true,
+    motionShowcaseHeadline: "",
+    motionShowcaseSubtext: ""
+  }
+};
+var DEFAULT_SHOP_ACCESS_PERMISSIONS = {
+  apiSettings: false,
+  formAutomation: false,
+  resumeBuilder: true,
+  digitalServices: true,
+  whatsapp: true,
+  analytics: true,
+  websiteTheme: true,
+  printerSettings: true,
+  chatSystem: true,
+  voiceCall: true
+};
+function sanitizeShopAccessPermissions(raw, fallback = DEFAULT_SHOP_ACCESS_PERMISSIONS) {
+  const r = raw || {};
+  return {
+    apiSettings: typeof r.apiSettings === "boolean" ? r.apiSettings : fallback.apiSettings,
+    formAutomation: typeof r.formAutomation === "boolean" ? r.formAutomation : fallback.formAutomation,
+    resumeBuilder: typeof r.resumeBuilder === "boolean" ? r.resumeBuilder : fallback.resumeBuilder,
+    digitalServices: typeof r.digitalServices === "boolean" ? r.digitalServices : fallback.digitalServices,
+    whatsapp: typeof r.whatsapp === "boolean" ? r.whatsapp : fallback.whatsapp,
+    analytics: typeof r.analytics === "boolean" ? r.analytics : fallback.analytics,
+    websiteTheme: typeof r.websiteTheme === "boolean" ? r.websiteTheme : fallback.websiteTheme,
+    printerSettings: typeof r.printerSettings === "boolean" ? r.printerSettings : fallback.printerSettings,
+    chatSystem: typeof r.chatSystem === "boolean" ? r.chatSystem : fallback.chatSystem,
+    voiceCall: typeof r.voiceCall === "boolean" ? r.voiceCall : fallback.voiceCall
+  };
+}
+function getEffectiveShopPermissions(shop) {
+  return sanitizeShopAccessPermissions(shop.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS);
+}
+function sanitizeWebsiteTheme(raw, fallback = DEFAULT_SETTINGS.websiteTheme) {
+  const validTpls = /* @__PURE__ */ new Set([
+    "modern_glass",
+    "classic_ledger",
+    "vibrant_kiosk",
+    "minimal_mono",
+    "emerald_print"
+  ]);
+  const validHeaders = /* @__PURE__ */ new Set(["light", "dark", "brand"]);
+  const validMotionTpls = /* @__PURE__ */ new Set([
+    "none",
+    "ae_kinetic_prism",
+    "ae_aurora_waves",
+    "ae_cyber_blueprint",
+    "ae_spotlight_reel",
+    "ae_minimal_flip"
+  ]);
+  const validMotionIntensity = /* @__PURE__ */ new Set([
+    "subtle",
+    "balanced",
+    "dynamic"
+  ]);
+  const cleanHex = (val, def) => {
+    const s = String(val || "").trim();
+    return /^#[0-9a-f]{3,8}$/i.test(s) ? s : def;
+  };
+  const r = raw || {};
+  const templateId = validTpls.has(r.templateId) ? r.templateId : fallback.templateId;
+  const headerStyle = validHeaders.has(r.headerStyle) ? r.headerStyle : fallback.headerStyle;
+  const motionTemplateId = validMotionTpls.has(
+    r.motionTemplateId
+  ) ? r.motionTemplateId : fallback.motionTemplateId || "ae_kinetic_prism";
+  const motionIntensity = validMotionIntensity.has(
+    r.motionIntensity
+  ) ? r.motionIntensity : fallback.motionIntensity || "balanced";
+  return {
+    templateId,
+    headerStyle,
+    primaryColor: cleanHex(r.primaryColor, fallback.primaryColor),
+    accentColor: cleanHex(r.accentColor, fallback.accentColor),
+    surfaceColor: cleanHex(r.surfaceColor, fallback.surfaceColor),
+    bannerText: typeof r.bannerText === "string" ? r.bannerText.trim().slice(0, 160) : fallback.bannerText || "",
+    motionEnabled: typeof r.motionEnabled === "boolean" ? r.motionEnabled : fallback.motionEnabled !== false,
+    motionTemplateId,
+    motionIntensity,
+    motionParticles: typeof r.motionParticles === "boolean" ? r.motionParticles : fallback.motionParticles !== false,
+    motionShowInteractiveCards: typeof r.motionShowInteractiveCards === "boolean" ? r.motionShowInteractiveCards : fallback.motionShowInteractiveCards !== false,
+    motionShowcaseHeadline: typeof r.motionShowcaseHeadline === "string" ? r.motionShowcaseHeadline.trim().slice(0, 120) : fallback.motionShowcaseHeadline || "",
+    motionShowcaseSubtext: typeof r.motionShowcaseSubtext === "string" ? r.motionShowcaseSubtext.trim().slice(0, 200) : fallback.motionShowcaseSubtext || ""
+  };
+}
+function sanitizeBlankPageInspection(rawInput) {
+  if (!rawInput) return void 0;
+  let obj = null;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return void 0;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return void 0;
+    }
+  } else if (typeof rawInput === "object") {
+    obj = rawInput;
+  }
+  if (!obj) return void 0;
+  const rawFlag = String(obj.flagType || "none");
+  const flagType = rawFlag === "all_white" || rawFlag === "all_black" || rawFlag === "solid_color" ? rawFlag : "none";
+  const flaggedPages = Array.isArray(obj.flaggedPages) ? obj.flaggedPages.map((n) => Math.floor(Number(n) || 0)).filter((n) => n >= 1 && n <= 1e3).slice(0, 30) : [];
+  const isBlankOrSolidColor = Boolean(obj.isBlankOrSolidColor) && flagType !== "none";
+  const dominantColorHex = typeof obj.dominantColorHex === "string" && /^#[0-9a-f]{3,8}$/i.test(obj.dominantColorHex.trim()) ? obj.dominantColorHex.trim() : void 0;
+  return {
+    inspectedAt: typeof obj.inspectedAt === "string" ? obj.inspectedAt : (/* @__PURE__ */ new Date()).toISOString(),
+    isBlankOrSolidColor,
+    flagType,
+    flaggedPages,
+    totalPagesScanned: Math.max(0, Math.floor(Number(obj.totalPagesScanned) || 0)),
+    ...dominantColorHex ? { dominantColorHex } : {},
+    ...typeof obj.textCharCount === "number" ? { textCharCount: Math.max(0, Math.floor(obj.textCharCount)) } : {},
+    aiVerified: Boolean(obj.aiVerified),
+    summary: String(obj.summary || "").trim().slice(0, 220) || "Checked."
+  };
+}
+function mergeSettings(raw) {
+  const rawPayment = raw?.payment || {};
+  const rawDelivery = raw?.delivery || {};
+  const rawServiceAutoFee = raw?.serviceAutoFee || {};
+  const rawShopLoc = rawDelivery.shopLocation;
+  const latNum = typeof rawShopLoc?.lat === "number" && Number.isFinite(rawShopLoc.lat) ? rawShopLoc.lat : void 0;
+  const lngNum = typeof rawShopLoc?.lng === "number" && Number.isFinite(rawShopLoc.lng) ? rawShopLoc.lng : void 0;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw || {},
+    pricing: { ...DEFAULT_SETTINGS.pricing, ...raw?.pricing || {} },
+    payment: {
+      ...DEFAULT_SETTINGS.payment,
+      ...rawPayment,
+      requirePhotoAdminApproval: rawPayment.requirePhotoAdminApproval !== false,
+      requireBlankPageAdminApproval: rawPayment.requireBlankPageAdminApproval !== false,
+      requireCustomerPhone: Boolean(rawPayment.requireCustomerPhone),
+      cashfree: { ...DEFAULT_SETTINGS.payment.cashfree, ...rawPayment.cashfree || {} },
+      razorpay: { ...DEFAULT_SETTINGS.payment.razorpay, ...rawPayment.razorpay || {} },
+      phonepe: { ...DEFAULT_SETTINGS.payment.phonepe, ...rawPayment.phonepe || {} },
+      paytm: { ...DEFAULT_SETTINGS.payment.paytm, ...rawPayment.paytm || {} }
+    },
+    printers: { ...DEFAULT_SETTINGS.printers, ...raw?.printers || {} },
+    whatsapp: { ...DEFAULT_SETTINGS.whatsapp, ...raw?.whatsapp || {} },
+    formats: { ...DEFAULT_SETTINGS.formats, ...raw?.formats || {} },
+    loyalty: { ...DEFAULT_SETTINGS.loyalty, ...raw?.loyalty || {} },
+    adsense: {
+      ...DEFAULT_SETTINGS.adsense,
+      ...raw?.adsense || {},
+      manualAds: Array.isArray(raw?.adsense?.manualAds) ? raw.adsense.manualAds : []
+    },
+    websiteTheme: sanitizeWebsiteTheme(raw?.websiteTheme, DEFAULT_SETTINGS.websiteTheme),
+    delivery: {
+      enabled: Boolean(rawDelivery.enabled),
+      minPages: Math.max(1, Math.min(5e3, Math.floor(Number(rawDelivery.minPages ?? 100) || 100))),
+      deliveryCharge: Math.max(0, Math.min(5e3, Number(rawDelivery.deliveryCharge ?? 40) || 0)),
+      cashOnDeliveryEnabled: Boolean(rawDelivery.cashOnDeliveryEnabled),
+      shopLocation: latNum !== void 0 && lngNum !== void 0 ? {
+        lat: latNum,
+        lng: lngNum,
+        address: String(rawShopLoc?.address || "").trim().slice(0, 200)
+      } : void 0
+    },
+    serviceAutoFee: {
+      enabled: Boolean(rawServiceAutoFee.enabled),
+      flatFee: Math.max(0, Math.min(1e4, Math.round((Number(rawServiceAutoFee.flatFee ?? 30) || 0) * 100) / 100)),
+      percentFee: Math.max(0, Math.min(100, Math.round((Number(rawServiceAutoFee.percentFee ?? 0) || 0) * 100) / 100)),
+      autoApplyToNewServices: rawServiceAutoFee.autoApplyToNewServices !== false
+    }
+  };
+}
+function maskSettingsForAdmin(settings) {
+  return {
+    ...settings,
+    payment: {
+      ...settings.payment,
+      cashfree: {
+        enabled: settings.payment.cashfree.enabled,
+        appId: settings.payment.cashfree.appId,
+        secretKey: settings.payment.cashfree.secretKey ? SECRET_MASK : "",
+        secretKeyConfigured: Boolean(settings.payment.cashfree.secretKey)
+      },
+      razorpay: {
+        enabled: settings.payment.razorpay.enabled,
+        keyId: settings.payment.razorpay.keyId,
+        keySecret: settings.payment.razorpay.keySecret ? SECRET_MASK : "",
+        keySecretConfigured: Boolean(settings.payment.razorpay.keySecret)
+      },
+      phonepe: {
+        enabled: settings.payment.phonepe.enabled,
+        merchantId: settings.payment.phonepe.merchantId,
+        saltKey: settings.payment.phonepe.saltKey ? SECRET_MASK : "",
+        saltIndex: settings.payment.phonepe.saltIndex || "1",
+        saltKeyConfigured: Boolean(settings.payment.phonepe.saltKey)
+      },
+      paytm: {
+        enabled: settings.payment.paytm.enabled,
+        merchantId: settings.payment.paytm.merchantId,
+        merchantKey: settings.payment.paytm.merchantKey ? SECRET_MASK : "",
+        websiteName: settings.payment.paytm.websiteName || "WEBSTAGING",
+        merchantKeyConfigured: Boolean(settings.payment.paytm.merchantKey)
+      }
+    }
+  };
+}
+function isShopPcAgentOnline(shop) {
+  if (!shop.agentLastSeenAt) return false;
+  const ts = Date.parse(shop.agentLastSeenAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts <= 45e3;
+}
+function maskShopForAdmin(shop) {
+  const { ownerAuth, ...safeShop } = shop;
+  return {
+    ...safeShop,
+    ownerPasswordConfigured: Boolean(ownerAuth?.hash),
+    accessPermissions: getEffectiveShopPermissions(shop),
+    pcAgentOnline: isShopPcAgentOnline(shop),
+    settings: maskSettingsForAdmin(shop.settings)
+  };
+}
+function buildPublicPaymentConfig(settings) {
+  const p = settings.payment;
+  return {
+    upiId: p.upiId,
+    upiPayeeName: p.upiPayeeName,
+    upiQrEnabled: p.upiQrEnabled !== false,
+    autoPrintOnPayment: p.autoPrintOnPayment,
+    requirePhotoAdminApproval: p.requirePhotoAdminApproval !== false,
+    requireBlankPageAdminApproval: p.requireBlankPageAdminApproval !== false,
+    requireCustomerPhone: Boolean(p.requireCustomerPhone),
+    sandboxInstantPayEnabled: p.sandboxInstantPayEnabled,
+    activeGateway: p.activeGateway || "upi_qr",
+    gatewayEnvironment: p.gatewayEnvironment || "sandbox",
+    gateways: {
+      cashfree: {
+        enabled: Boolean(p.cashfree?.enabled)
+      },
+      razorpay: {
+        enabled: Boolean(p.razorpay?.enabled),
+        keyId: p.razorpay?.enabled ? p.razorpay.keyId : void 0
+      },
+      phonepe: {
+        enabled: Boolean(p.phonepe?.enabled)
+      },
+      paytm: {
+        enabled: Boolean(p.paytm?.enabled)
+      }
+    }
+  };
+}
+function resolveSecretUpdate(incoming, current) {
+  if (typeof incoming !== "string") return current;
+  const trimmed = incoming.trim();
+  if (trimmed === SECRET_MASK) return current;
+  return trimmed.slice(0, 200);
+}
+function createDefaultPlatformIntegrations() {
+  return {
+    payments: {
+      stripe: { enabled: false, publishableKey: "", secretKey: "", webhookSecret: "" },
+      paypal: { enabled: false, clientId: "", clientSecret: "", mode: "sandbox" },
+      square: { enabled: false, applicationId: "", accessToken: "", locationId: "" },
+      fraudGuard: {
+        enabled: true,
+        maxSingleOrderAmount: 25e3,
+        blockSuspiciousVelocity: true,
+        autoRefundEnabled: false
+      }
+    },
+    auth: {
+      enableCustomerSso: false,
+      requireAdminMfa: false,
+      googleOAuth: { enabled: false, clientId: "", clientSecret: "" },
+      auth0: { enabled: false, domain: "", clientId: "", clientSecret: "" },
+      okta: { enabled: false, issuerUrl: "", clientId: "", clientSecret: "" },
+      firebaseAuth: { enabled: false, projectId: "", webApiKey: "", authDomain: "" }
+    },
+    messaging: {
+      twilio: { enabled: false, accountSid: "", authToken: "", fromNumber: "", whatsappFromNumber: "" },
+      fcm: { enabled: false, vapidKey: "", serverKeyOrJson: "" },
+      whatsappCloudOverride: { enabled: false, phoneNumberId: "", verifyToken: "", accessToken: "" },
+      smtp: {
+        enabled: false,
+        host: "",
+        port: 587,
+        secure: false,
+        username: "",
+        password: "",
+        fromEmail: "",
+        fromName: "PrintFlow"
+      }
+    },
+    crm: {
+      hubspot: { enabled: false, portalId: "", accessToken: "", syncNewCustomers: true, syncServiceRequests: true },
+      zoho: { enabled: false, region: "in", clientId: "", refreshToken: "", syncNewCustomers: true },
+      salesforce: { enabled: false, instanceUrl: "", clientId: "", accessToken: "" },
+      supportWidget: { provider: "none", widgetIdOrLink: "", autoCreateTickets: false }
+    },
+    maps: {
+      googleMaps: {
+        enabled: true,
+        browserApiKey: "",
+        serverGeocodingKey: "",
+        defaultLat: 26.8467,
+        defaultLng: 80.9462,
+        maxDeliveryRadiusKm: 15,
+        fallbackOnQuotaExceeded: true
+      }
+    },
+    analytics: {
+      ga4Enabled: false,
+      ga4MeasurementId: "",
+      firebaseAppId: "",
+      sentryDsn: "",
+      crashlyticsEnabled: false,
+      crashMonitoringEnabled: true
+    },
+    automation: {
+      zapierWebhookUrl: "",
+      makeWebhookUrl: "",
+      n8nWebhookUrl: "",
+      customWebhookUrl: "",
+      webhookSecret: "",
+      enabledEvents: {
+        job_created: true,
+        payment_paid: true,
+        print_completed: true,
+        service_request_submitted: true,
+        customer_registered: true,
+        crash_reported: false
+      }
+    },
+    extras: {
+      storageBackup: { provider: "none", endpointOrBucket: "", accessKey: "", secretKey: "", autoArchiveDays: 30 },
+      accountingGst: {
+        enabled: false,
+        gstin: "",
+        legalName: "",
+        hsnSacCode: "998912",
+        gstRatePercent: 18,
+        tallyOrZohoSyncUrl: ""
+      },
+      system: {
+        websiteBrandName: "PrintFlow",
+        googleSiteVerification: "",
+        facebookDomainVerification: "",
+        maintenanceMode: false,
+        maintenanceMessage: ""
+      }
+    },
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function mergePlatformIntegrations(raw, preserveFrom) {
+  const def = createDefaultPlatformIntegrations();
+  const prev = preserveFrom || def;
+  const r = raw || {};
+  const cleanStr = (v, max = 240, fallback = "") => typeof v === "string" ? v.trim().slice(0, max) : fallback;
+  const cleanNum = (v, fallback, min, max) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  const cleanBool = (v, fallback) => typeof v === "boolean" ? v : fallback;
+  const rp = r.payments || {};
+  const ra = r.auth || {};
+  const rm = r.messaging || {};
+  const rc = r.crm || {};
+  const rmap = r.maps?.googleMaps || {};
+  const ran = r.analytics || {};
+  const raut = r.automation || {};
+  const rex = r.extras || {};
+  return {
+    payments: {
+      stripe: {
+        enabled: cleanBool(rp.stripe?.enabled, prev.payments.stripe.enabled),
+        publishableKey: cleanStr(rp.stripe?.publishableKey, 200, prev.payments.stripe.publishableKey),
+        secretKey: resolveSecretUpdate(rp.stripe?.secretKey, prev.payments.stripe.secretKey),
+        webhookSecret: resolveSecretUpdate(rp.stripe?.webhookSecret, prev.payments.stripe.webhookSecret)
+      },
+      paypal: {
+        enabled: cleanBool(rp.paypal?.enabled, prev.payments.paypal.enabled),
+        clientId: cleanStr(rp.paypal?.clientId, 200, prev.payments.paypal.clientId),
+        clientSecret: resolveSecretUpdate(rp.paypal?.clientSecret, prev.payments.paypal.clientSecret),
+        mode: rp.paypal?.mode === "live" ? "live" : "sandbox"
+      },
+      square: {
+        enabled: cleanBool(rp.square?.enabled, prev.payments.square.enabled),
+        applicationId: cleanStr(rp.square?.applicationId, 200, prev.payments.square.applicationId),
+        accessToken: resolveSecretUpdate(rp.square?.accessToken, prev.payments.square.accessToken),
+        locationId: cleanStr(rp.square?.locationId, 120, prev.payments.square.locationId)
+      },
+      fraudGuard: {
+        enabled: cleanBool(rp.fraudGuard?.enabled, prev.payments.fraudGuard.enabled),
+        maxSingleOrderAmount: cleanNum(rp.fraudGuard?.maxSingleOrderAmount, prev.payments.fraudGuard.maxSingleOrderAmount, 100, 1e6),
+        blockSuspiciousVelocity: cleanBool(rp.fraudGuard?.blockSuspiciousVelocity, prev.payments.fraudGuard.blockSuspiciousVelocity),
+        autoRefundEnabled: cleanBool(rp.fraudGuard?.autoRefundEnabled, prev.payments.fraudGuard.autoRefundEnabled)
+      }
+    },
+    auth: {
+      enableCustomerSso: cleanBool(ra.enableCustomerSso, prev.auth.enableCustomerSso),
+      requireAdminMfa: cleanBool(ra.requireAdminMfa, prev.auth.requireAdminMfa),
+      googleOAuth: {
+        enabled: cleanBool(ra.googleOAuth?.enabled, prev.auth.googleOAuth.enabled),
+        clientId: cleanStr(ra.googleOAuth?.clientId, 240, prev.auth.googleOAuth.clientId),
+        clientSecret: resolveSecretUpdate(ra.googleOAuth?.clientSecret, prev.auth.googleOAuth.clientSecret)
+      },
+      auth0: {
+        enabled: cleanBool(ra.auth0?.enabled, prev.auth.auth0.enabled),
+        domain: cleanStr(ra.auth0?.domain, 180, prev.auth.auth0.domain),
+        clientId: cleanStr(ra.auth0?.clientId, 200, prev.auth.auth0.clientId),
+        clientSecret: resolveSecretUpdate(ra.auth0?.clientSecret, prev.auth.auth0.clientSecret)
+      },
+      okta: {
+        enabled: cleanBool(ra.okta?.enabled, prev.auth.okta.enabled),
+        issuerUrl: cleanStr(ra.okta?.issuerUrl, 240, prev.auth.okta.issuerUrl),
+        clientId: cleanStr(ra.okta?.clientId, 200, prev.auth.okta.clientId),
+        clientSecret: resolveSecretUpdate(ra.okta?.clientSecret, prev.auth.okta.clientSecret)
+      },
+      firebaseAuth: {
+        enabled: cleanBool(ra.firebaseAuth?.enabled, prev.auth.firebaseAuth.enabled),
+        projectId: cleanStr(ra.firebaseAuth?.projectId, 140, prev.auth.firebaseAuth.projectId),
+        webApiKey: cleanStr(ra.firebaseAuth?.webApiKey, 160, prev.auth.firebaseAuth.webApiKey),
+        authDomain: cleanStr(ra.firebaseAuth?.authDomain, 180, prev.auth.firebaseAuth.authDomain)
+      }
+    },
+    messaging: {
+      twilio: {
+        enabled: cleanBool(rm.twilio?.enabled, prev.messaging.twilio.enabled),
+        accountSid: cleanStr(rm.twilio?.accountSid, 120, prev.messaging.twilio.accountSid),
+        authToken: resolveSecretUpdate(rm.twilio?.authToken, prev.messaging.twilio.authToken),
+        fromNumber: cleanStr(rm.twilio?.fromNumber, 30, prev.messaging.twilio.fromNumber),
+        whatsappFromNumber: cleanStr(rm.twilio?.whatsappFromNumber, 30, prev.messaging.twilio.whatsappFromNumber)
+      },
+      fcm: {
+        enabled: cleanBool(rm.fcm?.enabled, prev.messaging.fcm.enabled),
+        vapidKey: cleanStr(rm.fcm?.vapidKey, 240, prev.messaging.fcm.vapidKey),
+        serverKeyOrJson: resolveSecretUpdate(rm.fcm?.serverKeyOrJson, prev.messaging.fcm.serverKeyOrJson)
+      },
+      whatsappCloudOverride: {
+        enabled: cleanBool(rm.whatsappCloudOverride?.enabled, prev.messaging.whatsappCloudOverride.enabled),
+        phoneNumberId: cleanStr(rm.whatsappCloudOverride?.phoneNumberId, 120, prev.messaging.whatsappCloudOverride.phoneNumberId),
+        verifyToken: resolveSecretUpdate(rm.whatsappCloudOverride?.verifyToken, prev.messaging.whatsappCloudOverride.verifyToken),
+        accessToken: resolveSecretUpdate(rm.whatsappCloudOverride?.accessToken, prev.messaging.whatsappCloudOverride.accessToken)
+      },
+      smtp: {
+        enabled: cleanBool(rm.smtp?.enabled, prev.messaging.smtp.enabled),
+        host: cleanStr(rm.smtp?.host, 180, prev.messaging.smtp.host),
+        port: cleanNum(rm.smtp?.port, prev.messaging.smtp.port, 1, 65535),
+        secure: cleanBool(rm.smtp?.secure, prev.messaging.smtp.secure),
+        username: cleanStr(rm.smtp?.username, 180, prev.messaging.smtp.username),
+        password: resolveSecretUpdate(rm.smtp?.password, prev.messaging.smtp.password),
+        fromEmail: cleanStr(rm.smtp?.fromEmail, 180, prev.messaging.smtp.fromEmail),
+        fromName: cleanStr(rm.smtp?.fromName, 100, prev.messaging.smtp.fromName)
+      }
+    },
+    crm: {
+      hubspot: {
+        enabled: cleanBool(rc.hubspot?.enabled, prev.crm.hubspot.enabled),
+        portalId: cleanStr(rc.hubspot?.portalId, 80, prev.crm.hubspot.portalId),
+        accessToken: resolveSecretUpdate(rc.hubspot?.accessToken, prev.crm.hubspot.accessToken),
+        syncNewCustomers: cleanBool(rc.hubspot?.syncNewCustomers, prev.crm.hubspot.syncNewCustomers),
+        syncServiceRequests: cleanBool(rc.hubspot?.syncServiceRequests, prev.crm.hubspot.syncServiceRequests)
+      },
+      zoho: {
+        enabled: cleanBool(rc.zoho?.enabled, prev.crm.zoho.enabled),
+        region: rc.zoho?.region === "com" || rc.zoho?.region === "eu" ? rc.zoho.region : "in",
+        clientId: cleanStr(rc.zoho?.clientId, 180, prev.crm.zoho.clientId),
+        refreshToken: resolveSecretUpdate(rc.zoho?.refreshToken, prev.crm.zoho.refreshToken),
+        syncNewCustomers: cleanBool(rc.zoho?.syncNewCustomers, prev.crm.zoho.syncNewCustomers)
+      },
+      salesforce: {
+        enabled: cleanBool(rc.salesforce?.enabled, prev.crm.salesforce.enabled),
+        instanceUrl: cleanStr(rc.salesforce?.instanceUrl, 240, prev.crm.salesforce.instanceUrl),
+        clientId: cleanStr(rc.salesforce?.clientId, 200, prev.crm.salesforce.clientId),
+        accessToken: resolveSecretUpdate(rc.salesforce?.accessToken, prev.crm.salesforce.accessToken)
+      },
+      supportWidget: {
+        provider: ["none", "tawk", "crisp", "freshdesk", "whatsapp"].includes(String(rc.supportWidget?.provider)) ? rc.supportWidget?.provider : prev.crm.supportWidget.provider,
+        widgetIdOrLink: cleanStr(rc.supportWidget?.widgetIdOrLink, 240, prev.crm.supportWidget.widgetIdOrLink),
+        autoCreateTickets: cleanBool(rc.supportWidget?.autoCreateTickets, prev.crm.supportWidget.autoCreateTickets)
+      }
+    },
+    maps: {
+      googleMaps: {
+        enabled: cleanBool(rmap.enabled, prev.maps.googleMaps.enabled),
+        browserApiKey: cleanStr(rmap.browserApiKey, 180, prev.maps.googleMaps.browserApiKey),
+        serverGeocodingKey: resolveSecretUpdate(rmap.serverGeocodingKey, prev.maps.googleMaps.serverGeocodingKey),
+        defaultLat: cleanNum(rmap.defaultLat, prev.maps.googleMaps.defaultLat, -90, 90),
+        defaultLng: cleanNum(rmap.defaultLng, prev.maps.googleMaps.defaultLng, -180, 180),
+        maxDeliveryRadiusKm: cleanNum(rmap.maxDeliveryRadiusKm, prev.maps.googleMaps.maxDeliveryRadiusKm, 1, 200),
+        fallbackOnQuotaExceeded: cleanBool(rmap.fallbackOnQuotaExceeded, prev.maps.googleMaps.fallbackOnQuotaExceeded)
+      }
+    },
+    analytics: {
+      ga4Enabled: cleanBool(ran.ga4Enabled, prev.analytics.ga4Enabled),
+      ga4MeasurementId: cleanStr(ran.ga4MeasurementId, 40, prev.analytics.ga4MeasurementId).toUpperCase(),
+      firebaseAppId: cleanStr(ran.firebaseAppId, 160, prev.analytics.firebaseAppId),
+      sentryDsn: cleanStr(ran.sentryDsn, 260, prev.analytics.sentryDsn),
+      crashlyticsEnabled: cleanBool(ran.crashlyticsEnabled, prev.analytics.crashlyticsEnabled),
+      crashMonitoringEnabled: cleanBool(ran.crashMonitoringEnabled, prev.analytics.crashMonitoringEnabled)
+    },
+    automation: {
+      zapierWebhookUrl: cleanStr(raut.zapierWebhookUrl, 300, prev.automation.zapierWebhookUrl),
+      makeWebhookUrl: cleanStr(raut.makeWebhookUrl, 300, prev.automation.makeWebhookUrl),
+      n8nWebhookUrl: cleanStr(raut.n8nWebhookUrl, 300, prev.automation.n8nWebhookUrl),
+      customWebhookUrl: cleanStr(raut.customWebhookUrl, 300, prev.automation.customWebhookUrl),
+      webhookSecret: resolveSecretUpdate(raut.webhookSecret, prev.automation.webhookSecret),
+      enabledEvents: {
+        job_created: cleanBool(raut.enabledEvents?.job_created, prev.automation.enabledEvents.job_created),
+        payment_paid: cleanBool(raut.enabledEvents?.payment_paid, prev.automation.enabledEvents.payment_paid),
+        print_completed: cleanBool(raut.enabledEvents?.print_completed, prev.automation.enabledEvents.print_completed),
+        service_request_submitted: cleanBool(raut.enabledEvents?.service_request_submitted, prev.automation.enabledEvents.service_request_submitted),
+        customer_registered: cleanBool(raut.enabledEvents?.customer_registered, prev.automation.enabledEvents.customer_registered),
+        crash_reported: cleanBool(raut.enabledEvents?.crash_reported, prev.automation.enabledEvents.crash_reported)
+      }
+    },
+    extras: {
+      storageBackup: {
+        provider: ["none", "s3", "r2", "gdrive"].includes(String(rex.storageBackup?.provider)) ? rex.storageBackup?.provider : prev.extras.storageBackup.provider,
+        endpointOrBucket: cleanStr(rex.storageBackup?.endpointOrBucket, 240, prev.extras.storageBackup.endpointOrBucket),
+        accessKey: cleanStr(rex.storageBackup?.accessKey, 180, prev.extras.storageBackup.accessKey),
+        secretKey: resolveSecretUpdate(rex.storageBackup?.secretKey, prev.extras.storageBackup.secretKey),
+        autoArchiveDays: cleanNum(rex.storageBackup?.autoArchiveDays, prev.extras.storageBackup.autoArchiveDays, 1, 3650)
+      },
+      accountingGst: {
+        enabled: cleanBool(rex.accountingGst?.enabled, prev.extras.accountingGst.enabled),
+        gstin: cleanStr(rex.accountingGst?.gstin, 20, prev.extras.accountingGst.gstin).toUpperCase(),
+        legalName: cleanStr(rex.accountingGst?.legalName, 140, prev.extras.accountingGst.legalName),
+        hsnSacCode: cleanStr(rex.accountingGst?.hsnSacCode, 20, prev.extras.accountingGst.hsnSacCode) || "998912",
+        gstRatePercent: cleanNum(rex.accountingGst?.gstRatePercent, prev.extras.accountingGst.gstRatePercent, 0, 28),
+        tallyOrZohoSyncUrl: cleanStr(rex.accountingGst?.tallyOrZohoSyncUrl, 300, prev.extras.accountingGst.tallyOrZohoSyncUrl)
+      },
+      system: {
+        websiteBrandName: cleanStr(rex.system?.websiteBrandName, 80, prev.extras.system.websiteBrandName || "PrintFlow") || "PrintFlow",
+        googleSiteVerification: cleanStr(rex.system?.googleSiteVerification, 140, prev.extras.system.googleSiteVerification),
+        facebookDomainVerification: cleanStr(rex.system?.facebookDomainVerification, 140, prev.extras.system.facebookDomainVerification),
+        maintenanceMode: cleanBool(rex.system?.maintenanceMode, prev.extras.system.maintenanceMode),
+        maintenanceMessage: cleanStr(rex.system?.maintenanceMessage, 280, prev.extras.system.maintenanceMessage)
+      }
+    },
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function maskPlatformIntegrationsForAdmin(cfg) {
+  return {
+    ...cfg,
+    payments: {
+      ...cfg.payments,
+      stripe: {
+        ...cfg.payments.stripe,
+        secretKey: cfg.payments.stripe.secretKey ? SECRET_MASK : "",
+        secretKeyConfigured: Boolean(cfg.payments.stripe.secretKey),
+        webhookSecret: cfg.payments.stripe.webhookSecret ? SECRET_MASK : "",
+        webhookSecretConfigured: Boolean(cfg.payments.stripe.webhookSecret)
+      },
+      paypal: {
+        ...cfg.payments.paypal,
+        clientSecret: cfg.payments.paypal.clientSecret ? SECRET_MASK : "",
+        clientSecretConfigured: Boolean(cfg.payments.paypal.clientSecret)
+      },
+      square: {
+        ...cfg.payments.square,
+        accessToken: cfg.payments.square.accessToken ? SECRET_MASK : "",
+        accessTokenConfigured: Boolean(cfg.payments.square.accessToken)
+      }
+    },
+    auth: {
+      ...cfg.auth,
+      googleOAuth: {
+        ...cfg.auth.googleOAuth,
+        clientSecret: cfg.auth.googleOAuth.clientSecret ? SECRET_MASK : "",
+        clientSecretConfigured: Boolean(cfg.auth.googleOAuth.clientSecret)
+      },
+      auth0: {
+        ...cfg.auth.auth0,
+        clientSecret: cfg.auth.auth0.clientSecret ? SECRET_MASK : "",
+        clientSecretConfigured: Boolean(cfg.auth.auth0.clientSecret)
+      },
+      okta: {
+        ...cfg.auth.okta,
+        clientSecret: cfg.auth.okta.clientSecret ? SECRET_MASK : "",
+        clientSecretConfigured: Boolean(cfg.auth.okta.clientSecret)
+      }
+    },
+    messaging: {
+      ...cfg.messaging,
+      twilio: {
+        ...cfg.messaging.twilio,
+        authToken: cfg.messaging.twilio.authToken ? SECRET_MASK : "",
+        authTokenConfigured: Boolean(cfg.messaging.twilio.authToken)
+      },
+      fcm: {
+        ...cfg.messaging.fcm,
+        serverKeyOrJson: cfg.messaging.fcm.serverKeyOrJson ? SECRET_MASK : "",
+        serverKeyConfigured: Boolean(cfg.messaging.fcm.serverKeyOrJson)
+      },
+      whatsappCloudOverride: {
+        ...cfg.messaging.whatsappCloudOverride,
+        verifyToken: cfg.messaging.whatsappCloudOverride.verifyToken ? SECRET_MASK : "",
+        verifyTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.verifyToken),
+        accessToken: cfg.messaging.whatsappCloudOverride.accessToken ? SECRET_MASK : "",
+        accessTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.accessToken)
+      },
+      smtp: {
+        ...cfg.messaging.smtp,
+        password: cfg.messaging.smtp.password ? SECRET_MASK : "",
+        passwordConfigured: Boolean(cfg.messaging.smtp.password)
+      }
+    },
+    crm: {
+      ...cfg.crm,
+      hubspot: {
+        ...cfg.crm.hubspot,
+        accessToken: cfg.crm.hubspot.accessToken ? SECRET_MASK : "",
+        accessTokenConfigured: Boolean(cfg.crm.hubspot.accessToken)
+      },
+      zoho: {
+        ...cfg.crm.zoho,
+        refreshToken: cfg.crm.zoho.refreshToken ? SECRET_MASK : "",
+        refreshTokenConfigured: Boolean(cfg.crm.zoho.refreshToken)
+      },
+      salesforce: {
+        ...cfg.crm.salesforce,
+        accessToken: cfg.crm.salesforce.accessToken ? SECRET_MASK : "",
+        accessTokenConfigured: Boolean(cfg.crm.salesforce.accessToken)
+      }
+    },
+    maps: {
+      googleMaps: {
+        ...cfg.maps.googleMaps,
+        serverGeocodingKey: cfg.maps.googleMaps.serverGeocodingKey ? SECRET_MASK : "",
+        serverGeocodingKeyConfigured: Boolean(cfg.maps.googleMaps.serverGeocodingKey)
+      }
+    },
+    automation: {
+      ...cfg.automation,
+      webhookSecret: cfg.automation.webhookSecret ? SECRET_MASK : "",
+      webhookSecretConfigured: Boolean(cfg.automation.webhookSecret)
+    },
+    extras: {
+      ...cfg.extras,
+      storageBackup: {
+        ...cfg.extras.storageBackup,
+        secretKey: cfg.extras.storageBackup.secretKey ? SECRET_MASK : "",
+        secretKeyConfigured: Boolean(cfg.extras.storageBackup.secretKey)
+      }
+    }
+  };
+}
+function buildPublicPlatformIntegrations(cfg) {
+  const ga4Clean = /^G-[A-Z0-9]{6,14}$/i.test(cfg.analytics.ga4MeasurementId || "") ? cfg.analytics.ga4MeasurementId : "";
+  return {
+    ga4Enabled: Boolean(cfg.analytics.ga4Enabled && ga4Clean),
+    ga4MeasurementId: ga4Clean,
+    crashMonitoringEnabled: Boolean(cfg.analytics.crashMonitoringEnabled),
+    mapsBrowserKey: cfg.maps.googleMaps.enabled ? cfg.maps.googleMaps.browserApiKey : "",
+    defaultLat: cfg.maps.googleMaps.defaultLat || 26.8467,
+    defaultLng: cfg.maps.googleMaps.defaultLng || 80.9462,
+    supportWidget: {
+      provider: cfg.crm.supportWidget.provider,
+      widgetIdOrLink: cfg.crm.supportWidget.widgetIdOrLink
+    },
+    websiteBrandName: cfg.extras.system.websiteBrandName || "PrintFlow",
+    maintenanceMode: Boolean(cfg.extras.system.maintenanceMode),
+    maintenanceMessage: cfg.extras.system.maintenanceMessage || "",
+    googleSiteVerification: cfg.extras.system.googleSiteVerification || "",
+    facebookDomainVerification: cfg.extras.system.facebookDomainVerification || "",
+    gstEnabled: Boolean(cfg.extras.accountingGst.enabled),
+    gstRatePercent: cfg.extras.accountingGst.gstRatePercent || 18,
+    gstin: cfg.extras.accountingGst.gstin || "",
+    authProviders: {
+      customerSso: Boolean(cfg.auth.enableCustomerSso),
+      googleEnabled: Boolean(cfg.auth.googleOAuth.enabled && cfg.auth.googleOAuth.clientId),
+      auth0Enabled: Boolean(cfg.auth.auth0.enabled && cfg.auth.auth0.domain && cfg.auth.auth0.clientId),
+      oktaEnabled: Boolean(cfg.auth.okta.enabled && cfg.auth.okta.issuerUrl && cfg.auth.okta.clientId),
+      firebaseEnabled: Boolean(cfg.auth.firebaseAuth.enabled && cfg.auth.firebaseAuth.projectId)
+    }
+  };
+}
+function isSafeExternalHttpUrl(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host === "0.0.0.0" || host === "::1" || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal" || host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function sendSignedWebhookPost(target, url, eventName, payload, secret) {
+  const id = crypto.randomUUID();
+  const timestamp = (/* @__PURE__ */ new Date()).toISOString();
+  const safePreview = url.replace(/([?&](token|key|secret)=)[^&]+/gi, "$1****").slice(0, 90);
+  if (!isSafeExternalHttpUrl(url)) {
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: false,
+      statusCode: 0,
+      message: "Blocked unsafe or invalid external URL (must be public https/http).",
+      timestamp
+    };
+  }
+  const bodyStr = JSON.stringify({
+    event: eventName,
+    app: "PrintFlow",
+    timestamp,
+    data: payload
+  });
+  const headers = {
+    "Content-Type": "application/json",
+    "X-PrintFlow-Event": eventName
+  };
+  if (secret) {
+    const sig = crypto.createHmac("sha256", secret).update(bodyStr).digest("hex");
+    headers["X-PrintFlow-Signature"] = `sha256=${sig}`;
+  }
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers,
+      body: bodyStr,
+      signal: AbortSignal.timeout(7e3)
+    });
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: resp.ok,
+      statusCode: resp.status,
+      message: resp.ok ? `HTTP ${resp.status} Delivered` : `HTTP ${resp.status} Failed`,
+      timestamp
+    };
+  } catch (err) {
+    return {
+      id,
+      event: eventName,
+      target,
+      urlPreview: safePreview,
+      ok: false,
+      statusCode: 0,
+      message: err instanceof Error ? err.message.slice(0, 140) : "Network dispatch failed",
+      timestamp
+    };
+  }
+}
+function appendWebhookLog(log) {
+  store.webhookLogs.unshift(log);
+  if (store.webhookLogs.length > 50) {
+    store.webhookLogs = store.webhookLogs.slice(0, 50);
+  }
+}
+async function dispatchAutomationWebhooks(eventName, payload, targetFilter) {
+  if (!store?.platformIntegrations) return [];
+  const cfg = store.platformIntegrations;
+  if (eventName !== "test_ping" && !cfg.automation.enabledEvents[eventName]) {
+    return [];
+  }
+  const targets = [
+    { name: "zapier", url: cfg.automation.zapierWebhookUrl },
+    { name: "make", url: cfg.automation.makeWebhookUrl },
+    { name: "n8n", url: cfg.automation.n8nWebhookUrl },
+    { name: "custom", url: cfg.automation.customWebhookUrl }
+  ].filter((t) => Boolean(t.url && (!targetFilter || targetFilter === t.name)));
+  const results = [];
+  for (const tgt of targets) {
+    const resLog = await sendSignedWebhookPost(
+      tgt.name,
+      tgt.url,
+      eventName,
+      payload,
+      cfg.automation.webhookSecret
+    );
+    appendWebhookLog(resLog);
+    results.push(resLog);
+  }
+  if (eventName === "customer_registered" && cfg.crm.hubspot.enabled && cfg.crm.hubspot.syncNewCustomers && cfg.crm.hubspot.accessToken || targetFilter === "hubspot" && cfg.crm.hubspot.accessToken) {
+    const hsId = crypto.randomUUID();
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      const hsResp = await fetch("https://api.hubapi.com/crm/v3/objects/contacts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.crm.hubspot.accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          properties: {
+            firstname: String(payload.customerName || payload.name || "PrintFlow Customer"),
+            phone: String(payload.customerPhone || payload.phone || ""),
+            lifecyclestage: "lead"
+          }
+        }),
+        signal: AbortSignal.timeout(7e3)
+      });
+      const log = {
+        id: hsId,
+        event: eventName,
+        target: "hubspot",
+        urlPreview: "api.hubapi.com/crm/v3/objects/contacts",
+        ok: hsResp.ok || hsResp.status === 409,
+        statusCode: hsResp.status,
+        message: hsResp.ok ? "HubSpot Contact Synced" : hsResp.status === 409 ? "HubSpot Contact Already Exists" : `HubSpot HTTP ${hsResp.status}`,
+        timestamp: ts
+      };
+      appendWebhookLog(log);
+      results.push(log);
+    } catch (err) {
+      const log = {
+        id: hsId,
+        event: eventName,
+        target: "hubspot",
+        urlPreview: "api.hubapi.com/crm/v3/objects/contacts",
+        ok: false,
+        statusCode: 0,
+        message: err instanceof Error ? err.message.slice(0, 140) : "HubSpot network error",
+        timestamp: ts
+      };
+      appendWebhookLog(log);
+      results.push(log);
+    }
+  }
+  if ((eventName === "payment_paid" && cfg.extras.accountingGst.enabled || targetFilter === "tally") && cfg.extras.accountingGst.tallyOrZohoSyncUrl) {
+    const accLog = await sendSignedWebhookPost(
+      "accounting_gst",
+      cfg.extras.accountingGst.tallyOrZohoSyncUrl,
+      eventName,
+      {
+        ...payload,
+        gstin: cfg.extras.accountingGst.gstin,
+        hsnSacCode: cfg.extras.accountingGst.hsnSacCode,
+        gstRatePercent: cfg.extras.accountingGst.gstRatePercent
+      },
+      cfg.automation.webhookSecret
+    );
+    appendWebhookLog(accLog);
+    results.push(accLog);
+  }
+  if (results.length > 0) {
+    saveStore(store);
+  }
+  return results;
+}
+function createDefaultShop(overrides) {
+  return {
+    id: "shop-main",
+    slug: "main",
+    active: true,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+    agentKey: crypto.randomBytes(24).toString("hex"),
+    accessPermissions: { ...DEFAULT_SHOP_ACCESS_PERMISSIONS },
+    settings: mergeSettings(overrides)
+  };
+}
+function slugify(input) {
+  const cleaned = input.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+  return cleaned || `shop-${crypto.randomInt(100, 999)}`;
+}
+function normalizeParsedStore(parsed) {
+  if (!parsed) return null;
+  try {
+    let shops = [];
+    if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
+      shops = parsed.shops.map((s) => ({
+        id: s.id || crypto.randomUUID(),
+        slug: s.slug || slugify(s.settings?.shopName || "branch"),
+        active: s.active !== false,
+        createdAt: s.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        agentKey: s.agentKey || crypto.randomBytes(24).toString("hex"),
+        ownerAuth: s.ownerAuth && s.ownerAuth.hash ? s.ownerAuth : null,
+        accessPermissions: sanitizeShopAccessPermissions(s.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS),
+        settings: mergeSettings(s.settings),
+        reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : void 0,
+        registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : void 0,
+        printersSyncedAt: typeof s.printersSyncedAt === "string" ? s.printersSyncedAt : void 0,
+        agentLastSeenAt: typeof s.agentLastSeenAt === "string" ? s.agentLastSeenAt : void 0,
+        agentDeviceName: typeof s.agentDeviceName === "string" ? s.agentDeviceName : void 0
+      }));
+    } else {
+      shops = [createDefaultShop(parsed.settings)];
+    }
+    const defaultShop = shops[0];
+    const jobs = Array.isArray(parsed.jobs) ? parsed.jobs.map((j) => ({
+      ...j,
+      shopId: j.shopId || defaultShop.id,
+      shopName: j.shopName || defaultShop.settings.shopName
+    })) : [];
+    const whatsappLogs = Array.isArray(parsed.whatsappLogs) ? parsed.whatsappLogs.map((l) => ({
+      ...l,
+      shopId: l.shopId || defaultShop.id,
+      shopName: l.shopName || defaultShop.settings.shopName
+    })) : [];
+    const loyaltyAccounts = parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === "object" ? parsed.loyaltyAccounts : {};
+    const customerAccounts = parsed.customerAccounts && typeof parsed.customerAccounts === "object" ? parsed.customerAccounts : {};
+    const rawPlat = parsed.platformSettings;
+    const platformSettings = {
+      adminCommissionUpiId: String(rawPlat?.adminCommissionUpiId || "").trim().slice(0, 80),
+      adminCommissionPayeeName: String(rawPlat?.adminCommissionPayeeName || "PrintFlow Main Admin").trim().slice(0, 80) || "PrintFlow Main Admin",
+      commissionNote: String(
+        rawPlat?.commissionNote || "Pay pending admin commission via UPI QR & submit UTR for verification."
+      ).trim().slice(0, 240)
+    };
+    const commissionPayouts = Array.isArray(
+      parsed.commissionPayouts
+    ) ? parsed.commissionPayouts : [];
+    const rawExtended = parsed;
+    const batches = Array.isArray(rawExtended.batches) ? rawExtended.batches : [];
+    const services = Array.isArray(rawExtended.services) ? rawExtended.services : shops.flatMap((s) => createDefaultDigitalServicesForShop(s.id));
+    const posts = Array.isArray(rawExtended.posts) ? rawExtended.posts : [];
+    const serviceRequests = Array.isArray(rawExtended.serviceRequests) ? rawExtended.serviceRequests : [];
+    const announcements = Array.isArray(rawExtended.announcements) ? rawExtended.announcements : [];
+    const platformIntegrations = mergePlatformIntegrations(rawExtended.platformIntegrations || null);
+    const crashLogs = Array.isArray(rawExtended.crashLogs) ? rawExtended.crashLogs.slice(0, 50) : [];
+    const webhookLogs = Array.isArray(rawExtended.webhookLogs) ? rawExtended.webhookLogs.slice(0, 50) : [];
+    const rawAutoTemplates = Array.isArray(
+      rawExtended.formAutomationTemplates
+    ) ? rawExtended.formAutomationTemplates : createDefaultFormAutomationTemplates();
+    const formAutomationTemplates = upgradeFormAutomationTemplatesList(
+      rawAutoTemplates,
+      true
+    ).templates;
+    const formAutomationRuns = Array.isArray(rawExtended.formAutomationRuns) ? rawExtended.formAutomationRuns.slice(0, 40) : [];
+    const installedAutomationBrowsers = sanitizeInstalledBrowsers(
+      rawExtended.installedAutomationBrowsers
+    );
+    const automationBrowserPreference = sanitizeBrowserPreference(
+      rawExtended.automationBrowserPreference
+    );
+    const chatMessages = Array.isArray(rawExtended.chatMessages) ? rawExtended.chatMessages.slice(-1e3) : [];
+    const callSignals = Array.isArray(rawExtended.callSignals) ? rawExtended.callSignals.slice(-200) : [];
+    const voiceCallSettings = {
+      enabled: rawExtended.voiceCallSettings?.enabled !== false,
+      ...typeof rawExtended.voiceCallSettings?.updatedAt === "string" ? { updatedAt: rawExtended.voiceCallSettings.updatedAt } : {}
+    };
+    const processedMutationIds = Array.isArray(rawExtended.processedMutationIds) ? rawExtended.processedMutationIds.slice(-300) : [];
+    return {
+      shops,
+      jobs,
+      batches,
+      services,
+      posts,
+      serviceRequests,
+      announcements,
+      whatsappLogs,
+      loyaltyAccounts,
+      customerAccounts,
+      adminAuth: parsed.adminAuth || null,
+      platformSettings,
+      commissionPayouts,
+      platformIntegrations,
+      crashLogs,
+      webhookLogs,
+      formAutomationTemplates,
+      formAutomationRuns,
+      installedAutomationBrowsers,
+      automationBrowserPreference,
+      chatMessages,
+      callSignals,
+      voiceCallSettings,
+      processedMutationIds
+    };
+  } catch (err) {
+    console.error("Failed to normalize loaded store:", err);
+    return null;
+  }
+}
+function loadStore() {
+  const tryParseStoreFile = (filePath) => {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw.trim()) return null;
+    return JSON.parse(raw);
+  };
+  let parsed = null;
+  try {
+    parsed = tryParseStoreFile(STORE_PATH);
+  } catch (err) {
+    console.error("Failed to parse store.json, trying store.backup.json:", err);
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        fs.copyFileSync(STORE_PATH, path.resolve(DATA_DIR, `store.corrupt.${Date.now()}.json`));
+      }
+      parsed = tryParseStoreFile(STORE_BACKUP_PATH);
+    } catch (backupErr) {
+      console.error("Backup store recovery also failed:", backupErr);
+    }
+  }
+  const migrated = normalizeParsedStore(parsed);
+  if (migrated) {
+    saveStore(migrated);
+    return migrated;
+  }
+  const defaultShop = createDefaultShop();
+  const initial = {
+    shops: [defaultShop],
+    jobs: [],
+    batches: [],
+    services: createDefaultDigitalServicesForShop(defaultShop.id),
+    posts: [],
+    serviceRequests: [],
+    announcements: [],
+    whatsappLogs: [],
+    loyaltyAccounts: {},
+    customerAccounts: {},
+    adminAuth: null,
+    platformSettings: {
+      adminCommissionUpiId: "",
+      adminCommissionPayeeName: "PrintFlow Main Admin",
+      commissionNote: "Pay pending admin commission via UPI QR & submit UTR for verification."
+    },
+    commissionPayouts: [],
+    platformIntegrations: createDefaultPlatformIntegrations(),
+    crashLogs: [],
+    webhookLogs: [],
+    formAutomationTemplates: createDefaultFormAutomationTemplates(),
+    formAutomationRuns: [],
+    installedAutomationBrowsers: [],
+    automationBrowserPreference: { mode: "auto" },
+    chatMessages: [],
+    callSignals: [],
+    voiceCallSettings: { enabled: true, updatedAt: (/* @__PURE__ */ new Date()).toISOString() },
+    processedMutationIds: []
+  };
+  saveStore(initial);
+  return initial;
+}
+function isWritableDir(dirPath) {
+  try {
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function parsePhpArrayConfigBasic(phpCode) {
+  try {
+    const out = {};
+    const strMatches = phpCode.matchAll(/'([a-zA-Z0-9_]+)'\s*=>\s*'((?:\\'|[^'])*)'/g);
+    for (const m of strMatches) {
+      out[m[1]] = m[2].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+    }
+    const numMatches = phpCode.matchAll(/'([a-zA-Z0-9_]+)'\s*=>\s*(\d+)/g);
+    for (const m of numMatches) {
+      out[m[1]] = Number(m[2]);
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+function loadDatabaseConfigNode() {
+  const parentDir = path.resolve(ROOT_DIR, "..");
+  const cfg = {
+    driver: "local",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "",
+    username: "",
+    password: "",
+    source: "default_local",
+    parentPersistentSupported: isWritableDir(parentDir)
+  };
+  const candidates = [
+    { type: "json", filePath: path.join(parentDir, ".printflow-db-config.json"), source: "parent_external" },
+    { type: "php", filePath: path.join(parentDir, ".printflow-db-config.php"), source: "parent_external" },
+    { type: "json", filePath: path.join(DATA_DIR, ".db-config.json"), source: "data_dir" },
+    { type: "php", filePath: path.join(ROOT_DIR, "config", "app.php"), source: "local_config" }
+  ];
+  for (const cand of candidates) {
+    try {
+      if (!fs.existsSync(cand.filePath)) continue;
+      const raw = fs.readFileSync(cand.filePath, "utf8");
+      const parsed = cand.type === "json" ? JSON.parse(raw) : parsePhpArrayConfigBasic(raw);
+      if (!parsed || typeof parsed !== "object") continue;
+      const drv = String(parsed.db_driver ?? parsed.driver ?? "").trim().toLowerCase();
+      if (drv === "mysql") {
+        cfg.driver = "mysql";
+        cfg.host = String(parsed.db_host ?? parsed.host ?? "127.0.0.1").trim() || "127.0.0.1";
+        cfg.port = Math.max(1, Math.min(65535, Number(parsed.db_port ?? parsed.port ?? 3306) || 3306));
+        cfg.database = String(parsed.db_name ?? parsed.database ?? "").trim();
+        cfg.username = String(parsed.db_user ?? parsed.username ?? "").trim();
+        cfg.password = String(parsed.db_pass ?? parsed.password ?? "");
+        cfg.source = cand.source;
+        break;
+      }
+      if (drv === "local" || drv === "sqlite") {
+        cfg.driver = "local";
+        cfg.source = cand.source;
+        break;
+      }
+    } catch {
+    }
+  }
+  const envHost = String(process.env.MYSQL_HOST || process.env.DB_HOST || "").trim();
+  const envDb = String(process.env.MYSQL_DATABASE || process.env.DB_DATABASE || process.env.DB_NAME || "").trim();
+  const envUser = String(process.env.MYSQL_USER || process.env.DB_USERNAME || process.env.DB_USER || "").trim();
+  const envPass = process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? "";
+  const envPort = Number(process.env.MYSQL_PORT || process.env.DB_PORT || 3306) || 3306;
+  const envDriver = String(process.env.PRINTFLOW_DB_DRIVER || process.env.DB_DRIVER || "").trim().toLowerCase();
+  if (envHost && envDb && envUser && envDriver !== "local") {
+    cfg.driver = "mysql";
+    cfg.host = envHost;
+    cfg.port = envPort;
+    cfg.database = envDb;
+    cfg.username = envUser;
+    cfg.password = envPass;
+    cfg.source = "env";
+  }
+  return cfg;
+}
+function escapePhpSingleQuote(val) {
+  return val.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+function saveDatabaseConfigFilesNode(cfg) {
+  const savedLocations = [];
+  const payload = {
+    db_driver: cfg.driver === "mysql" ? "mysql" : "local",
+    db_host: cfg.host || "127.0.0.1",
+    db_port: Number(cfg.port) || 3306,
+    db_name: cfg.database || "",
+    db_user: cfg.username || "",
+    db_pass: cfg.password || "",
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const jsonText = JSON.stringify(payload, null, 2);
+  const phpText = `<?php
+return array (
+  'db_driver' => '${escapePhpSingleQuote(payload.db_driver)}',
+  'db_host' => '${escapePhpSingleQuote(payload.db_host)}',
+  'db_port' => ${payload.db_port},
+  'db_name' => '${escapePhpSingleQuote(payload.db_name)}',
+  'db_user' => '${escapePhpSingleQuote(payload.db_user)}',
+  'db_pass' => '${escapePhpSingleQuote(payload.db_pass)}',
+  'updated_at' => '${escapePhpSingleQuote(payload.updated_at)}',
+);
+`;
+  try {
+    const cfgDir = path.resolve(ROOT_DIR, "config");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgHt = path.join(cfgDir, ".htaccess");
+    if (!fs.existsSync(cfgHt)) {
+      fs.writeFileSync(
+        cfgHt,
+        "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n",
+        "utf8"
+      );
+    }
+    fs.writeFileSync(path.join(cfgDir, "app.php"), phpText, { encoding: "utf8", mode: 384 });
+    savedLocations.push("config/app.php");
+  } catch {
+  }
+  try {
+    fs.writeFileSync(path.join(DATA_DIR, ".db-config.json"), jsonText, { encoding: "utf8", mode: 384 });
+    savedLocations.push("data/.db-config.json");
+  } catch {
+  }
+  const parentDir = path.resolve(ROOT_DIR, "..");
+  if (isWritableDir(parentDir)) {
+    try {
+      fs.writeFileSync(path.join(parentDir, ".printflow-db-config.json"), jsonText, { encoding: "utf8", mode: 384 });
+      savedLocations.push("../.printflow-db-config.json");
+    } catch {
+    }
+    try {
+      fs.writeFileSync(path.join(parentDir, ".printflow-db-config.php"), phpText, { encoding: "utf8", mode: 384 });
+      savedLocations.push("../.printflow-db-config.php");
+    } catch {
+    }
+  }
+  return savedLocations;
+}
+async function ensureMysqlSchemaNode(conn) {
+  await conn.query(
+    "CREATE TABLE IF NOT EXISTS printflow_state (state_key VARCHAR(64) PRIMARY KEY, state_json LONGTEXT NOT NULL, updated_at VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  );
+  await conn.query(
+    "CREATE TABLE IF NOT EXISTS printflow_services (id VARCHAR(80) PRIMARY KEY, shop_id VARCHAR(80) NOT NULL, code VARCHAR(48) NOT NULL, slug VARCHAR(96) NOT NULL, title VARCHAR(255) NOT NULL, category VARCHAR(80) NOT NULL, fee_mode VARCHAR(32) NOT NULL, base_fee DECIMAL(10,2) NOT NULL DEFAULT 0, fields_count INT NOT NULL DEFAULT 0, active TINYINT(1) NOT NULL DEFAULT 1, unlisted TINYINT(1) NOT NULL DEFAULT 0, service_json LONGTEXT NOT NULL, updated_at VARCHAR(40) NOT NULL, INDEX idx_pf_svc_shop (shop_id), INDEX idx_pf_svc_slug (slug)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  );
+  await conn.query(
+    "CREATE TABLE IF NOT EXISTS printflow_form_submissions (id VARCHAR(80) PRIMARY KEY, request_code VARCHAR(64) NOT NULL, shop_id VARCHAR(80) NOT NULL, service_id VARCHAR(80) NOT NULL, service_title VARCHAR(255) NOT NULL, customer_name VARCHAR(160) NOT NULL, customer_phone VARCHAR(40) NOT NULL, quoted_amount DECIMAL(10,2) NOT NULL DEFAULT 0, payment_status VARCHAR(32) NOT NULL, status VARCHAR(40) NOT NULL, form_values_json LONGTEXT NOT NULL, attachments_json LONGTEXT NOT NULL, created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL, INDEX idx_pf_sub_shop (shop_id), INDEX idx_pf_sub_svc (service_id), INDEX idx_pf_sub_code (request_code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  );
+}
+async function createMysqlPoolNode(cfg) {
+  const pool = mysql.createPool({
+    host: cfg.host || "127.0.0.1",
+    port: Number(cfg.port) || 3306,
+    database: cfg.database,
+    user: cfg.username,
+    password: cfg.password,
+    charset: "utf8mb4",
+    waitForConnections: true,
+    connectionLimit: 5,
+    connectTimeout: 8e3
+  });
+  await pool.query("SELECT 1");
+  await ensureMysqlSchemaNode(pool);
+  return pool;
+}
+async function syncStoreToMysqlNode(pool, data) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const serialized = JSON.stringify(data);
+  await pool.execute(
+    "INSERT INTO printflow_state (state_key, state_json, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE state_json = VALUES(state_json), updated_at = VALUES(updated_at)",
+    ["main", serialized, now]
+  );
+  const svcIds = /* @__PURE__ */ new Set();
+  for (const sv of data.services || []) {
+    if (!sv?.id) continue;
+    const id = String(sv.id).slice(0, 80);
+    svcIds.add(id);
+    await pool.execute(
+      "INSERT INTO printflow_services (id, shop_id, code, slug, title, category, fee_mode, base_fee, fields_count, active, unlisted, service_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE shop_id=VALUES(shop_id), code=VALUES(code), slug=VALUES(slug), title=VALUES(title), category=VALUES(category), fee_mode=VALUES(fee_mode), base_fee=VALUES(base_fee), fields_count=VALUES(fields_count), active=VALUES(active), unlisted=VALUES(unlisted), service_json=VALUES(service_json), updated_at=VALUES(updated_at)",
+      [
+        id,
+        String(sv.shopId || "").slice(0, 80),
+        String(sv.code || "").slice(0, 48),
+        String(sv.slug || "").slice(0, 96),
+        String(sv.title || "").slice(0, 250),
+        String(sv.category || "General").slice(0, 80),
+        String(sv.pricingMode || "fixed").slice(0, 32),
+        Number(sv.basePrice || 0),
+        Array.isArray(sv.fields) ? sv.fields.length : 0,
+        sv.active !== false ? 1 : 0,
+        sv.unlisted ? 1 : 0,
+        JSON.stringify(sv),
+        String(sv.updatedAt || now).slice(0, 40)
+      ]
+    );
+  }
+  const [svcRows] = await pool.query("SELECT id FROM printflow_services");
+  for (const r of svcRows) {
+    const rid = String(r.id || "");
+    if (rid && !svcIds.has(rid)) {
+      await pool.execute("DELETE FROM printflow_services WHERE id = ?", [rid]);
+    }
+  }
+  const reqIds = /* @__PURE__ */ new Set();
+  for (const sr of data.serviceRequests || []) {
+    if (!sr?.id) continue;
+    const id = String(sr.id).slice(0, 80);
+    reqIds.add(id);
+    await pool.execute(
+      "INSERT INTO printflow_form_submissions (id, request_code, shop_id, service_id, service_title, customer_name, customer_phone, quoted_amount, payment_status, status, form_values_json, attachments_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE request_code=VALUES(request_code), shop_id=VALUES(shop_id), service_id=VALUES(service_id), service_title=VALUES(service_title), customer_name=VALUES(customer_name), customer_phone=VALUES(customer_phone), quoted_amount=VALUES(quoted_amount), payment_status=VALUES(payment_status), status=VALUES(status), form_values_json=VALUES(form_values_json), attachments_json=VALUES(attachments_json), created_at=VALUES(created_at), updated_at=VALUES(updated_at)",
+      [
+        id,
+        String(sr.requestCode || "").slice(0, 64),
+        String(sr.shopId || "").slice(0, 80),
+        String(sr.serviceId || "").slice(0, 80),
+        String(sr.serviceTitle || "").slice(0, 250),
+        String(sr.customerName || "").slice(0, 160),
+        String(sr.customerPhone || "").slice(0, 40),
+        Number(sr.quotedAmount || 0),
+        String(sr.paymentStatus || "unpaid").slice(0, 32),
+        String(sr.status || "submitted").slice(0, 40),
+        JSON.stringify(sr.formValues || {}),
+        JSON.stringify(sr.attachments || []),
+        String(sr.createdAt || now).slice(0, 40),
+        String(sr.updatedAt || now).slice(0, 40)
+      ]
+    );
+  }
+  const [reqRows] = await pool.query("SELECT id FROM printflow_form_submissions");
+  for (const r of reqRows) {
+    const rid = String(r.id || "");
+    if (rid && !reqIds.has(rid)) {
+      await pool.execute("DELETE FROM printflow_form_submissions WHERE id = ?", [rid]);
+    }
+  }
+}
+var activeDbConfig = loadDatabaseConfigNode();
+var mysqlPool = null;
+var mysqlLastError = "";
+var mysqlSyncChain = Promise.resolve();
+function queueMysqlSyncNode(data) {
+  if (!mysqlPool) return Promise.resolve();
+  const poolRef = mysqlPool;
+  const snapshot = structuredClone(data);
+  mysqlSyncChain = mysqlSyncChain.then(() => syncStoreToMysqlNode(poolRef, snapshot)).catch((err) => {
+    mysqlLastError = err instanceof Error ? err.message : "MySQL sync error";
+    console.error("MySQL background sync error:", mysqlLastError);
+  });
+  return mysqlSyncChain;
+}
+async function initMysqlAtStartupNode() {
+  activeDbConfig = loadDatabaseConfigNode();
+  if (activeDbConfig.driver !== "mysql" || !activeDbConfig.database || !activeDbConfig.username) {
+    return;
+  }
+  try {
+    const pool = await createMysqlPoolNode(activeDbConfig);
+    mysqlPool = pool;
+    mysqlLastError = "";
+    const [rows] = await pool.execute(
+      "SELECT state_json FROM printflow_state WHERE state_key = ? LIMIT 1",
+      ["main"]
+    );
+    const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : "";
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson);
+      const hydrated = normalizeParsedStore(parsed);
+      if (hydrated) {
+        Object.assign(store, hydrated);
+        saveStore(store);
+        return;
+      }
+    }
+    await syncStoreToMysqlNode(pool, store);
+  } catch (err) {
+    mysqlLastError = err instanceof Error ? err.message : "MySQL connection error";
+    console.error("MySQL startup connection failed (falling back to local store.json):", mysqlLastError);
+    mysqlPool = null;
+  }
+}
+function saveStore(data) {
+  const serialized = JSON.stringify(data, null, 2);
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, serialized, "utf8");
+  fs.renameSync(tmpPath, STORE_PATH);
+  try {
+    const backupTmp = `${STORE_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(backupTmp, serialized, "utf8");
+    fs.renameSync(backupTmp, STORE_BACKUP_PATH);
+  } catch {
+  }
+  if (mysqlPool) {
+    void queueMysqlSyncNode(data);
+  }
+}
+var store = loadStore();
+function resolveShop(idOrSlug) {
+  const q = (idOrSlug || "").trim().toLowerCase();
+  if (q) {
+    const found = store.shops.find(
+      (s) => s.active && (s.id.toLowerCase() === q || s.slug.toLowerCase() === q)
+    );
+    if (found) return found;
+  }
+  return store.shops.find((s) => s.active) || store.shops[0];
+}
+function getPublicShops() {
+  return store.shops.filter((s) => s.active).map((s) => ({
+    id: s.id,
+    slug: s.slug,
+    shopName: s.settings.shopName,
+    shopAddress: s.settings.shopAddress,
+    upiId: s.settings.payment.upiId,
+    whatsappNumber: s.settings.whatsapp.businessNumber,
+    whatsappEnabled: s.settings.whatsapp.enabled
+  }));
+}
+var sseClients = /* @__PURE__ */ new Set();
+function broadcastEvent(event, payload) {
+  const frame = `event: ${event}
+data: ${JSON.stringify(payload)}
+
+`;
+  for (const res of sseClients) {
+    try {
+      res.write(frame);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+function normalizePhoneKey(phone) {
+  const digits = (phone || "").replace(/\D/g, "");
+  if (digits.length < 6) return "";
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+function computeJobLoyaltyPoints(printablePages, copies, totalAmount, loyaltyCfg) {
+  if (!loyaltyCfg.enabled || loyaltyCfg.earnRate <= 0) return 0;
+  let raw = 0;
+  if (loyaltyCfg.earnMode === "per_page") {
+    raw = printablePages * Math.max(1, copies) * loyaltyCfg.earnRate;
+  } else if (loyaltyCfg.earnMode === "per_job") {
+    raw = loyaltyCfg.earnRate;
+  } else {
+    raw = totalAmount * loyaltyCfg.earnRate;
+  }
+  return Math.max(1, Math.floor(raw));
+}
+function creditLoyaltyAccount(phone, customerName, points, countJob) {
+  const key = normalizePhoneKey(phone);
+  if (!key || points <= 0) return 0;
+  const existing = store.loyaltyAccounts[key];
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (existing) {
+    existing.points += points;
+    existing.totalEarned += points;
+    if (countJob) existing.totalJobsCompleted += 1;
+    if (customerName && customerName !== "Walk-in Customer") {
+      existing.customerName = customerName;
+    }
+    existing.updatedAt = now;
+    return existing.points;
+  }
+  const created = {
+    phone: key,
+    customerName: customerName || "PrintFlow Member",
+    points,
+    totalJobsCompleted: countJob ? 1 : 0,
+    totalEarned: points,
+    updatedAt: now
+  };
+  store.loyaltyAccounts[key] = created;
+  return created.points;
+}
+function awardLoyaltyPointsForJob(job) {
+  if (job.paymentStatus !== "paid" || job.printStatus !== "completed" || job.loyaltyAwarded) {
+    return;
+  }
+  void dispatchAutomationWebhooks("print_completed", {
+    jobId: job.id,
+    code: job.code,
+    shopId: job.shopId,
+    shopName: job.shopName,
+    customerName: job.customerName,
+    customerPhone: maskPhone(job.customerPhone),
+    printablePages: job.printablePages,
+    copies: job.options.copies,
+    totalAmount: job.pricingBreakdown?.totalAmount ?? 0,
+    assignedPrinter: job.assignedPrinter
+  });
+  if (job.paymentMethod === "loyalty_points" || job.paymentMethod === "admin_free" || Number(job.pricingBreakdown?.totalAmount || 0) <= 0) {
+    job.loyaltyPointsEarned = 0;
+    job.loyaltyAwarded = true;
+    return;
+  }
+  const shop = resolveShop(job.shopId);
+  const points = computeJobLoyaltyPoints(
+    job.printablePages,
+    job.options.copies,
+    job.pricingBreakdown.totalAmount,
+    shop.settings.loyalty
+  );
+  job.loyaltyPointsEarned = points;
+  job.loyaltyAwarded = true;
+  if (points > 0) {
+    const key = normalizePhoneKey(job.customerPhone);
+    if (key) {
+      job.loyaltyCustomerBalance = creditLoyaltyAccount(
+        job.customerPhone,
+        job.customerName,
+        points,
+        true
+      );
+    }
+  }
+}
+function applyJobCommission(job, shop) {
+  const method = job.paymentMethod || "";
+  const gross = Number(job.pricingBreakdown?.totalAmount || 0);
+  void dispatchAutomationWebhooks("payment_paid", {
+    jobId: job.id,
+    code: job.code,
+    shopId: job.shopId,
+    shopName: job.shopName,
+    customerName: job.customerName,
+    paymentMethod: method,
+    amount: gross,
+    utrNumber: job.utrNumber || ""
+  });
+  if (method === "admin_free" || method === "loyalty_points" || gross <= 0) {
+    job.commissionPercent = 0;
+    job.commissionAmount = 0;
+    job.shopNetAmount = 0;
+    return;
+  }
+  const pct = Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0));
+  const comm = Math.round(gross * pct / 100 * 100) / 100;
+  const net2 = Math.max(0, Math.round((gross - comm) * 100) / 100);
+  job.commissionPercent = pct;
+  job.commissionAmount = comm;
+  job.shopNetAmount = net2;
+}
+function getJobCommissionMetrics(job) {
+  if (job.paymentStatus !== "paid") {
+    return { grossMoney: 0, commission: 0, shopNet: 0 };
+  }
+  if (job.paymentMethod === "admin_free" || job.paymentMethod === "loyalty_points") {
+    return { grossMoney: 0, commission: 0, shopNet: 0 };
+  }
+  const grossMoney = Math.max(0, Number(job.pricingBreakdown?.totalAmount || 0));
+  const commission = Math.max(0, Math.min(grossMoney, Number(job.commissionAmount || 0)));
+  const shopNet = typeof job.shopNetAmount === "number" ? Math.max(0, Math.round(job.shopNetAmount * 100) / 100) : Math.max(0, Math.round((grossMoney - commission) * 100) / 100);
+  return { grossMoney, commission, shopNet };
+}
+function maskPhone(phone) {
+  const cleaned = phone.trim();
+  if (cleaned.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `${cleaned.slice(0, 3)}\u2022\u2022\u2022\u2022${cleaned.slice(-4)}`;
+}
+function sanitizeJobForPublic(job) {
+  const key = normalizePhoneKey(job.customerPhone);
+  const account = key ? store.loyaltyAccounts[key] : void 0;
+  const {
+    printSubsetFilename: _omitSubset,
+    commissionPercent: _omitCommPct,
+    commissionAmount: _omitCommAmt,
+    shopNetAmount: _omitNetAmt,
+    ...safeJob
+  } = job;
+  const safeDeliveryAddress = job.deliveryAddress ? {
+    ...job.deliveryAddress,
+    phone: job.deliveryAddress.phone ? maskPhone(job.deliveryAddress.phone) : ""
+  } : void 0;
+  return {
+    ...safeJob,
+    customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : "",
+    deliveryAddress: safeDeliveryAddress,
+    loyaltyCustomerBalance: account ? account.points : job.loyaltyCustomerBalance
+  };
+}
+function getEnvPasscode() {
+  return (process.env.ADMIN_PASSCODE || "").trim();
+}
+function hashPasscode(passcode, saltHex) {
+  const salt = saltHex || crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(passcode, salt, 64).toString("hex");
+  return { salt, hash: derived, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+}
+function verifyHashRecord(passcode, record) {
+  if (!record || !record.salt || !record.hash) return false;
+  const candidate = crypto.scryptSync(passcode, record.salt, 64);
+  const stored = Buffer.from(record.hash, "hex");
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+function verifyPasscode(passcode) {
+  const envPass = getEnvPasscode();
+  if (envPass.length > 0) {
+    const a = Buffer.from(passcode);
+    const b = Buffer.from(envPass);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  return verifyHashRecord(passcode, store.adminAuth);
+}
+function signSessionToken(role = "super_admin", shopId = null) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: "admin_console",
+      role,
+      shopId: role === "shop_owner" ? shopId : null,
+      iat: Date.now(),
+      exp: Date.now() + 1e3 * 60 * 60 * 12
+    })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+function verifySessionToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (typeof decoded.exp !== "number" || decoded.exp <= Date.now()) return null;
+    if (decoded.role === "super_admin") {
+      return { role: "super_admin", shopId: null };
+    }
+    if (decoded.role === "shop_owner" && typeof decoded.shopId === "string" && decoded.shopId) {
+      const ownsShop = store.shops.some((s) => s.id === decoded.shopId);
+      if (!ownsShop) return null;
+      return { role: "shop_owner", shopId: decoded.shopId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function extractBearerToken(req) {
+  const authHeader = req.headers.authorization || "";
+  if (authHeader.startsWith("Bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return "";
+}
+function getAdminSession(req) {
+  const cached = req.adminSession;
+  if (cached) return cached;
+  return { role: "super_admin", shopId: null };
+}
+function requireAdmin(req, res, next) {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({ error: "Unauthorized. Admin or Shop Owner sign-in required." });
+    return;
+  }
+  req.adminSession = session;
+  next();
+}
+function requireSuperAdmin(req, res, next) {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({ error: "Unauthorized. Main Admin sign-in required." });
+    return;
+  }
+  if (session.role !== "super_admin") {
+    res.status(403).json({ error: "Forbidden. Only Main Admin has access to this control." });
+    return;
+  }
+  req.adminSession = session;
+  next();
+}
+function requireFormAutomationAccess(req, res, next) {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({ error: "Unauthorized. Admin sign-in required." });
+    return;
+  }
+  if (session.role === "shop_owner") {
+    const shop = resolveShop(session.shopId || "");
+    if (!getEffectiveShopPermissions(shop).formAutomation) {
+      res.status(403).json({ error: "Forbidden. Form Automation access is disabled for your shop by Main Admin." });
+      return;
+    }
+  }
+  req.adminSession = session;
+  next();
+}
+function assertShopOwnerPermission(session, permKey, res, deniedMsg) {
+  if (session.role !== "shop_owner" || !session.shopId) return true;
+  const shop = resolveShop(session.shopId);
+  const perms = getEffectiveShopPermissions(shop);
+  if (!perms[permKey]) {
+    res.status(403).json({
+      error: deniedMsg || `Forbidden. '${permKey}' access has been disabled for your shop by Main Admin.`
+    });
+    return false;
+  }
+  return true;
+}
+function resolveAuthorizedShopScope(session, requestedShopParam, res) {
+  const cleaned = String(requestedShopParam || "").trim();
+  if (session.role === "shop_owner") {
+    if (cleaned && cleaned !== "all") {
+      const matched = store.shops.find((s) => s.id === cleaned || s.slug === cleaned);
+      if (!matched || matched.id !== session.shopId) {
+        res.status(403).json({ error: "Access denied. You can only manage your own shop." });
+        return null;
+      }
+    }
+    return session.shopId;
+  }
+  if (!cleaned || cleaned === "all") return "all";
+  return resolveShop(cleaned).id;
+}
+function linkCustomerPhoneToShop(rawPhone, shopId) {
+  const phoneKey = normalizeTenDigitPhone(rawPhone);
+  if (!phoneKey || !shopId) return;
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return;
+  const list = Array.isArray(acct.shopIds) ? [...acct.shopIds] : [];
+  if (acct.registeredShopId && !list.includes(acct.registeredShopId)) {
+    list.push(acct.registeredShopId);
+  }
+  if (!list.includes(shopId)) {
+    list.push(shopId);
+  }
+  acct.shopIds = list;
+  if (!acct.registeredShopId) {
+    acct.registeredShopId = shopId;
+  }
+}
+function buildCommissionOverview(session) {
+  const visibleShops = session.role === "shop_owner" && session.shopId ? store.shops.filter((s) => s.id === session.shopId) : store.shops;
+  const shopLedgers = visibleShops.map((shop) => {
+    const shopPaidJobs = store.jobs.filter((j) => j.shopId === shop.id && j.paymentStatus === "paid");
+    const grossRevenue = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).grossMoney, 0);
+    const commissionEarned = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).commission, 0);
+    const shopNetAmount = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).shopNet, 0);
+    const shopPayouts = store.commissionPayouts.filter((p) => p.shopId === shop.id);
+    const commissionSettled = shopPayouts.filter((p) => p.status === "verified").reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
+    const pendingCommissionSubmission = shopPayouts.filter((p) => p.status === "pending_verification").reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
+    const pendingDue = Math.max(0, Math.round((commissionEarned - commissionSettled) * 100) / 100);
+    return {
+      shopId: shop.id,
+      shopName: shop.settings.shopName,
+      shopSlug: shop.slug,
+      commissionPercent: Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0)),
+      grossRevenue: Math.round(grossRevenue * 100) / 100,
+      commissionEarned: Math.round(commissionEarned * 100) / 100,
+      commissionSettled: Math.round(commissionSettled * 100) / 100,
+      pendingCommissionSubmission: Math.round(pendingCommissionSubmission * 100) / 100,
+      pendingDue,
+      shopNetAmount: Math.round(shopNetAmount * 100) / 100
+    };
+  });
+  const payouts = session.role === "shop_owner" && session.shopId ? store.commissionPayouts.filter((p) => p.shopId === session.shopId) : store.commissionPayouts;
+  const totals = shopLedgers.reduce(
+    (acc, s) => ({
+      grossRevenue: Math.round((acc.grossRevenue + s.grossRevenue) * 100) / 100,
+      commissionEarned: Math.round((acc.commissionEarned + s.commissionEarned) * 100) / 100,
+      commissionSettled: Math.round((acc.commissionSettled + s.commissionSettled) * 100) / 100,
+      pendingDue: Math.round((acc.pendingDue + s.pendingDue) * 100) / 100
+    }),
+    { grossRevenue: 0, commissionEarned: 0, commissionSettled: 0, pendingDue: 0 }
+  );
+  return {
+    role: session.role,
+    platformSettings: store.platformSettings,
+    shops: shopLedgers,
+    payouts: payouts.slice(0, 100),
+    totals
+  };
+}
+function normalizeTenDigitPhone(rawPhone) {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) return "";
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+function hashCustomerPin(pin) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(pin, salt, 64).toString("hex");
+  return { salt, hash };
+}
+function verifyCustomerPin(pin, acct) {
+  if (!acct.pinSalt || !acct.pinHash) return false;
+  const candidate = crypto.scryptSync(pin, acct.pinSalt, 64);
+  const stored = Buffer.from(acct.pinHash, "hex");
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+function signCustomerToken(phoneKey) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: "customer",
+      phone: phoneKey,
+      iat: Date.now(),
+      exp: Date.now() + 1e3 * 60 * 60 * 24 * 30
+    })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+function verifyCustomerToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (decoded.role === "customer" && typeof decoded.phone === "string" && decoded.phone.length >= 10 && typeof decoded.exp === "number" && decoded.exp > Date.now()) {
+      return decoded.phone;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function sanitizeDeliveryAddress(raw, fallbackPhone = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw;
+  const fullName = String(r.fullName || "").trim().slice(0, 80);
+  const rawPhone = String(r.phone || fallbackPhone || "").trim().slice(0, 20);
+  const phoneKey = normalizeTenDigitPhone(rawPhone);
+  const addressLine1 = String(r.addressLine1 || "").trim().slice(0, 200);
+  const addressLine2 = String(r.addressLine2 || "").trim().slice(0, 160);
+  const landmark = String(r.landmark || "").trim().slice(0, 120);
+  const city = String(r.city || "").trim().slice(0, 80);
+  const pincode = String(r.pincode || "").trim().slice(0, 12);
+  const label = String(r.label || "").trim().slice(0, 40) || "Home";
+  const latRaw = typeof r.lat === "number" ? r.lat : Number(r.lat);
+  const lngRaw = typeof r.lng === "number" ? r.lng : Number(r.lng);
+  const hasCoords = Number.isFinite(latRaw) && Number.isFinite(lngRaw) && Math.abs(latRaw) <= 90 && Math.abs(lngRaw) <= 180;
+  if (fullName.length < 2 || !phoneKey || addressLine1.length < 4 || city.length < 2 || pincode.length < 4) {
+    return null;
+  }
+  return {
+    id: typeof r.id === "string" && r.id.trim() ? r.id.trim().slice(0, 64) : crypto.randomUUID(),
+    label,
+    fullName,
+    phone: phoneKey,
+    addressLine1,
+    ...addressLine2 ? { addressLine2 } : {},
+    ...landmark ? { landmark } : {},
+    city,
+    pincode,
+    ...hasCoords ? { lat: Math.round(latRaw * 1e6) / 1e6, lng: Math.round(lngRaw * 1e6) / 1e6 } : {}
+  };
+}
+function upsertCustomerSavedAddress(phoneKey, addr) {
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return;
+  const list = Array.isArray(acct.savedAddresses) ? [...acct.savedAddresses] : [];
+  const norm = (s) => s.trim().toLowerCase();
+  const idx = list.findIndex(
+    (a) => addr.id && a.id === addr.id || norm(a.addressLine1) === norm(addr.addressLine1) && norm(a.pincode) === norm(addr.pincode)
+  );
+  if (idx >= 0) {
+    list[idx] = addr;
+  } else {
+    list.unshift(addr);
+  }
+  acct.savedAddresses = list.slice(0, 8);
+}
+function sanitizeResumeData(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw;
+  const fullName = String(r.fullName || "").trim().slice(0, 100);
+  if (fullName.length < 1) return null;
+  const validResumeTpls = /* @__PURE__ */ new Set([
+    "classic",
+    "modern",
+    "compact",
+    "executive",
+    "minimal",
+    "creative",
+    "govt_biodata",
+    "tech_grid"
+  ]);
+  const tpl = validResumeTpls.has(r.template) ? r.template : "classic";
+  const accentColor = typeof r.accentColor === "string" && /^#[0-9a-f]{3,8}$/i.test(r.accentColor.trim()) ? r.accentColor.trim() : void 0;
+  const rawPhoto = typeof r.photoDataUrl === "string" && r.photoDataUrl.startsWith("data:image/") && r.photoDataUrl.length <= 75e4 ? r.photoDataUrl : void 0;
+  const education = Array.isArray(r.education) ? r.education.slice(0, 10).map((ed) => {
+    const e = ed && typeof ed === "object" ? ed : {};
+    return {
+      id: typeof e.id === "string" && e.id.trim() ? e.id.trim().slice(0, 48) : crypto.randomUUID(),
+      degree: String(e.degree || "").trim().slice(0, 120),
+      institution: String(e.institution || "").trim().slice(0, 140),
+      year: String(e.year || "").trim().slice(0, 40),
+      ...e.score ? { score: String(e.score).trim().slice(0, 40) } : {}
+    };
+  }) : [];
+  const experience = Array.isArray(r.experience) ? r.experience.slice(0, 12).map((ex) => {
+    const x = ex && typeof ex === "object" ? ex : {};
+    return {
+      id: typeof x.id === "string" && x.id.trim() ? x.id.trim().slice(0, 48) : crypto.randomUUID(),
+      role: String(x.role || "").trim().slice(0, 120),
+      organization: String(x.organization || "").trim().slice(0, 140),
+      duration: String(x.duration || "").trim().slice(0, 60),
+      details: String(x.details || "").trim().slice(0, 800)
+    };
+  }) : [];
+  return {
+    template: tpl,
+    ...accentColor ? { accentColor } : {},
+    fullName,
+    headline: String(r.headline || "").trim().slice(0, 120),
+    email: String(r.email || "").trim().slice(0, 120),
+    phone: String(r.phone || "").trim().slice(0, 30),
+    address: String(r.address || "").trim().slice(0, 220),
+    ...r.linkedinOrWebsite ? { linkedinOrWebsite: String(r.linkedinOrWebsite).trim().slice(0, 160) } : {},
+    ...rawPhoto ? { photoDataUrl: rawPhoto } : {},
+    summary: String(r.summary || "").trim().slice(0, 1200),
+    education,
+    experience,
+    skills: String(r.skills || "").trim().slice(0, 600),
+    languages: String(r.languages || "").trim().slice(0, 300),
+    certifications: String(r.certifications || "").trim().slice(0, 600),
+    ...r.declaration ? { declaration: String(r.declaration).trim().slice(0, 500) } : {}
+  };
+}
+function buildCustomerAuthPayload(phoneKey) {
+  const acct = store.customerAccounts[phoneKey];
+  if (!acct) return null;
+  const loy = store.loyaltyAccounts[phoneKey];
+  const recentJobs = store.jobs.filter((j) => normalizePhoneKey(j.customerPhone) === phoneKey).slice(0, 15).map(sanitizeJobForPublic);
+  const serviceRequests = store.serviceRequests.filter((r) => normalizeTenDigitPhone(r.customerPhone) === phoneKey).slice(0, 40);
+  return {
+    customer: {
+      phone: acct.phone,
+      name: acct.name,
+      loyaltyPoints: loy?.points || 0,
+      totalJobsCompleted: loy?.totalJobsCompleted || 0,
+      savedAddresses: Array.isArray(acct.savedAddresses) ? acct.savedAddresses : [],
+      resumes: Array.isArray(acct.resumes) ? acct.resumes : [],
+      serviceRequests,
+      createdAt: acct.createdAt
+    },
+    recentJobs
+  };
+}
+function verifyShopAgentKey(req) {
+  const providedKey = String(req.headers["x-agent-key"] || req.query.agentKey || "").trim();
+  if (!providedKey) return null;
+  const a = Buffer.from(providedKey);
+  for (const shop of store.shops) {
+    const b = Buffer.from(shop.agentKey);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return shop;
+    }
+  }
+  return null;
+}
+function normalizePageRangeKey(pageRange) {
+  const trimmed = String(pageRange || "").trim().toLowerCase().replace(/\s+/g, "");
+  return trimmed === "" ? "all" : trimmed;
+}
+function parsePageRangeNumbers(pageRange, detectedPages) {
+  const total = Math.max(0, Math.floor(detectedPages || 0));
+  const trimmed = String(pageRange || "").trim().toLowerCase();
+  if (!trimmed || trimmed === "all" || total <= 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  const selected = /* @__PURE__ */ new Set();
+  const parts = trimmed.split(",");
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg) continue;
+    if (seg.includes("-")) {
+      const [startStr, endStr] = seg.split("-", 2);
+      const startRaw = Number.parseInt(startStr.trim(), 10);
+      const endRaw = Number.parseInt(endStr.trim(), 10);
+      const start = Math.max(1, Number.isFinite(startRaw) ? startRaw : 1);
+      const end = Math.min(total, Number.isFinite(endRaw) ? endRaw : total);
+      for (let i = start; i <= end; i++) selected.add(i);
+    } else {
+      const p = Number.parseInt(seg, 10);
+      if (Number.isFinite(p) && p >= 1 && p <= total) selected.add(p);
+    }
+  }
+  if (selected.size === 0) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  return Array.from(selected).sort((a, b) => a - b);
+}
+function parsePageRangeCount(pageRange, detectedPages) {
+  return parsePageRangeNumbers(pageRange, detectedPages).length;
+}
+function isCustomPdfPageRange(job) {
+  if ((job.fileExtension || "").toLowerCase() !== ".pdf") return false;
+  if ((job.detectedPages || 1) <= 1) return false;
+  const selected = parsePageRangeNumbers(job.options?.pageRange || "all", job.detectedPages);
+  return selected.length > 0 && selected.length < job.detectedPages;
+}
+function unlinkPrintSubsetFile(job) {
+  if (job.printSubsetFilename) {
+    try {
+      const p = resolveUploadPath(job.printSubsetFilename);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+    }
+  }
+  delete job.printSubsetFilename;
+  delete job.printSubsetPageRange;
+}
+async function ensurePdfSubsetForJob(job) {
+  const originalPath = resolveUploadPath(job.storedFilename);
+  if (!isCustomPdfPageRange(job)) {
+    if (job.printSubsetFilename) {
+      unlinkPrintSubsetFile(job);
+      saveStore(store);
+    }
+    return { filePath: originalPath, sliced: false };
+  }
+  const targetKey = normalizePageRangeKey(job.options.pageRange);
+  if (job.printSubsetFilename && job.printSubsetPageRange === targetKey) {
+    try {
+      const cachedPath = resolveUploadPath(job.printSubsetFilename);
+      if (fs.existsSync(cachedPath)) {
+        return { filePath: cachedPath, sliced: true };
+      }
+    } catch {
+    }
+  }
+  try {
+    if (!fs.existsSync(originalPath)) {
+      return { filePath: originalPath, sliced: false };
+    }
+    const origBytes = fs.readFileSync(originalPath);
+    const srcDoc = await PDFDocument.load(origBytes, { ignoreEncryption: true });
+    const actualPages = srcDoc.getPageCount() || job.detectedPages;
+    const selectedPages = parsePageRangeNumbers(job.options.pageRange, actualPages);
+    if (selectedPages.length === 0 || selectedPages.length >= actualPages) {
+      unlinkPrintSubsetFile(job);
+      saveStore(store);
+      return { filePath: originalPath, sliced: false };
+    }
+    const outDoc = await PDFDocument.create();
+    const copied = await outDoc.copyPages(
+      srcDoc,
+      selectedPages.map((p) => p - 1)
+    );
+    copied.forEach((p) => outDoc.addPage(p));
+    const outBytes = await outDoc.save();
+    const outBuf = Buffer.from(outBytes);
+    unlinkPrintSubsetFile(job);
+    const subsetFilename = `${crypto.randomUUID()}.pdf`;
+    const subsetPath = resolveUploadPath(subsetFilename);
+    fs.writeFileSync(subsetPath, outBuf);
+    job.printSubsetFilename = subsetFilename;
+    job.printSubsetPageRange = targetKey;
+    saveStore(store);
+    return { filePath: subsetPath, buffer: outBuf, sliced: true };
+  } catch (err) {
+    console.warn(`PDF subset slice skipped for ${job.code}:`, err);
+    return { filePath: originalPath, sliced: false };
+  }
+}
+function normalizePaperType(raw) {
+  if (raw === "gsm_80" || raw === "gsm_100" || raw === "glossy") return raw;
+  return "normal";
+}
+function getPaperExtraRate(paperType, pricing) {
+  if (paperType === "gsm_80") return Math.max(0, Number(pricing.paper80GsmExtra ?? 1) || 0);
+  if (paperType === "gsm_100") return Math.max(0, Number(pricing.paper100GsmExtra ?? 3) || 0);
+  if (paperType === "glossy") return Math.max(0, Number(pricing.paperGlossyExtra ?? 15) || 0);
+  return 0;
+}
+function resolvePrinterProfile(options, mimeType, fileExtension) {
+  const ext = (fileExtension || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
+  const paperType = normalizePaperType(options.paperType);
+  const isHighPhoto = paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
+  if (isHighPhoto) return "high_photo_glossy";
+  if (options.colorMode === "color") return "standard_color";
+  return "standard_bw";
+}
+function isPhotoPrintApprovalNeeded(options, settings, mimeType, fileExtension) {
+  if (settings.payment?.requirePhotoAdminApproval === false) return false;
+  const ext = (fileExtension || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
+  const paperType = normalizePaperType(options.paperType);
+  return paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
+}
+function computePricing(printablePages, options, settings, fulfillmentMode = "pickup") {
+  const { pricing } = settings;
+  const copies = Math.max(1, Math.min(200, Math.floor(options.copies || 1)));
+  const paperType = normalizePaperType(options.paperType);
+  const paperExtraRate = getPaperExtraRate(paperType, pricing);
+  const physicalSheets = options.sides === "double" ? Math.ceil(printablePages * copies / 2) : printablePages * copies;
+  const paperSurcharge = Math.round(physicalSheets * paperExtraRate * 100) / 100;
+  const deliveryCharge = fulfillmentMode === "delivery" && settings.delivery?.enabled ? Math.max(0, Math.round(Number(settings.delivery.deliveryCharge || 0) * 100) / 100) : 0;
+  const rawPhotoCount = Math.max(0, Math.min(500, Math.floor(Number(options.photoCount || 0) || 0)));
+  if (options.isPhotoSheet && rawPhotoCount > 0) {
+    const photoUnitRate = Math.max(0.5, Number(pricing.photoPerUnitRate ?? 5) || 5);
+    const totalPhotos = rawPhotoCount * copies;
+    const photoCharge = Math.round(totalPhotos * photoUnitRate * 100) / 100;
+    const subtotal2 = Math.round((photoCharge + paperSurcharge) * 100) / 100;
+    const printTotal2 = Math.max(pricing.minOrderAmount, subtotal2);
+    const totalAmount2 = Math.round((printTotal2 + deliveryCharge) * 100) / 100;
+    return {
+      unitRate: photoUnitRate,
+      multiplier: 1,
+      duplexDiscount: 0,
+      paperType,
+      paperExtraRate,
+      paperSurcharge,
+      photoCount: totalPhotos,
+      photoUnitRate,
+      photoCharge,
+      ...deliveryCharge > 0 ? { deliveryCharge } : {},
+      subtotal: subtotal2,
+      totalAmount: totalAmount2,
+      currency: "INR"
+    };
+  }
+  let unitRate = options.colorMode === "color" ? pricing.colorPerPage : pricing.bwPerPage;
+  let multiplier = 1;
+  if (options.paperSize === "Photo_4x6") {
+    unitRate = pricing.photo4x6Rate;
+  } else if (options.paperSize === "A3") {
+    multiplier = pricing.a3Multiplier;
+  } else if (options.paperSize === "Legal") {
+    multiplier = 1.25;
+  }
+  const rawPerSheet = unitRate * multiplier;
+  const duplexDiscountRate = options.sides === "double" && printablePages * copies >= 2 ? pricing.duplexDiscountPercent / 100 : 0;
+  const baseSubtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
+  const discountAmount = Math.round(baseSubtotal * duplexDiscountRate * 100) / 100;
+  const afterDiscount = Math.max(0, baseSubtotal - discountAmount);
+  const subtotal = Math.round((baseSubtotal + paperSurcharge) * 100) / 100;
+  const printTotal = Math.max(
+    pricing.minOrderAmount,
+    Math.round((afterDiscount + paperSurcharge) * 100) / 100
+  );
+  const totalAmount = Math.round((printTotal + deliveryCharge) * 100) / 100;
+  return {
+    unitRate,
+    multiplier,
+    duplexDiscount: discountAmount,
+    paperType,
+    paperExtraRate,
+    paperSurcharge,
+    ...deliveryCharge > 0 ? { deliveryCharge } : {},
+    subtotal,
+    totalAmount,
+    currency: "INR"
+  };
+}
+function canDispatchOrPrintJob(job) {
+  if (job.photoApprovalStatus === "pending_approval" || job.photoApprovalStatus === "rejected") {
+    return false;
+  }
+  if (job.blankApprovalStatus === "pending_approval" || job.blankApprovalStatus === "rejected") {
+    return false;
+  }
+  return job.paymentStatus === "paid" || job.paymentMethod === "cod";
+}
+function ensureDeliveryOrderInitialized(job, shop, note) {
+  if (job.fulfillmentMode !== "delivery") return;
+  if (!job.shopLocation && shop.settings.delivery?.shopLocation) {
+    job.shopLocation = shop.settings.delivery.shopLocation;
+  }
+  if (!job.deliveryStatus) {
+    job.deliveryStatus = "pending";
+  }
+  if (!Array.isArray(job.deliveryHistory) || job.deliveryHistory.length === 0) {
+    job.deliveryHistory = [
+      {
+        status: job.deliveryStatus,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        note
+      }
+    ];
+  }
+}
+function markDeliveryPrintedIfApplicable(job, note = "Document printed & ready for packing") {
+  if (job.fulfillmentMode !== "delivery") return;
+  if (!job.deliveryStatus || job.deliveryStatus === "pending") {
+    job.deliveryStatus = "printed";
+    const hist = Array.isArray(job.deliveryHistory) ? [...job.deliveryHistory] : [];
+    hist.push({
+      status: "printed",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      note: note.slice(0, 180)
+    });
+    job.deliveryHistory = hist;
+  }
+}
+function buildUpiUri(jobId, code, amount, settings) {
+  const pa = settings.payment.upiId || "printflow@upi";
+  const pn = settings.payment.upiPayeeName || settings.shopName || "PrintFlow";
+  const params = new URLSearchParams({
+    pa,
+    pn,
+    am: amount.toFixed(2),
+    cu: "INR",
+    tn: `Print ${code}`,
+    tr: jobId
+  });
+  return `upi://pay?${params.toString()}`;
+}
+function pickAssignedPrinter(options, settings, mimeType, fileExtension) {
+  const ext = (fileExtension || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
+  const paperType = normalizePaperType(options.paperType);
+  if (paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color") {
+    return settings.printers.photoPrinterName || settings.printers.colorPrinterName;
+  }
+  return options.colorMode === "color" ? settings.printers.colorPrinterName : settings.printers.bwPrinterName;
+}
+async function detectPageCount(buffer, ext) {
+  if (ext === ".pdf") {
+    try {
+      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+      return Math.max(1, doc.getPageCount());
+    } catch {
+      return 1;
+    }
+  }
+  if (ext === ".txt" || ext === ".csv") {
+    const text = buffer.toString("utf8");
+    const lines = text.split(/\r?\n/).length;
+    return Math.max(1, Math.ceil(lines / 45));
+  }
+  return 1;
+}
+function generateJobCode() {
+  const num = crypto.randomInt(1e3, 9999);
+  return `PF-${num}`;
+}
+function generatePin() {
+  return String(crypto.randomInt(1e5, 999999));
+}
+function resolveUploadPath(storedFilename) {
+  const safeBase = path.basename(storedFilename);
+  const resolved = path.resolve(UPLOAD_DIR, safeBase);
+  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+    throw new Error("Invalid file path");
+  }
+  return resolved;
+}
+function resolveJobNetworkEndpoint(job, shop) {
+  const targetName = (job.assignedPrinter || "").trim().toLowerCase();
+  const candidates = [
+    ...Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [],
+    ...Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : []
+  ];
+  const matched = candidates.find((p) => p.name.trim().toLowerCase() === targetName);
+  if (matched) {
+    if (matched.portName && /^(https?|ipps?|socket):\/\//i.test(matched.portName)) {
+      return matched.portName;
+    }
+    if (matched.ipAddress) {
+      return matched.connectionType === "wifi" ? `http://${matched.ipAddress}:631/ipp/print` : `socket://${matched.ipAddress}:9100`;
+    }
+  }
+  const fallback = shop.settings.printers.ippEndpoint?.trim();
+  return fallback || void 0;
+}
+function buildIppAttribute(tag, name, value) {
+  const nameBuf = Buffer.from(name, "utf8");
+  const valBuf = Buffer.isBuffer(value) ? value : Buffer.from(value, "utf8");
+  const out = Buffer.alloc(1 + 2 + nameBuf.length + 2 + valBuf.length);
+  let offset = 0;
+  out.writeUInt8(tag, offset);
+  offset += 1;
+  out.writeUInt16BE(nameBuf.length, offset);
+  offset += 2;
+  nameBuf.copy(out, offset);
+  offset += nameBuf.length;
+  out.writeUInt16BE(valBuf.length, offset);
+  offset += 2;
+  valBuf.copy(out, offset);
+  return out;
+}
+function buildIppPrintJobPayload(params) {
+  const header = Buffer.from([2, 0, 0, 2, 0, 0, 0, 1]);
+  const copiesBuf = Buffer.alloc(4);
+  copiesBuf.writeInt32BE(Math.max(1, Math.min(200, params.copies)), 0);
+  const profileAttrs = [];
+  if (params.includeProfileAttrs !== false && params.printerProfile) {
+    const qualityVal = Buffer.alloc(4);
+    qualityVal.writeInt32BE(params.printerProfile === "high_photo_glossy" ? 5 : 4, 0);
+    profileAttrs.push(buildIppAttribute(35, "print-quality", qualityVal));
+    if (params.printerProfile === "high_photo_glossy") {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "photographic-glossy"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
+    } else if (params.printerProfile === "standard_color") {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
+    } else {
+      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
+      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "monochrome"));
+    }
+  }
+  return Buffer.concat([
+    header,
+    Buffer.from([1]),
+    // operation-attributes-tag
+    buildIppAttribute(71, "attributes-charset", "utf-8"),
+    buildIppAttribute(72, "attributes-natural-language", "en"),
+    buildIppAttribute(69, "printer-uri", params.printerUri),
+    buildIppAttribute(66, "requesting-user-name", "PrintFlow"),
+    buildIppAttribute(66, "job-name", params.jobName.slice(0, 64)),
+    buildIppAttribute(73, "document-format", params.documentFormat),
+    Buffer.from([2]),
+    // job-attributes-tag
+    buildIppAttribute(33, "copies", copiesBuf),
+    buildIppAttribute(68, "sides", params.duplex ? "two-sided-long-edge" : "one-sided"),
+    ...profileAttrs,
+    Buffer.from([3]),
+    // end-of-attributes-tag
+    params.fileBuffer
+  ]);
+}
+function sendRawTcp9100(host, port, payload, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok, error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ ok, error });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("timeout", () => finish(false, `TCP ${host}:${port} timed out`));
+    socket.once("error", (err) => finish(false, err.message || `TCP ${host}:${port} connection failed`));
+    socket.connect(port, host, () => {
+      socket.write(payload, () => {
+        socket.end(() => finish(true));
+      });
+    });
+  });
+}
+function resolveDocumentMimeForIpp(mimeType, ext) {
+  const e = ext.toLowerCase();
+  if (e === ".pdf" || mimeType === "application/pdf") return "application/pdf";
+  if (e === ".jpg" || e === ".jpeg" || mimeType === "image/jpeg") return "image/jpeg";
+  if (e === ".png" || mimeType === "image/png") return "image/png";
+  if (e === ".txt" || e === ".csv" || mimeType.startsWith("text/")) return "text/plain";
+  return "application/octet-stream";
+}
+async function dispatchToNetworkPrinter(params) {
+  const rawEndpoint = params.endpoint.trim();
+  const isSocketUri = /^socket:\/\//i.test(rawEndpoint);
+  const parsed = parseSafePrinterHost(rawEndpoint.replace(/^socket:\/\//i, ""));
+  if (!parsed) {
+    return { ok: false, unreachable: false, message: "Invalid or blocked printer host/IP." };
+  }
+  let useTcp9100 = isSocketUri || parsed.port === 9100;
+  let targetHttpUrl = "";
+  let ippUri = "";
+  if (!useTcp9100 && parsed.isUrl) {
+    targetHttpUrl = rawEndpoint.replace(/^ipps:\/\//i, "https://").replace(/^ipp:\/\//i, "http://");
+    ippUri = rawEndpoint.replace(/^https:\/\//i, "ipps://").replace(/^http:\/\//i, "ipp://");
+  } else if (!useTcp9100 && !parsed.isUrl) {
+    const [open631, open9100] = await Promise.all([
+      tcpProbePort(parsed.host, parsed.port || 631, 1e3),
+      tcpProbePort(parsed.host, 9100, 1e3)
+    ]);
+    if (open631) {
+      targetHttpUrl = `http://${parsed.host}:${parsed.port || 631}/ipp/print`;
+      ippUri = `ipp://${parsed.host}:${parsed.port || 631}/ipp/print`;
+    } else if (open9100) {
+      useTcp9100 = true;
+    } else {
+      return {
+        ok: false,
+        unreachable: true,
+        message: `Printer ${parsed.host} unreachable on port 631/9100 from server`
+      };
+    }
+  }
+  if (useTcp9100) {
+    const port = parsed.port || 9100;
+    const isText = params.fileExtension === ".txt" || params.fileExtension === ".csv";
+    const rawPayload = isText ? Buffer.concat([params.fileBuffer, Buffer.from("\r\n\f", "utf8")]) : params.fileBuffer;
+    const copiesCount = Math.max(1, Math.min(50, params.copies));
+    for (let c = 0; c < copiesCount; c++) {
+      const tcpRes = await sendRawTcp9100(parsed.host, port, rawPayload);
+      if (!tcpRes.ok) {
+        return { ok: false, unreachable: true, message: tcpRes.error || `TCP ${parsed.host}:${port} unreachable` };
+      }
+    }
+    return {
+      ok: true,
+      method: "tcp9100",
+      message: `Sent directly to RAW TCP Network Printer (${parsed.host}:${port})`
+    };
+  }
+  const docFmt = resolveDocumentMimeForIpp(params.mimeType, params.fileExtension);
+  const sendIpp = async (fmt, includeProfileAttrs = true) => {
+    const ippBody = buildIppPrintJobPayload({
+      printerUri: ippUri,
+      jobName: params.jobName,
+      documentFormat: fmt,
+      copies: params.copies,
+      duplex: params.duplex,
+      printerProfile: params.printerProfile,
+      includeProfileAttrs,
+      fileBuffer: params.fileBuffer
+    });
+    const resp = await fetch(targetHttpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/ipp" },
+      body: new Uint8Array(ippBody),
+      signal: AbortSignal.timeout(5e3)
+    });
+    const respBuf = Buffer.from(await resp.arrayBuffer());
+    const ippStatus = respBuf.length >= 4 ? respBuf.readUInt16BE(2) : resp.ok ? 0 : 1280;
+    return { httpOk: resp.ok, httpStatus: resp.status, ippStatus };
+  };
+  try {
+    let includeProfile = true;
+    let res = await sendIpp(docFmt, includeProfile);
+    if (res.ippStatus === 1035) {
+      includeProfile = false;
+      res = await sendIpp(docFmt, false);
+    }
+    if (res.ippStatus === 1034 && docFmt !== "application/octet-stream") {
+      res = await sendIpp("application/octet-stream", includeProfile);
+      if (res.ippStatus === 1035 && includeProfile) {
+        res = await sendIpp("application/octet-stream", false);
+      }
+    }
+    if (res.httpOk && res.ippStatus < 256) {
+      return {
+        ok: true,
+        method: "ipp",
+        message: `Sent & accepted by IPP Network Printer (${targetHttpUrl})`
+      };
+    }
+    return {
+      ok: false,
+      unreachable: false,
+      message: `IPP printer returned HTTP ${res.httpStatus} / IPP 0x${res.ippStatus.toString(16)}`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      unreachable: true,
+      message: err instanceof Error ? err.message : `Cannot reach IPP printer ${targetHttpUrl}`
+    };
+  }
+}
+function triggerAutoPrintPipeline(jobId) {
+  const job = store.jobs.find((j) => j.id === jobId);
+  if (!job) return;
+  if (job.photoApprovalStatus === "pending_approval") {
+    job.printStatus = "queued";
+    job.dispatchStage = "awaiting_admin_approval";
+    job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (job.photoApprovalStatus === "rejected") {
+    job.printStatus = "cancelled";
+    job.dispatchStage = "dispatch_failed";
+    job.dispatchMessage = job.photoApprovalNote || "Photo print rejected by Shop Admin";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (job.blankApprovalStatus === "pending_approval") {
+    job.printStatus = "queued";
+    job.dispatchStage = "awaiting_blank_approval";
+    job.dispatchMessage = "AI Blank/Solid Page Alert \xB7 Waiting for Shop Admin approval before printing";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (job.blankApprovalStatus === "rejected") {
+    job.printStatus = "cancelled";
+    job.dispatchStage = "dispatch_failed";
+    job.dispatchMessage = job.blankApprovalNote || "Blank/Solid-color print rejected by Shop Admin";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    return;
+  }
+  if (!canDispatchOrPrintJob(job)) return;
+  const shop = resolveShop(job.shopId);
+  const bridgeMode = shop.settings.printers.bridgeMode;
+  const pcOnline = isShopPcAgentOnline(shop);
+  const networkEndpoint = resolveJobNetworkEndpoint(job, shop);
+  job.printerProfile = job.printerProfile || resolvePrinterProfile(job.options, job.mimeType, job.fileExtension);
+  job.networkEndpoint = networkEndpoint;
+  job.lastPrinterError = void 0;
+  if (bridgeMode === "ipp_network" && networkEndpoint) {
+    job.printStatus = "printing";
+    job.dispatchStage = "printing_on_network";
+    job.dispatchMessage = `Sending to Network Printer (${networkEndpoint})...`;
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    void (async () => {
+      try {
+        const resolved = await ensurePdfSubsetForJob(job);
+        const fileBuffer = resolved.buffer ?? fs.readFileSync(resolved.filePath);
+        const netRes = await dispatchToNetworkPrinter({
+          endpoint: networkEndpoint,
+          fileBuffer,
+          mimeType: job.mimeType,
+          fileExtension: job.fileExtension,
+          jobName: `${job.code} ${job.originalFilename}`,
+          copies: job.options.copies,
+          duplex: job.options.sides === "double",
+          printerProfile: job.printerProfile
+        });
+        const curr = store.jobs.find((j) => j.id === jobId);
+        if (!curr) return;
+        const livePcOnline = isShopPcAgentOnline(shop);
+        if (netRes.ok) {
+          const sheetsUsed = curr.options.sides === "double" ? Math.ceil(curr.printablePages * curr.options.copies / 2) : curr.printablePages * curr.options.copies;
+          shop.settings.printers.paperTrayRemaining = Math.max(
+            0,
+            shop.settings.printers.paperTrayRemaining - sheetsUsed
+          );
+          curr.printStatus = "completed";
+          curr.printedAt = (/* @__PURE__ */ new Date()).toISOString();
+          curr.dispatchStage = "printed_by_network";
+          curr.dispatchMessage = netRes.message;
+          curr.lastPrinterError = void 0;
+          awardLoyaltyPointsForJob(curr);
+          markDeliveryPrintedIfApplicable(curr, netRes.message);
+          saveStore(store);
+          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
+        } else if (livePcOnline) {
+          curr.printStatus = "queued";
+          curr.dispatchStage = "waiting_for_pc";
+          curr.lastPrinterError = netRes.message;
+          curr.dispatchMessage = `Direct LAN unreachable from server \u2014 sent to Shop PC (${shop.agentDeviceName || "PC"}) to print on ${networkEndpoint}`;
+          saveStore(store);
+          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
+        } else {
+          curr.printStatus = "queued";
+          curr.dispatchStage = "not_sent_pc_offline";
+          curr.lastPrinterError = netRes.message;
+          curr.dispatchMessage = `Not Sent to Printer: ${netRes.message} & Counter PC Agent is OFFLINE`;
+          saveStore(store);
+          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
+        }
+      } catch (err) {
+        const curr = store.jobs.find((j) => j.id === jobId);
+        if (!curr) return;
+        curr.printStatus = "error";
+        curr.dispatchStage = "dispatch_failed";
+        curr.lastPrinterError = err instanceof Error ? err.message : "Network print failed";
+        curr.dispatchMessage = `Network print error: ${curr.lastPrinterError}`;
+        saveStore(store);
+        broadcastEvent("job_updated", sanitizeJobForPublic(curr));
+      }
+    })();
+    return;
+  }
+  if (bridgeMode === "local_agent" || pcOnline) {
+    job.printStatus = "queued";
+    job.dispatchStage = pcOnline ? "waiting_for_pc" : "not_sent_pc_offline";
+    job.dispatchMessage = pcOnline ? `Paid! Sending to Shop PC (${shop.agentDeviceName || "Counter PC"})...` : "Not Sent to PC \u2014 Windows Print Agent is OFFLINE on Counter PC";
+    saveStore(store);
+    broadcastEvent("job_updated", sanitizeJobForPublic(job));
+    broadcastEvent("auto_print_dispatch", {
+      jobId: job.id,
+      shopId: job.shopId,
+      code: job.code,
+      printer: job.assignedPrinter,
+      bridgeMode,
+      originalFilename: job.originalFilename,
+      copies: job.options.copies,
+      colorMode: job.options.colorMode
+    });
+    return;
+  }
+  job.printStatus = "queued";
+  job.dispatchStage = "waiting_for_pc";
+  job.dispatchMessage = networkEndpoint ? `Queued for Counter Browser / PC Agent (${networkEndpoint}) \u2014 Not Printed Yet` : "Paid! Waiting for Counter PC Browser (/admin or /kiosk Auto-Print) to print...";
+  saveStore(store);
+  broadcastEvent("job_updated", sanitizeJobForPublic(job));
+  broadcastEvent("auto_print_dispatch", {
+    jobId: job.id,
+    shopId: job.shopId,
+    code: job.code,
+    printer: job.assignedPrinter,
+    bridgeMode,
+    originalFilename: job.originalFilename,
+    copies: job.options.copies,
+    colorMode: job.options.colorMode
+  });
+}
+function parseWhatsAppCaptionOptions(caption, defaultColor) {
+  const lower = (caption || "").toLowerCase();
+  const colorMode = lower.includes("color") || lower.includes("colour") || lower.includes("\u0915\u0932\u0930") || lower.includes("\u0930\u0902\u0917\u0940\u0928") ? "color" : lower.includes("bw") || lower.includes("b&w") || lower.includes("black") || lower.includes("\u092C\u094D\u0932\u0948\u0915") ? "bw" : defaultColor;
+  const sides = lower.includes("double") || lower.includes("duplex") || lower.includes("both") || lower.includes("\u0926\u094B\u0928\u094B\u0902") ? "double" : "single";
+  let paperSize = "A4";
+  if (lower.includes("a3")) paperSize = "A3";
+  else if (lower.includes("photo") || lower.includes("4x6")) paperSize = "Photo_4x6";
+  else if (lower.includes("legal")) paperSize = "Legal";
+  else if (lower.includes("letter")) paperSize = "Letter";
+  const copyMatch = lower.match(/(\d+)\s*(copy|copies|copi|प्रति|कॉपी)/);
+  const copies = copyMatch ? Math.max(1, Math.min(100, Number.parseInt(copyMatch[1], 10))) : 1;
+  const orientation = lower.includes("landscape") ? "landscape" : "auto";
+  const paperType = lower.includes("glossy") ? "glossy" : "normal";
+  return {
+    colorMode,
+    paperSize,
+    paperType,
+    sides,
+    copies,
+    pageRange: "all",
+    orientation
+  };
+}
+function getAppBaseUrl(req) {
+  if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL") {
+    return process.env.APP_URL.replace(/\/$/, "");
+  }
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+  const host = String(req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`).split(",")[0].trim();
+  return `${proto}://${host}`;
+}
+function resolveClientServerUrl(rawOverride, fallbackUrl) {
+  const raw = typeof rawOverride === "string" ? rawOverride.trim() : "";
+  if (!raw) return fallbackUrl;
+  const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return fallbackUrl;
+    const cleanPath = parsed.pathname.replace(/\/admin\/?$/i, "").replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return fallbackUrl;
+  }
+}
+async function sendWhatsAppReply(toPhone, messageBody) {
+  const waOv = store.platformIntegrations?.messaging?.whatsappCloudOverride;
+  const token = ((waOv?.enabled && waOv.accessToken ? waOv.accessToken : "") || process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+  const phoneId = ((waOv?.enabled && waOv.phoneNumberId ? waOv.phoneNumberId : "") || process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+  if (!token || !phoneId) return;
+  try {
+    await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        to: toPhone,
+        type: "text",
+        text: { body: messageBody }
+      })
+    });
+  } catch (err) {
+    console.error("WhatsApp Cloud API reply failed:", err);
+  }
+}
+function sanitizePowerShellLiteral(val) {
+  return val.replace(/["`$'\r\n]/g, "");
+}
+function sanitizeConnectionType(raw) {
+  const val = String(raw || "").toLowerCase().trim();
+  if (val === "usb" || val === "wifi" || val === "lan" || val === "bluetooth" || val === "shared" || val === "virtual") {
+    return val;
+  }
+  return "unknown";
+}
+function classifyPortConnection(portOrUri, driverOrName = "") {
+  const port = portOrUri.trim();
+  const combo = `${port} ${driverOrName}`.toLowerCase();
+  const ipMatch = port.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+  const ipAddress = ipMatch ? ipMatch[1] : void 0;
+  if (/^usb:\/\/|^usb\d+|^dot4|usbprint/i.test(port)) {
+    return { connectionType: "usb", ipAddress };
+  }
+  if (/^(dnssd|mdns):\/\/|^wsd|^cnbjnp|wireless|wi-fi|wifi|wlan|airprint/i.test(combo)) {
+    return { connectionType: "wifi", ipAddress };
+  }
+  if (ipAddress || /^(ipp|ipps|socket|lpd|http|https):\/\/|^ip_|^tcpip|standard tcp/i.test(port)) {
+    return { connectionType: "lan", ipAddress };
+  }
+  if (/^bluetooth:\/\/|^bth|bluetooth/i.test(combo)) {
+    return { connectionType: "bluetooth", ipAddress };
+  }
+  if (/^smb:\/\/|^\\\\/i.test(port)) {
+    return { connectionType: "shared", ipAddress };
+  }
+  if (/portprompt|file:|nul:|cups-pdf|microsoft print to pdf|xps|onenote|fax/i.test(combo)) {
+    return { connectionType: "virtual", ipAddress };
+  }
+  return { connectionType: "unknown", ipAddress };
+}
+function evaluatePrinterReadiness(printer, opts = {}) {
+  const statusStr = String(printer.status || "Ready").trim();
+  const conn = printer.connectionType || "unknown";
+  const isVirtual = conn === "virtual" || /pdf|xps|onenote|fax|portprompt|nul:|file:/i.test(`${printer.name} ${printer.driver} ${printer.portName || ""}`);
+  const workOffline = Boolean(printer.workOffline);
+  const badStatus = /offline|error|stopped|paused|dooropen|notoner|outofpaper|paperjam|notavailable|disabled/i.test(
+    statusStr
+  );
+  let isOnline = !workOffline && !badStatus;
+  if (printer.source === "windows_agent") {
+    isOnline = isOnline && opts.pcOnline !== false;
+  } else if ((printer.source === "admin_pc_usb" || printer.source === "admin_pc_manual") && opts.pcOnline === false && printer.lastSeenAt) {
+    const ageMs = Date.now() - new Date(printer.lastSeenAt).getTime();
+    if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1e3) {
+      isOnline = false;
+    }
+  }
+  if (opts.liveIpReachable === false) {
+    isOnline = false;
+  } else if (opts.liveIpReachable === true) {
+    isOnline = !workOffline && !badStatus;
+  }
+  const isReady = isOnline && !isVirtual;
+  return {
+    ...printer,
+    connectionType: isVirtual ? "virtual" : conn,
+    workOffline,
+    isOnline,
+    isReady
+  };
+}
 function buildBuiltinFormAutomationPresets() {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const ver = LATEST_PRESET_PACK_VERSION;
@@ -1113,2932 +4417,6 @@ function buildBuiltinFormAutomationPresets() {
     }
   ];
 }
-
-// server.ts
-var execFileAsync = promisify(execFile);
-var SECRET_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
-var RAW_PORT = process.env.PORT?.trim();
-var PORT = RAW_PORT ? /^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT : 3e3;
-var ROOT_DIR = process.env.PRINTFLOW_ROOT_DIR?.trim() ? path.resolve(process.env.PRINTFLOW_ROOT_DIR.trim()) : process.cwd();
-var DATA_DIR = process.env.PRINTFLOW_DATA_DIR?.trim() ? path.resolve(process.env.PRINTFLOW_DATA_DIR.trim()) : path.resolve(ROOT_DIR, "data");
-var UPLOAD_DIR = path.resolve(DATA_DIR, "uploads");
-var STORE_PATH = path.resolve(DATA_DIR, "store.json");
-var STORE_BACKUP_PATH = path.resolve(DATA_DIR, "store.backup.json");
-var SECRET_FILE_PATH = path.resolve(DATA_DIR, ".session-secret");
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-function resolvePersistentSessionSecret() {
-  const envSecret = process.env.SESSION_SECRET?.trim() || "";
-  if (envSecret.length >= 16) {
-    return envSecret;
-  }
-  try {
-    if (fs.existsSync(SECRET_FILE_PATH)) {
-      const saved = fs.readFileSync(SECRET_FILE_PATH, "utf8").trim();
-      if (saved.length >= 32) {
-        return saved;
-      }
-    }
-    const generated = crypto.randomBytes(32).toString("hex");
-    fs.writeFileSync(SECRET_FILE_PATH, generated, { encoding: "utf8", mode: 384 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString("hex");
-  }
-}
-var SESSION_SECRET = resolvePersistentSessionSecret();
-var pendingAutomationInspectRequest = null;
-var latestAutomationInspectResult = null;
-var activeLearnSession = null;
-var pendingBrowserScan = false;
-function sanitizeExecutablePath(raw) {
-  const cleaned = String(raw || "").replace(/[\0\r\n"'`;&|<>]/g, "").trim().slice(0, 260);
-  if (!cleaned) return "";
-  if (!/\.exe$/i.test(cleaned)) return "";
-  return cleaned;
-}
-function sanitizeInstalledBrowsers(rawList) {
-  if (!Array.isArray(rawList)) return [];
-  const validEngines = /* @__PURE__ */ new Set([
-    "edge",
-    "chrome",
-    "brave",
-    "vivaldi",
-    "opera",
-    "chromium",
-    "firefox",
-    "custom"
-  ]);
-  const out = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const item of rawList.slice(0, 20)) {
-    const rec = item || {};
-    const exePath = sanitizeExecutablePath(rec.executablePath);
-    const id = String(rec.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
-    const name = String(rec.name || "").trim().slice(0, 80);
-    if (!id || !name || !exePath || seen.has(exePath.toLowerCase())) continue;
-    seen.add(exePath.toLowerCase());
-    const rawEng = String(rec.engine || "custom").trim().toLowerCase();
-    const engine = validEngines.has(rawEng) ? rawEng : "custom";
-    out.push({
-      id,
-      name,
-      engine,
-      executablePath: exePath,
-      ...typeof rec.version === "string" && rec.version.trim() ? { version: rec.version.trim().slice(0, 40) } : {},
-      cdpSupported: typeof rec.cdpSupported === "boolean" ? rec.cdpSupported : engine !== "firefox",
-      ...rec.isDefault ? { isDefault: true } : {},
-      source: rec.source === "registry" || rec.source === "custom" ? rec.source : "system"
-    });
-  }
-  return out;
-}
-function sanitizeBrowserPreference(raw, current) {
-  const rec = raw || {};
-  const rawMode = String(rec.mode || current?.mode || "auto").trim();
-  const mode = rawMode === "browser_id" || rawMode === "custom_path" ? rawMode : "auto";
-  const browserId = String(rec.browserId ?? current?.browserId ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
-  const browserName = String(rec.browserName ?? current?.browserName ?? "").trim().slice(0, 80);
-  const executablePath = sanitizeExecutablePath(rec.executablePath ?? current?.executablePath);
-  if (mode === "auto") {
-    return { mode: "auto", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
-  }
-  if (mode === "custom_path" && !executablePath) {
-    return { mode: "auto", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
-  }
-  return {
-    mode,
-    ...browserId ? { browserId } : {},
-    ...browserName ? { browserName } : {},
-    ...executablePath ? { executablePath } : {},
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
-function resolveRunBrowserChoice(requestedBrowserId, requestedExePath, templatePreferredId) {
-  const installed = store.installedAutomationBrowsers || [];
-  const customExe = sanitizeExecutablePath(requestedExePath);
-  if (customExe) {
-    const hit = installed.find((b) => b.executablePath.toLowerCase() === customExe.toLowerCase());
-    return {
-      browserId: hit?.id || "custom",
-      browserName: hit?.name || path.basename(customExe),
-      browserExecutablePath: customExe
-    };
-  }
-  const reqId = String(requestedBrowserId || "").trim().toLowerCase();
-  if (reqId === "auto") {
-    return { browserId: "auto", browserName: "Auto-Detect Chromium Browser" };
-  }
-  if (reqId) {
-    const hit = installed.find((b) => b.id === reqId);
-    if (hit) {
-      return { browserId: hit.id, browserName: hit.name, browserExecutablePath: hit.executablePath };
-    }
-    return { browserId: reqId, browserName: reqId.toUpperCase() };
-  }
-  if (templatePreferredId && templatePreferredId !== "auto") {
-    const hit = installed.find((b) => b.id === templatePreferredId);
-    if (hit) {
-      return { browserId: hit.id, browserName: hit.name, browserExecutablePath: hit.executablePath };
-    }
-    return { browserId: templatePreferredId, browserName: templatePreferredId.toUpperCase() };
-  }
-  const pref = store.automationBrowserPreference || { mode: "auto" };
-  if (pref.mode === "custom_path" && pref.executablePath) {
-    return {
-      browserId: pref.browserId || "custom",
-      browserName: pref.browserName || path.basename(pref.executablePath),
-      browserExecutablePath: pref.executablePath
-    };
-  }
-  if (pref.mode === "browser_id" && pref.browserId) {
-    const hit = installed.find((b) => b.id === pref.browserId);
-    return {
-      browserId: pref.browserId,
-      browserName: hit?.name || pref.browserName || pref.browserId.toUpperCase(),
-      ...hit?.executablePath || pref.executablePath ? { browserExecutablePath: hit?.executablePath || pref.executablePath } : {}
-    };
-  }
-  return { browserId: "auto", browserName: "Auto-Detect Chromium Browser" };
-}
-function getServerGeminiClient() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build"
-      }
-    }
-  });
-}
-function createDefaultDigitalServicesForShop(shopId) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  return [
-    {
-      id: `svc-${shopId}-estamp`,
-      shopId,
-      code: "ESTAMP",
-      title: "e-Stamp Paper Print",
-      titleHi: "\u0908-\u0938\u094D\u091F\u093E\u092E\u094D\u092A \u092A\u0947\u092A\u0930 \u092A\u094D\u0930\u093F\u0902\u091F (e-Stamp)",
-      category: "Stamp & Legal",
-      description: "Apply for e-Stamp paper print (Affidavit, Rent Agreement, Loan, Indemnity). Fee depends on stamp duty.",
-      pricingMode: "quote_later",
-      basePrice: 0,
-      active: true,
-      isDefault: true,
-      fields: [
-        {
-          id: "state",
-          label: "State / Jurisdiction",
-          labelHi: "\u0930\u093E\u091C\u094D\u092F \u091A\u0941\u0928\u0947\u0902",
-          type: "select",
-          required: true,
-          options: ["Uttar Pradesh", "Delhi", "Madhya Pradesh", "Bihar", "Maharashtra", "Rajasthan", "Other"]
-        },
-        {
-          id: "stamp_value",
-          label: "Stamp Duty Amount (INR)",
-          labelHi: "\u0938\u094D\u091F\u093E\u092E\u094D\u092A \u0915\u0940\u092E\u0924 (\u20B9 \u091C\u0948\u0938\u0947 10, 50, 100, 500)",
-          type: "number",
-          required: true,
-          placeholder: "100"
-        },
-        {
-          id: "purpose",
-          label: "Purpose / Article",
-          labelHi: "\u0915\u093F\u0938 \u0915\u093E\u092E \u0915\u0947 \u0932\u093F\u090F (\u091C\u0948\u0938\u0947 \u0936\u092A\u0925 \u092A\u0924\u094D\u0930 / \u0915\u093F\u0930\u093E\u092F\u093E\u0928\u093E\u092E\u093E)",
-          type: "text",
-          required: true,
-          placeholder: "Affidavit / Rent Agreement"
-        },
-        {
-          id: "first_party",
-          label: "First Party Name",
-          labelHi: "\u092A\u094D\u0930\u0925\u092E \u092A\u0915\u094D\u0937 \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true,
-          placeholder: "Full legal name"
-        },
-        {
-          id: "second_party",
-          label: "Second Party Name",
-          labelHi: "\u0926\u094D\u0935\u093F\u0924\u0940\u092F \u092A\u0915\u094D\u0937 \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true,
-          placeholder: "Other party / Self / Authority"
-        },
-        {
-          id: "draft_doc",
-          label: "Aadhaar / Draft Document (Optional)",
-          labelHi: "\u0906\u0927\u093E\u0930 \u0915\u093E\u0930\u094D\u0921 \u092F\u093E \u0921\u094D\u0930\u093E\u092B\u094D\u091F \u0905\u092A\u0932\u094B\u0921 (\u0935\u0948\u0915\u0932\u094D\u092A\u093F\u0915)",
-          type: "file",
-          required: false
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: `svc-${shopId}-pan`,
-      shopId,
-      code: "PANCARD",
-      title: "PAN Card Form / Correction",
-      titleHi: "\u092A\u0948\u0928 \u0915\u093E\u0930\u094D\u0921 \u0928\u092F\u093E \u092B\u0949\u0930\u094D\u092E / \u0938\u0941\u0927\u093E\u0930 \u0906\u0935\u0947\u0926\u0928",
-      category: "PAN & Tax",
-      description: "New PAN Card (Form 49A), Name/DOB correction, or Reprint request.",
-      pricingMode: "fixed",
-      basePrice: 150,
-      active: true,
-      isDefault: true,
-      fields: [
-        {
-          id: "pan_type",
-          label: "Application Type",
-          labelHi: "\u0906\u0935\u0947\u0926\u0928 \u0915\u093E \u092A\u094D\u0930\u0915\u093E\u0930",
-          type: "select",
-          required: true,
-          options: ["New PAN Card (Form 49A)", "PAN Correction / Update", "Lost PAN Reprint"]
-        },
-        {
-          id: "applicant_name",
-          label: "Applicant Full Name",
-          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u092A\u0942\u0930\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true,
-          placeholder: "As per Aadhaar"
-        },
-        {
-          id: "father_name",
-          label: "Father's Full Name",
-          labelHi: "\u092A\u093F\u0924\u093E \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true,
-          placeholder: "Father's full name"
-        },
-        {
-          id: "dob",
-          label: "Date of Birth",
-          labelHi: "\u091C\u0928\u094D\u092E \u0924\u093F\u0925\u093F",
-          type: "date",
-          required: true
-        },
-        {
-          id: "aadhaar_no",
-          label: "Aadhaar / Old PAN Number",
-          labelHi: "\u0906\u0927\u093E\u0930 \u0928\u0902\u092C\u0930 (\u092F\u093E \u092A\u0941\u0930\u093E\u0928\u093E \u092A\u0948\u0928 \u0928\u0902\u092C\u0930)",
-          type: "text",
-          required: true,
-          placeholder: "12-digit Aadhaar"
-        },
-        {
-          id: "pan_docs",
-          label: "Aadhaar + Passport Photo Upload",
-          labelHi: "\u0906\u0927\u093E\u0930 \u0915\u093E\u0930\u094D\u0921 \u0935 \u092B\u094B\u091F\u094B \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0947\u0902",
-          type: "file",
-          required: true
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: `svc-${shopId}-income`,
-      shopId,
-      code: "INCOME",
-      title: "Income Certificate (Aay)",
-      titleHi: "\u0906\u092F \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Income Certificate)",
-      category: "Govt Certificates",
-      description: "Online form submission and verified print for State Income Certificate.",
-      pricingMode: "fixed",
-      basePrice: 100,
-      active: true,
-      isDefault: true,
-      fields: [
-        {
-          id: "applicant_name",
-          label: "Applicant Full Name",
-          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "guardian_name",
-          label: "Father / Husband Name",
-          labelHi: "\u092A\u093F\u0924\u093E / \u092A\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "annual_income",
-          label: "Total Annual Family Income (INR)",
-          labelHi: "\u0935\u093E\u0930\u094D\u0937\u093F\u0915 \u092A\u093E\u0930\u093F\u0935\u093E\u0930\u093F\u0915 \u0906\u092F (\u20B9)",
-          type: "number",
-          required: true,
-          placeholder: "48000"
-        },
-        {
-          id: "address",
-          label: "Full Residential Address & Tehsil",
-          labelHi: "\u092A\u0942\u0930\u093E \u092A\u0924\u093E, \u0917\u094D\u0930\u093E\u092E/\u0935\u093E\u0930\u094D\u0921 \u0935 \u0924\u0939\u0938\u0940\u0932",
-          type: "textarea",
-          required: true
-        },
-        {
-          id: "income_docs",
-          label: "Aadhaar + Photo + Self Declaration",
-          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u0938\u094D\u0935\u092A\u094D\u0930\u092E\u093E\u0923\u093F\u0924 \u0918\u094B\u0937\u0923\u093E \u092A\u0924\u094D\u0930 \u0905\u092A\u0932\u094B\u0921",
-          type: "file",
-          required: true
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: `svc-${shopId}-caste`,
-      shopId,
-      code: "CASTE",
-      title: "Caste Certificate (Jati)",
-      titleHi: "\u091C\u093E\u0924\u093F \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Caste Certificate)",
-      category: "Govt Certificates",
-      description: "Apply for OBC / SC / ST / EWS Caste Certificate online with print.",
-      pricingMode: "fixed",
-      basePrice: 100,
-      active: true,
-      isDefault: true,
-      fields: [
-        {
-          id: "applicant_name",
-          label: "Applicant Full Name",
-          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "father_name",
-          label: "Father Name",
-          labelHi: "\u092A\u093F\u0924\u093E \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "caste_category",
-          label: "Category",
-          labelHi: "\u0936\u094D\u0930\u0947\u0923\u0940 \u091A\u0941\u0928\u0947\u0902",
-          type: "select",
-          required: true,
-          options: ["OBC", "SC", "ST", "EWS", "General"]
-        },
-        {
-          id: "sub_caste",
-          label: "Caste / Sub-Caste Name",
-          labelHi: "\u091C\u093E\u0924\u093F / \u0909\u092A\u091C\u093E\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "address",
-          label: "Full Address & Tehsil",
-          labelHi: "\u092A\u0942\u0930\u093E \u092A\u0924\u093E \u0935 \u0924\u0939\u0938\u0940\u0932",
-          type: "textarea",
-          required: true
-        },
-        {
-          id: "caste_docs",
-          label: "Aadhaar + Photo + Proof Document",
-          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u092A\u094D\u0930\u092E\u093E\u0923 \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0947\u0902",
-          type: "file",
-          required: true
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: `svc-${shopId}-niwas`,
-      shopId,
-      code: "NIWAS",
-      title: "Domicile Certificate (Niwas)",
-      titleHi: "\u0928\u093F\u0935\u093E\u0938 \u092A\u094D\u0930\u092E\u093E\u0923 \u092A\u0924\u094D\u0930 (Domicile / Niwas)",
-      category: "Govt Certificates",
-      description: "State Domicile / Residence Certificate application and print service.",
-      pricingMode: "fixed",
-      basePrice: 100,
-      active: true,
-      isDefault: true,
-      fields: [
-        {
-          id: "applicant_name",
-          label: "Applicant Full Name",
-          labelHi: "\u0906\u0935\u0947\u0926\u0915 \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "guardian_name",
-          label: "Father / Husband Name",
-          labelHi: "\u092A\u093F\u0924\u093E / \u092A\u0924\u093F \u0915\u093E \u0928\u093E\u092E",
-          type: "text",
-          required: true
-        },
-        {
-          id: "years_stay",
-          label: "Residing Since (Years or Birth)",
-          labelHi: "\u0928\u093F\u0935\u093E\u0938 \u0905\u0935\u0927\u093F (\u0935\u0930\u094D\u0937 \u092F\u093E \u091C\u0928\u094D\u092E \u0938\u0947)",
-          type: "text",
-          required: true,
-          placeholder: "Since Birth / 15 Years"
-        },
-        {
-          id: "address",
-          label: "Full Permanent Address",
-          labelHi: "\u092A\u0942\u0930\u093E \u0938\u094D\u0925\u093E\u092F\u0940 \u092A\u0924\u093E",
-          type: "textarea",
-          required: true
-        },
-        {
-          id: "niwas_docs",
-          label: "Aadhaar + Photo + Ration/Electricity Proof",
-          labelHi: "\u0906\u0927\u093E\u0930, \u092B\u094B\u091F\u094B \u0935 \u0928\u093F\u0935\u093E\u0938 \u092A\u094D\u0930\u092E\u093E\u0923 \u0905\u092A\u0932\u094B\u0921",
-          type: "file",
-          required: true
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    }
-  ];
-}
-var DEFAULT_SETTINGS = {
-  shopName: "PrintFlow Digital Hub",
-  shopTagline: "Scan QR, Pay via UPI, Collect Instant Prints",
-  shopAddress: "Shop 14, Ground Floor, Tech Plaza",
-  gstNumber: "",
-  pricing: {
-    bwPerPage: 2,
-    colorPerPage: 10,
-    duplexDiscountPercent: 10,
-    a3Multiplier: 2,
-    photo4x6Rate: 25,
-    photoPerUnitRate: 5,
-    paper80GsmExtra: 1,
-    paper100GsmExtra: 3,
-    paperGlossyExtra: 15,
-    minOrderAmount: 5
-  },
-  payment: {
-    upiId: "printflow@upi",
-    upiPayeeName: "PrintFlow Digital Hub",
-    upiQrEnabled: true,
-    commissionPercent: 0,
-    autoPrintOnPayment: true,
-    requirePhotoAdminApproval: true,
-    requireBlankPageAdminApproval: true,
-    requireCustomerPhone: false,
-    sandboxInstantPayEnabled: true,
-    activeGateway: "upi_qr",
-    gatewayEnvironment: "sandbox",
-    cashfree: {
-      enabled: false,
-      appId: "",
-      secretKey: ""
-    },
-    razorpay: {
-      enabled: false,
-      keyId: "",
-      keySecret: ""
-    },
-    phonepe: {
-      enabled: false,
-      merchantId: "",
-      saltKey: "",
-      saltIndex: "1"
-    },
-    paytm: {
-      enabled: false,
-      merchantId: "",
-      merchantKey: "",
-      websiteName: "WEBSTAGING"
-    }
-  },
-  printers: {
-    bwPrinterName: "HP LaserJet Pro M404dn (B&W)",
-    colorPrinterName: "Epson EcoTank L8050 (Color)",
-    photoPrinterName: "Canon PIXMA G670 (Photo)",
-    bridgeMode: "browser_auto",
-    ippEndpoint: "",
-    paperTrayRemaining: 450
-  },
-  whatsapp: {
-    enabled: true,
-    businessNumber: "+919876543210",
-    welcomeMessage: 'Namaste! Send any PDF, Document, or Photo here. Reply with options like "Color 2 copies" to get your instant QR payment link.',
-    autoReplyOnUpload: true,
-    defaultColorMode: "bw"
-  },
-  formats: {
-    allowedExtensions: [
-      ".pdf",
-      ".doc",
-      ".docx",
-      ".xls",
-      ".xlsx",
-      ".ppt",
-      ".pptx",
-      ".jpg",
-      ".jpeg",
-      ".png",
-      ".webp",
-      ".txt",
-      ".csv"
-    ],
-    maxFileSizeMb: 25,
-    autoDeleteHours: 24
-  },
-  loyalty: {
-    enabled: true,
-    earnMode: "per_rupee",
-    earnRate: 1
-  },
-  adsense: {
-    enabled: false,
-    publisherId: "",
-    topBannerSlotId: "",
-    bottomBannerSlotId: "",
-    postInlineSlotId: "",
-    formSidebarSlotId: "",
-    adFormat: "auto",
-    manualAdsEnabled: false,
-    manualAds: []
-  },
-  delivery: {
-    enabled: false,
-    minPages: 100,
-    deliveryCharge: 40,
-    cashOnDeliveryEnabled: false,
-    shopLocation: void 0
-  },
-  serviceAutoFee: {
-    enabled: false,
-    flatFee: 30,
-    percentFee: 0,
-    autoApplyToNewServices: true
-  },
-  websiteTheme: {
-    templateId: "modern_glass",
-    headerStyle: "light",
-    primaryColor: "#4f46e5",
-    accentColor: "#059669",
-    surfaceColor: "#f8fafc",
-    bannerText: ""
-  }
-};
-var DEFAULT_SHOP_ACCESS_PERMISSIONS = {
-  apiSettings: false,
-  formAutomation: false,
-  resumeBuilder: true,
-  digitalServices: true,
-  whatsapp: true,
-  analytics: true,
-  websiteTheme: true,
-  printerSettings: true,
-  chatSystem: true,
-  voiceCall: true
-};
-function sanitizeShopAccessPermissions(raw, fallback = DEFAULT_SHOP_ACCESS_PERMISSIONS) {
-  const r = raw || {};
-  return {
-    apiSettings: typeof r.apiSettings === "boolean" ? r.apiSettings : fallback.apiSettings,
-    formAutomation: typeof r.formAutomation === "boolean" ? r.formAutomation : fallback.formAutomation,
-    resumeBuilder: typeof r.resumeBuilder === "boolean" ? r.resumeBuilder : fallback.resumeBuilder,
-    digitalServices: typeof r.digitalServices === "boolean" ? r.digitalServices : fallback.digitalServices,
-    whatsapp: typeof r.whatsapp === "boolean" ? r.whatsapp : fallback.whatsapp,
-    analytics: typeof r.analytics === "boolean" ? r.analytics : fallback.analytics,
-    websiteTheme: typeof r.websiteTheme === "boolean" ? r.websiteTheme : fallback.websiteTheme,
-    printerSettings: typeof r.printerSettings === "boolean" ? r.printerSettings : fallback.printerSettings,
-    chatSystem: typeof r.chatSystem === "boolean" ? r.chatSystem : fallback.chatSystem,
-    voiceCall: typeof r.voiceCall === "boolean" ? r.voiceCall : fallback.voiceCall
-  };
-}
-function getEffectiveShopPermissions(shop) {
-  return sanitizeShopAccessPermissions(shop.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS);
-}
-function sanitizeWebsiteTheme(raw, fallback = DEFAULT_SETTINGS.websiteTheme) {
-  const validTpls = /* @__PURE__ */ new Set([
-    "modern_glass",
-    "classic_ledger",
-    "vibrant_kiosk",
-    "minimal_mono",
-    "emerald_print"
-  ]);
-  const validHeaders = /* @__PURE__ */ new Set(["light", "dark", "brand"]);
-  const cleanHex = (val, def) => {
-    const s = String(val || "").trim();
-    return /^#[0-9a-f]{3,8}$/i.test(s) ? s : def;
-  };
-  const r = raw || {};
-  const templateId = validTpls.has(r.templateId) ? r.templateId : fallback.templateId;
-  const headerStyle = validHeaders.has(r.headerStyle) ? r.headerStyle : fallback.headerStyle;
-  return {
-    templateId,
-    headerStyle,
-    primaryColor: cleanHex(r.primaryColor, fallback.primaryColor),
-    accentColor: cleanHex(r.accentColor, fallback.accentColor),
-    surfaceColor: cleanHex(r.surfaceColor, fallback.surfaceColor),
-    bannerText: typeof r.bannerText === "string" ? r.bannerText.trim().slice(0, 160) : fallback.bannerText || ""
-  };
-}
-function sanitizeBlankPageInspection(rawInput) {
-  if (!rawInput) return void 0;
-  let obj = null;
-  if (typeof rawInput === "string") {
-    const trimmed = rawInput.trim();
-    if (!trimmed) return void 0;
-    try {
-      obj = JSON.parse(trimmed);
-    } catch {
-      return void 0;
-    }
-  } else if (typeof rawInput === "object") {
-    obj = rawInput;
-  }
-  if (!obj) return void 0;
-  const rawFlag = String(obj.flagType || "none");
-  const flagType = rawFlag === "all_white" || rawFlag === "all_black" || rawFlag === "solid_color" ? rawFlag : "none";
-  const flaggedPages = Array.isArray(obj.flaggedPages) ? obj.flaggedPages.map((n) => Math.floor(Number(n) || 0)).filter((n) => n >= 1 && n <= 1e3).slice(0, 30) : [];
-  const isBlankOrSolidColor = Boolean(obj.isBlankOrSolidColor) && flagType !== "none";
-  const dominantColorHex = typeof obj.dominantColorHex === "string" && /^#[0-9a-f]{3,8}$/i.test(obj.dominantColorHex.trim()) ? obj.dominantColorHex.trim() : void 0;
-  return {
-    inspectedAt: typeof obj.inspectedAt === "string" ? obj.inspectedAt : (/* @__PURE__ */ new Date()).toISOString(),
-    isBlankOrSolidColor,
-    flagType,
-    flaggedPages,
-    totalPagesScanned: Math.max(0, Math.floor(Number(obj.totalPagesScanned) || 0)),
-    ...dominantColorHex ? { dominantColorHex } : {},
-    ...typeof obj.textCharCount === "number" ? { textCharCount: Math.max(0, Math.floor(obj.textCharCount)) } : {},
-    aiVerified: Boolean(obj.aiVerified),
-    summary: String(obj.summary || "").trim().slice(0, 220) || "Checked."
-  };
-}
-function mergeSettings(raw) {
-  const rawPayment = raw?.payment || {};
-  const rawDelivery = raw?.delivery || {};
-  const rawServiceAutoFee = raw?.serviceAutoFee || {};
-  const rawShopLoc = rawDelivery.shopLocation;
-  const latNum = typeof rawShopLoc?.lat === "number" && Number.isFinite(rawShopLoc.lat) ? rawShopLoc.lat : void 0;
-  const lngNum = typeof rawShopLoc?.lng === "number" && Number.isFinite(rawShopLoc.lng) ? rawShopLoc.lng : void 0;
-  return {
-    ...DEFAULT_SETTINGS,
-    ...raw || {},
-    pricing: { ...DEFAULT_SETTINGS.pricing, ...raw?.pricing || {} },
-    payment: {
-      ...DEFAULT_SETTINGS.payment,
-      ...rawPayment,
-      requirePhotoAdminApproval: rawPayment.requirePhotoAdminApproval !== false,
-      requireBlankPageAdminApproval: rawPayment.requireBlankPageAdminApproval !== false,
-      requireCustomerPhone: Boolean(rawPayment.requireCustomerPhone),
-      cashfree: { ...DEFAULT_SETTINGS.payment.cashfree, ...rawPayment.cashfree || {} },
-      razorpay: { ...DEFAULT_SETTINGS.payment.razorpay, ...rawPayment.razorpay || {} },
-      phonepe: { ...DEFAULT_SETTINGS.payment.phonepe, ...rawPayment.phonepe || {} },
-      paytm: { ...DEFAULT_SETTINGS.payment.paytm, ...rawPayment.paytm || {} }
-    },
-    printers: { ...DEFAULT_SETTINGS.printers, ...raw?.printers || {} },
-    whatsapp: { ...DEFAULT_SETTINGS.whatsapp, ...raw?.whatsapp || {} },
-    formats: { ...DEFAULT_SETTINGS.formats, ...raw?.formats || {} },
-    loyalty: { ...DEFAULT_SETTINGS.loyalty, ...raw?.loyalty || {} },
-    adsense: {
-      ...DEFAULT_SETTINGS.adsense,
-      ...raw?.adsense || {},
-      manualAds: Array.isArray(raw?.adsense?.manualAds) ? raw.adsense.manualAds : []
-    },
-    websiteTheme: sanitizeWebsiteTheme(raw?.websiteTheme, DEFAULT_SETTINGS.websiteTheme),
-    delivery: {
-      enabled: Boolean(rawDelivery.enabled),
-      minPages: Math.max(1, Math.min(5e3, Math.floor(Number(rawDelivery.minPages ?? 100) || 100))),
-      deliveryCharge: Math.max(0, Math.min(5e3, Number(rawDelivery.deliveryCharge ?? 40) || 0)),
-      cashOnDeliveryEnabled: Boolean(rawDelivery.cashOnDeliveryEnabled),
-      shopLocation: latNum !== void 0 && lngNum !== void 0 ? {
-        lat: latNum,
-        lng: lngNum,
-        address: String(rawShopLoc?.address || "").trim().slice(0, 200)
-      } : void 0
-    },
-    serviceAutoFee: {
-      enabled: Boolean(rawServiceAutoFee.enabled),
-      flatFee: Math.max(0, Math.min(1e4, Math.round((Number(rawServiceAutoFee.flatFee ?? 30) || 0) * 100) / 100)),
-      percentFee: Math.max(0, Math.min(100, Math.round((Number(rawServiceAutoFee.percentFee ?? 0) || 0) * 100) / 100)),
-      autoApplyToNewServices: rawServiceAutoFee.autoApplyToNewServices !== false
-    }
-  };
-}
-function maskSettingsForAdmin(settings) {
-  return {
-    ...settings,
-    payment: {
-      ...settings.payment,
-      cashfree: {
-        enabled: settings.payment.cashfree.enabled,
-        appId: settings.payment.cashfree.appId,
-        secretKey: settings.payment.cashfree.secretKey ? SECRET_MASK : "",
-        secretKeyConfigured: Boolean(settings.payment.cashfree.secretKey)
-      },
-      razorpay: {
-        enabled: settings.payment.razorpay.enabled,
-        keyId: settings.payment.razorpay.keyId,
-        keySecret: settings.payment.razorpay.keySecret ? SECRET_MASK : "",
-        keySecretConfigured: Boolean(settings.payment.razorpay.keySecret)
-      },
-      phonepe: {
-        enabled: settings.payment.phonepe.enabled,
-        merchantId: settings.payment.phonepe.merchantId,
-        saltKey: settings.payment.phonepe.saltKey ? SECRET_MASK : "",
-        saltIndex: settings.payment.phonepe.saltIndex || "1",
-        saltKeyConfigured: Boolean(settings.payment.phonepe.saltKey)
-      },
-      paytm: {
-        enabled: settings.payment.paytm.enabled,
-        merchantId: settings.payment.paytm.merchantId,
-        merchantKey: settings.payment.paytm.merchantKey ? SECRET_MASK : "",
-        websiteName: settings.payment.paytm.websiteName || "WEBSTAGING",
-        merchantKeyConfigured: Boolean(settings.payment.paytm.merchantKey)
-      }
-    }
-  };
-}
-function isShopPcAgentOnline(shop) {
-  if (!shop.agentLastSeenAt) return false;
-  const ts = Date.parse(shop.agentLastSeenAt);
-  if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < 25e3;
-}
-function maskShopForAdmin(shop) {
-  const { ownerAuth, ...safeShop } = shop;
-  return {
-    ...safeShop,
-    ownerPasswordConfigured: Boolean(ownerAuth?.hash),
-    accessPermissions: getEffectiveShopPermissions(shop),
-    pcAgentOnline: isShopPcAgentOnline(shop),
-    settings: maskSettingsForAdmin(shop.settings)
-  };
-}
-function buildPublicPaymentConfig(settings) {
-  const p = settings.payment;
-  return {
-    upiId: p.upiId,
-    upiPayeeName: p.upiPayeeName,
-    upiQrEnabled: p.upiQrEnabled !== false,
-    autoPrintOnPayment: p.autoPrintOnPayment,
-    requirePhotoAdminApproval: p.requirePhotoAdminApproval !== false,
-    requireBlankPageAdminApproval: p.requireBlankPageAdminApproval !== false,
-    requireCustomerPhone: Boolean(p.requireCustomerPhone),
-    sandboxInstantPayEnabled: p.sandboxInstantPayEnabled,
-    activeGateway: p.activeGateway || "upi_qr",
-    gatewayEnvironment: p.gatewayEnvironment || "sandbox",
-    gateways: {
-      cashfree: {
-        enabled: Boolean(p.cashfree?.enabled)
-      },
-      razorpay: {
-        enabled: Boolean(p.razorpay?.enabled),
-        keyId: p.razorpay?.enabled ? p.razorpay.keyId : void 0
-      },
-      phonepe: {
-        enabled: Boolean(p.phonepe?.enabled)
-      },
-      paytm: {
-        enabled: Boolean(p.paytm?.enabled)
-      }
-    }
-  };
-}
-function resolveSecretUpdate(incoming, current) {
-  if (typeof incoming !== "string") return current;
-  const trimmed = incoming.trim();
-  if (trimmed === SECRET_MASK) return current;
-  return trimmed.slice(0, 200);
-}
-function createDefaultPlatformIntegrations() {
-  return {
-    payments: {
-      stripe: { enabled: false, publishableKey: "", secretKey: "", webhookSecret: "" },
-      paypal: { enabled: false, clientId: "", clientSecret: "", mode: "sandbox" },
-      square: { enabled: false, applicationId: "", accessToken: "", locationId: "" },
-      fraudGuard: {
-        enabled: true,
-        maxSingleOrderAmount: 25e3,
-        blockSuspiciousVelocity: true,
-        autoRefundEnabled: false
-      }
-    },
-    auth: {
-      enableCustomerSso: false,
-      requireAdminMfa: false,
-      googleOAuth: { enabled: false, clientId: "", clientSecret: "" },
-      auth0: { enabled: false, domain: "", clientId: "", clientSecret: "" },
-      okta: { enabled: false, issuerUrl: "", clientId: "", clientSecret: "" },
-      firebaseAuth: { enabled: false, projectId: "", webApiKey: "", authDomain: "" }
-    },
-    messaging: {
-      twilio: { enabled: false, accountSid: "", authToken: "", fromNumber: "", whatsappFromNumber: "" },
-      fcm: { enabled: false, vapidKey: "", serverKeyOrJson: "" },
-      whatsappCloudOverride: { enabled: false, phoneNumberId: "", verifyToken: "", accessToken: "" },
-      smtp: {
-        enabled: false,
-        host: "",
-        port: 587,
-        secure: false,
-        username: "",
-        password: "",
-        fromEmail: "",
-        fromName: "PrintFlow"
-      }
-    },
-    crm: {
-      hubspot: { enabled: false, portalId: "", accessToken: "", syncNewCustomers: true, syncServiceRequests: true },
-      zoho: { enabled: false, region: "in", clientId: "", refreshToken: "", syncNewCustomers: true },
-      salesforce: { enabled: false, instanceUrl: "", clientId: "", accessToken: "" },
-      supportWidget: { provider: "none", widgetIdOrLink: "", autoCreateTickets: false }
-    },
-    maps: {
-      googleMaps: {
-        enabled: true,
-        browserApiKey: "",
-        serverGeocodingKey: "",
-        defaultLat: 26.8467,
-        defaultLng: 80.9462,
-        maxDeliveryRadiusKm: 15,
-        fallbackOnQuotaExceeded: true
-      }
-    },
-    analytics: {
-      ga4Enabled: false,
-      ga4MeasurementId: "",
-      firebaseAppId: "",
-      sentryDsn: "",
-      crashlyticsEnabled: false,
-      crashMonitoringEnabled: true
-    },
-    automation: {
-      zapierWebhookUrl: "",
-      makeWebhookUrl: "",
-      n8nWebhookUrl: "",
-      customWebhookUrl: "",
-      webhookSecret: "",
-      enabledEvents: {
-        job_created: true,
-        payment_paid: true,
-        print_completed: true,
-        service_request_submitted: true,
-        customer_registered: true,
-        crash_reported: false
-      }
-    },
-    extras: {
-      storageBackup: { provider: "none", endpointOrBucket: "", accessKey: "", secretKey: "", autoArchiveDays: 30 },
-      accountingGst: {
-        enabled: false,
-        gstin: "",
-        legalName: "",
-        hsnSacCode: "998912",
-        gstRatePercent: 18,
-        tallyOrZohoSyncUrl: ""
-      },
-      system: {
-        googleSiteVerification: "",
-        facebookDomainVerification: "",
-        maintenanceMode: false,
-        maintenanceMessage: ""
-      }
-    },
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
-function mergePlatformIntegrations(raw, preserveFrom) {
-  const def = createDefaultPlatformIntegrations();
-  const prev = preserveFrom || def;
-  const r = raw || {};
-  const cleanStr = (v, max = 240, fallback = "") => typeof v === "string" ? v.trim().slice(0, max) : fallback;
-  const cleanNum = (v, fallback, min, max) => {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return fallback;
-    return Math.min(max, Math.max(min, n));
-  };
-  const cleanBool = (v, fallback) => typeof v === "boolean" ? v : fallback;
-  const rp = r.payments || {};
-  const ra = r.auth || {};
-  const rm = r.messaging || {};
-  const rc = r.crm || {};
-  const rmap = r.maps?.googleMaps || {};
-  const ran = r.analytics || {};
-  const raut = r.automation || {};
-  const rex = r.extras || {};
-  return {
-    payments: {
-      stripe: {
-        enabled: cleanBool(rp.stripe?.enabled, prev.payments.stripe.enabled),
-        publishableKey: cleanStr(rp.stripe?.publishableKey, 200, prev.payments.stripe.publishableKey),
-        secretKey: resolveSecretUpdate(rp.stripe?.secretKey, prev.payments.stripe.secretKey),
-        webhookSecret: resolveSecretUpdate(rp.stripe?.webhookSecret, prev.payments.stripe.webhookSecret)
-      },
-      paypal: {
-        enabled: cleanBool(rp.paypal?.enabled, prev.payments.paypal.enabled),
-        clientId: cleanStr(rp.paypal?.clientId, 200, prev.payments.paypal.clientId),
-        clientSecret: resolveSecretUpdate(rp.paypal?.clientSecret, prev.payments.paypal.clientSecret),
-        mode: rp.paypal?.mode === "live" ? "live" : "sandbox"
-      },
-      square: {
-        enabled: cleanBool(rp.square?.enabled, prev.payments.square.enabled),
-        applicationId: cleanStr(rp.square?.applicationId, 200, prev.payments.square.applicationId),
-        accessToken: resolveSecretUpdate(rp.square?.accessToken, prev.payments.square.accessToken),
-        locationId: cleanStr(rp.square?.locationId, 120, prev.payments.square.locationId)
-      },
-      fraudGuard: {
-        enabled: cleanBool(rp.fraudGuard?.enabled, prev.payments.fraudGuard.enabled),
-        maxSingleOrderAmount: cleanNum(rp.fraudGuard?.maxSingleOrderAmount, prev.payments.fraudGuard.maxSingleOrderAmount, 100, 1e6),
-        blockSuspiciousVelocity: cleanBool(rp.fraudGuard?.blockSuspiciousVelocity, prev.payments.fraudGuard.blockSuspiciousVelocity),
-        autoRefundEnabled: cleanBool(rp.fraudGuard?.autoRefundEnabled, prev.payments.fraudGuard.autoRefundEnabled)
-      }
-    },
-    auth: {
-      enableCustomerSso: cleanBool(ra.enableCustomerSso, prev.auth.enableCustomerSso),
-      requireAdminMfa: cleanBool(ra.requireAdminMfa, prev.auth.requireAdminMfa),
-      googleOAuth: {
-        enabled: cleanBool(ra.googleOAuth?.enabled, prev.auth.googleOAuth.enabled),
-        clientId: cleanStr(ra.googleOAuth?.clientId, 240, prev.auth.googleOAuth.clientId),
-        clientSecret: resolveSecretUpdate(ra.googleOAuth?.clientSecret, prev.auth.googleOAuth.clientSecret)
-      },
-      auth0: {
-        enabled: cleanBool(ra.auth0?.enabled, prev.auth.auth0.enabled),
-        domain: cleanStr(ra.auth0?.domain, 180, prev.auth.auth0.domain),
-        clientId: cleanStr(ra.auth0?.clientId, 200, prev.auth.auth0.clientId),
-        clientSecret: resolveSecretUpdate(ra.auth0?.clientSecret, prev.auth.auth0.clientSecret)
-      },
-      okta: {
-        enabled: cleanBool(ra.okta?.enabled, prev.auth.okta.enabled),
-        issuerUrl: cleanStr(ra.okta?.issuerUrl, 240, prev.auth.okta.issuerUrl),
-        clientId: cleanStr(ra.okta?.clientId, 200, prev.auth.okta.clientId),
-        clientSecret: resolveSecretUpdate(ra.okta?.clientSecret, prev.auth.okta.clientSecret)
-      },
-      firebaseAuth: {
-        enabled: cleanBool(ra.firebaseAuth?.enabled, prev.auth.firebaseAuth.enabled),
-        projectId: cleanStr(ra.firebaseAuth?.projectId, 140, prev.auth.firebaseAuth.projectId),
-        webApiKey: cleanStr(ra.firebaseAuth?.webApiKey, 160, prev.auth.firebaseAuth.webApiKey),
-        authDomain: cleanStr(ra.firebaseAuth?.authDomain, 180, prev.auth.firebaseAuth.authDomain)
-      }
-    },
-    messaging: {
-      twilio: {
-        enabled: cleanBool(rm.twilio?.enabled, prev.messaging.twilio.enabled),
-        accountSid: cleanStr(rm.twilio?.accountSid, 120, prev.messaging.twilio.accountSid),
-        authToken: resolveSecretUpdate(rm.twilio?.authToken, prev.messaging.twilio.authToken),
-        fromNumber: cleanStr(rm.twilio?.fromNumber, 30, prev.messaging.twilio.fromNumber),
-        whatsappFromNumber: cleanStr(rm.twilio?.whatsappFromNumber, 30, prev.messaging.twilio.whatsappFromNumber)
-      },
-      fcm: {
-        enabled: cleanBool(rm.fcm?.enabled, prev.messaging.fcm.enabled),
-        vapidKey: cleanStr(rm.fcm?.vapidKey, 240, prev.messaging.fcm.vapidKey),
-        serverKeyOrJson: resolveSecretUpdate(rm.fcm?.serverKeyOrJson, prev.messaging.fcm.serverKeyOrJson)
-      },
-      whatsappCloudOverride: {
-        enabled: cleanBool(rm.whatsappCloudOverride?.enabled, prev.messaging.whatsappCloudOverride.enabled),
-        phoneNumberId: cleanStr(rm.whatsappCloudOverride?.phoneNumberId, 120, prev.messaging.whatsappCloudOverride.phoneNumberId),
-        verifyToken: resolveSecretUpdate(rm.whatsappCloudOverride?.verifyToken, prev.messaging.whatsappCloudOverride.verifyToken),
-        accessToken: resolveSecretUpdate(rm.whatsappCloudOverride?.accessToken, prev.messaging.whatsappCloudOverride.accessToken)
-      },
-      smtp: {
-        enabled: cleanBool(rm.smtp?.enabled, prev.messaging.smtp.enabled),
-        host: cleanStr(rm.smtp?.host, 180, prev.messaging.smtp.host),
-        port: cleanNum(rm.smtp?.port, prev.messaging.smtp.port, 1, 65535),
-        secure: cleanBool(rm.smtp?.secure, prev.messaging.smtp.secure),
-        username: cleanStr(rm.smtp?.username, 180, prev.messaging.smtp.username),
-        password: resolveSecretUpdate(rm.smtp?.password, prev.messaging.smtp.password),
-        fromEmail: cleanStr(rm.smtp?.fromEmail, 180, prev.messaging.smtp.fromEmail),
-        fromName: cleanStr(rm.smtp?.fromName, 100, prev.messaging.smtp.fromName)
-      }
-    },
-    crm: {
-      hubspot: {
-        enabled: cleanBool(rc.hubspot?.enabled, prev.crm.hubspot.enabled),
-        portalId: cleanStr(rc.hubspot?.portalId, 80, prev.crm.hubspot.portalId),
-        accessToken: resolveSecretUpdate(rc.hubspot?.accessToken, prev.crm.hubspot.accessToken),
-        syncNewCustomers: cleanBool(rc.hubspot?.syncNewCustomers, prev.crm.hubspot.syncNewCustomers),
-        syncServiceRequests: cleanBool(rc.hubspot?.syncServiceRequests, prev.crm.hubspot.syncServiceRequests)
-      },
-      zoho: {
-        enabled: cleanBool(rc.zoho?.enabled, prev.crm.zoho.enabled),
-        region: rc.zoho?.region === "com" || rc.zoho?.region === "eu" ? rc.zoho.region : "in",
-        clientId: cleanStr(rc.zoho?.clientId, 180, prev.crm.zoho.clientId),
-        refreshToken: resolveSecretUpdate(rc.zoho?.refreshToken, prev.crm.zoho.refreshToken),
-        syncNewCustomers: cleanBool(rc.zoho?.syncNewCustomers, prev.crm.zoho.syncNewCustomers)
-      },
-      salesforce: {
-        enabled: cleanBool(rc.salesforce?.enabled, prev.crm.salesforce.enabled),
-        instanceUrl: cleanStr(rc.salesforce?.instanceUrl, 240, prev.crm.salesforce.instanceUrl),
-        clientId: cleanStr(rc.salesforce?.clientId, 200, prev.crm.salesforce.clientId),
-        accessToken: resolveSecretUpdate(rc.salesforce?.accessToken, prev.crm.salesforce.accessToken)
-      },
-      supportWidget: {
-        provider: ["none", "tawk", "crisp", "freshdesk", "whatsapp"].includes(String(rc.supportWidget?.provider)) ? rc.supportWidget?.provider : prev.crm.supportWidget.provider,
-        widgetIdOrLink: cleanStr(rc.supportWidget?.widgetIdOrLink, 240, prev.crm.supportWidget.widgetIdOrLink),
-        autoCreateTickets: cleanBool(rc.supportWidget?.autoCreateTickets, prev.crm.supportWidget.autoCreateTickets)
-      }
-    },
-    maps: {
-      googleMaps: {
-        enabled: cleanBool(rmap.enabled, prev.maps.googleMaps.enabled),
-        browserApiKey: cleanStr(rmap.browserApiKey, 180, prev.maps.googleMaps.browserApiKey),
-        serverGeocodingKey: resolveSecretUpdate(rmap.serverGeocodingKey, prev.maps.googleMaps.serverGeocodingKey),
-        defaultLat: cleanNum(rmap.defaultLat, prev.maps.googleMaps.defaultLat, -90, 90),
-        defaultLng: cleanNum(rmap.defaultLng, prev.maps.googleMaps.defaultLng, -180, 180),
-        maxDeliveryRadiusKm: cleanNum(rmap.maxDeliveryRadiusKm, prev.maps.googleMaps.maxDeliveryRadiusKm, 1, 200),
-        fallbackOnQuotaExceeded: cleanBool(rmap.fallbackOnQuotaExceeded, prev.maps.googleMaps.fallbackOnQuotaExceeded)
-      }
-    },
-    analytics: {
-      ga4Enabled: cleanBool(ran.ga4Enabled, prev.analytics.ga4Enabled),
-      ga4MeasurementId: cleanStr(ran.ga4MeasurementId, 40, prev.analytics.ga4MeasurementId).toUpperCase(),
-      firebaseAppId: cleanStr(ran.firebaseAppId, 160, prev.analytics.firebaseAppId),
-      sentryDsn: cleanStr(ran.sentryDsn, 260, prev.analytics.sentryDsn),
-      crashlyticsEnabled: cleanBool(ran.crashlyticsEnabled, prev.analytics.crashlyticsEnabled),
-      crashMonitoringEnabled: cleanBool(ran.crashMonitoringEnabled, prev.analytics.crashMonitoringEnabled)
-    },
-    automation: {
-      zapierWebhookUrl: cleanStr(raut.zapierWebhookUrl, 300, prev.automation.zapierWebhookUrl),
-      makeWebhookUrl: cleanStr(raut.makeWebhookUrl, 300, prev.automation.makeWebhookUrl),
-      n8nWebhookUrl: cleanStr(raut.n8nWebhookUrl, 300, prev.automation.n8nWebhookUrl),
-      customWebhookUrl: cleanStr(raut.customWebhookUrl, 300, prev.automation.customWebhookUrl),
-      webhookSecret: resolveSecretUpdate(raut.webhookSecret, prev.automation.webhookSecret),
-      enabledEvents: {
-        job_created: cleanBool(raut.enabledEvents?.job_created, prev.automation.enabledEvents.job_created),
-        payment_paid: cleanBool(raut.enabledEvents?.payment_paid, prev.automation.enabledEvents.payment_paid),
-        print_completed: cleanBool(raut.enabledEvents?.print_completed, prev.automation.enabledEvents.print_completed),
-        service_request_submitted: cleanBool(raut.enabledEvents?.service_request_submitted, prev.automation.enabledEvents.service_request_submitted),
-        customer_registered: cleanBool(raut.enabledEvents?.customer_registered, prev.automation.enabledEvents.customer_registered),
-        crash_reported: cleanBool(raut.enabledEvents?.crash_reported, prev.automation.enabledEvents.crash_reported)
-      }
-    },
-    extras: {
-      storageBackup: {
-        provider: ["none", "s3", "r2", "gdrive"].includes(String(rex.storageBackup?.provider)) ? rex.storageBackup?.provider : prev.extras.storageBackup.provider,
-        endpointOrBucket: cleanStr(rex.storageBackup?.endpointOrBucket, 240, prev.extras.storageBackup.endpointOrBucket),
-        accessKey: cleanStr(rex.storageBackup?.accessKey, 180, prev.extras.storageBackup.accessKey),
-        secretKey: resolveSecretUpdate(rex.storageBackup?.secretKey, prev.extras.storageBackup.secretKey),
-        autoArchiveDays: cleanNum(rex.storageBackup?.autoArchiveDays, prev.extras.storageBackup.autoArchiveDays, 1, 3650)
-      },
-      accountingGst: {
-        enabled: cleanBool(rex.accountingGst?.enabled, prev.extras.accountingGst.enabled),
-        gstin: cleanStr(rex.accountingGst?.gstin, 20, prev.extras.accountingGst.gstin).toUpperCase(),
-        legalName: cleanStr(rex.accountingGst?.legalName, 140, prev.extras.accountingGst.legalName),
-        hsnSacCode: cleanStr(rex.accountingGst?.hsnSacCode, 20, prev.extras.accountingGst.hsnSacCode) || "998912",
-        gstRatePercent: cleanNum(rex.accountingGst?.gstRatePercent, prev.extras.accountingGst.gstRatePercent, 0, 28),
-        tallyOrZohoSyncUrl: cleanStr(rex.accountingGst?.tallyOrZohoSyncUrl, 300, prev.extras.accountingGst.tallyOrZohoSyncUrl)
-      },
-      system: {
-        googleSiteVerification: cleanStr(rex.system?.googleSiteVerification, 140, prev.extras.system.googleSiteVerification),
-        facebookDomainVerification: cleanStr(rex.system?.facebookDomainVerification, 140, prev.extras.system.facebookDomainVerification),
-        maintenanceMode: cleanBool(rex.system?.maintenanceMode, prev.extras.system.maintenanceMode),
-        maintenanceMessage: cleanStr(rex.system?.maintenanceMessage, 280, prev.extras.system.maintenanceMessage)
-      }
-    },
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
-function maskPlatformIntegrationsForAdmin(cfg) {
-  return {
-    ...cfg,
-    payments: {
-      ...cfg.payments,
-      stripe: {
-        ...cfg.payments.stripe,
-        secretKey: cfg.payments.stripe.secretKey ? SECRET_MASK : "",
-        secretKeyConfigured: Boolean(cfg.payments.stripe.secretKey),
-        webhookSecret: cfg.payments.stripe.webhookSecret ? SECRET_MASK : "",
-        webhookSecretConfigured: Boolean(cfg.payments.stripe.webhookSecret)
-      },
-      paypal: {
-        ...cfg.payments.paypal,
-        clientSecret: cfg.payments.paypal.clientSecret ? SECRET_MASK : "",
-        clientSecretConfigured: Boolean(cfg.payments.paypal.clientSecret)
-      },
-      square: {
-        ...cfg.payments.square,
-        accessToken: cfg.payments.square.accessToken ? SECRET_MASK : "",
-        accessTokenConfigured: Boolean(cfg.payments.square.accessToken)
-      }
-    },
-    auth: {
-      ...cfg.auth,
-      googleOAuth: {
-        ...cfg.auth.googleOAuth,
-        clientSecret: cfg.auth.googleOAuth.clientSecret ? SECRET_MASK : "",
-        clientSecretConfigured: Boolean(cfg.auth.googleOAuth.clientSecret)
-      },
-      auth0: {
-        ...cfg.auth.auth0,
-        clientSecret: cfg.auth.auth0.clientSecret ? SECRET_MASK : "",
-        clientSecretConfigured: Boolean(cfg.auth.auth0.clientSecret)
-      },
-      okta: {
-        ...cfg.auth.okta,
-        clientSecret: cfg.auth.okta.clientSecret ? SECRET_MASK : "",
-        clientSecretConfigured: Boolean(cfg.auth.okta.clientSecret)
-      }
-    },
-    messaging: {
-      ...cfg.messaging,
-      twilio: {
-        ...cfg.messaging.twilio,
-        authToken: cfg.messaging.twilio.authToken ? SECRET_MASK : "",
-        authTokenConfigured: Boolean(cfg.messaging.twilio.authToken)
-      },
-      fcm: {
-        ...cfg.messaging.fcm,
-        serverKeyOrJson: cfg.messaging.fcm.serverKeyOrJson ? SECRET_MASK : "",
-        serverKeyConfigured: Boolean(cfg.messaging.fcm.serverKeyOrJson)
-      },
-      whatsappCloudOverride: {
-        ...cfg.messaging.whatsappCloudOverride,
-        verifyToken: cfg.messaging.whatsappCloudOverride.verifyToken ? SECRET_MASK : "",
-        verifyTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.verifyToken),
-        accessToken: cfg.messaging.whatsappCloudOverride.accessToken ? SECRET_MASK : "",
-        accessTokenConfigured: Boolean(cfg.messaging.whatsappCloudOverride.accessToken)
-      },
-      smtp: {
-        ...cfg.messaging.smtp,
-        password: cfg.messaging.smtp.password ? SECRET_MASK : "",
-        passwordConfigured: Boolean(cfg.messaging.smtp.password)
-      }
-    },
-    crm: {
-      ...cfg.crm,
-      hubspot: {
-        ...cfg.crm.hubspot,
-        accessToken: cfg.crm.hubspot.accessToken ? SECRET_MASK : "",
-        accessTokenConfigured: Boolean(cfg.crm.hubspot.accessToken)
-      },
-      zoho: {
-        ...cfg.crm.zoho,
-        refreshToken: cfg.crm.zoho.refreshToken ? SECRET_MASK : "",
-        refreshTokenConfigured: Boolean(cfg.crm.zoho.refreshToken)
-      },
-      salesforce: {
-        ...cfg.crm.salesforce,
-        accessToken: cfg.crm.salesforce.accessToken ? SECRET_MASK : "",
-        accessTokenConfigured: Boolean(cfg.crm.salesforce.accessToken)
-      }
-    },
-    maps: {
-      googleMaps: {
-        ...cfg.maps.googleMaps,
-        serverGeocodingKey: cfg.maps.googleMaps.serverGeocodingKey ? SECRET_MASK : "",
-        serverGeocodingKeyConfigured: Boolean(cfg.maps.googleMaps.serverGeocodingKey)
-      }
-    },
-    automation: {
-      ...cfg.automation,
-      webhookSecret: cfg.automation.webhookSecret ? SECRET_MASK : "",
-      webhookSecretConfigured: Boolean(cfg.automation.webhookSecret)
-    },
-    extras: {
-      ...cfg.extras,
-      storageBackup: {
-        ...cfg.extras.storageBackup,
-        secretKey: cfg.extras.storageBackup.secretKey ? SECRET_MASK : "",
-        secretKeyConfigured: Boolean(cfg.extras.storageBackup.secretKey)
-      }
-    }
-  };
-}
-function buildPublicPlatformIntegrations(cfg) {
-  const ga4Clean = /^G-[A-Z0-9]{6,14}$/i.test(cfg.analytics.ga4MeasurementId || "") ? cfg.analytics.ga4MeasurementId : "";
-  return {
-    ga4Enabled: Boolean(cfg.analytics.ga4Enabled && ga4Clean),
-    ga4MeasurementId: ga4Clean,
-    crashMonitoringEnabled: Boolean(cfg.analytics.crashMonitoringEnabled),
-    mapsBrowserKey: cfg.maps.googleMaps.enabled ? cfg.maps.googleMaps.browserApiKey : "",
-    defaultLat: cfg.maps.googleMaps.defaultLat || 26.8467,
-    defaultLng: cfg.maps.googleMaps.defaultLng || 80.9462,
-    supportWidget: {
-      provider: cfg.crm.supportWidget.provider,
-      widgetIdOrLink: cfg.crm.supportWidget.widgetIdOrLink
-    },
-    maintenanceMode: Boolean(cfg.extras.system.maintenanceMode),
-    maintenanceMessage: cfg.extras.system.maintenanceMessage || "",
-    googleSiteVerification: cfg.extras.system.googleSiteVerification || "",
-    facebookDomainVerification: cfg.extras.system.facebookDomainVerification || "",
-    gstEnabled: Boolean(cfg.extras.accountingGst.enabled),
-    gstRatePercent: cfg.extras.accountingGst.gstRatePercent || 18,
-    gstin: cfg.extras.accountingGst.gstin || "",
-    authProviders: {
-      customerSso: Boolean(cfg.auth.enableCustomerSso),
-      googleEnabled: Boolean(cfg.auth.googleOAuth.enabled && cfg.auth.googleOAuth.clientId),
-      auth0Enabled: Boolean(cfg.auth.auth0.enabled && cfg.auth.auth0.domain && cfg.auth.auth0.clientId),
-      oktaEnabled: Boolean(cfg.auth.okta.enabled && cfg.auth.okta.issuerUrl && cfg.auth.okta.clientId),
-      firebaseEnabled: Boolean(cfg.auth.firebaseAuth.enabled && cfg.auth.firebaseAuth.projectId)
-    }
-  };
-}
-function isSafeExternalHttpUrl(rawUrl) {
-  const trimmed = (rawUrl || "").trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    const host = parsed.hostname.toLowerCase();
-    if (!host || host === "localhost" || host === "0.0.0.0" || host === "::1" || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal" || host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-async function sendSignedWebhookPost(target, url, eventName, payload, secret) {
-  const id = crypto.randomUUID();
-  const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-  const safePreview = url.replace(/([?&](token|key|secret)=)[^&]+/gi, "$1****").slice(0, 90);
-  if (!isSafeExternalHttpUrl(url)) {
-    return {
-      id,
-      event: eventName,
-      target,
-      urlPreview: safePreview,
-      ok: false,
-      statusCode: 0,
-      message: "Blocked unsafe or invalid external URL (must be public https/http).",
-      timestamp
-    };
-  }
-  const bodyStr = JSON.stringify({
-    event: eventName,
-    app: "PrintFlow",
-    timestamp,
-    data: payload
-  });
-  const headers = {
-    "Content-Type": "application/json",
-    "X-PrintFlow-Event": eventName
-  };
-  if (secret) {
-    const sig = crypto.createHmac("sha256", secret).update(bodyStr).digest("hex");
-    headers["X-PrintFlow-Signature"] = `sha256=${sig}`;
-  }
-  try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body: bodyStr,
-      signal: AbortSignal.timeout(7e3)
-    });
-    return {
-      id,
-      event: eventName,
-      target,
-      urlPreview: safePreview,
-      ok: resp.ok,
-      statusCode: resp.status,
-      message: resp.ok ? `HTTP ${resp.status} Delivered` : `HTTP ${resp.status} Failed`,
-      timestamp
-    };
-  } catch (err) {
-    return {
-      id,
-      event: eventName,
-      target,
-      urlPreview: safePreview,
-      ok: false,
-      statusCode: 0,
-      message: err instanceof Error ? err.message.slice(0, 140) : "Network dispatch failed",
-      timestamp
-    };
-  }
-}
-function appendWebhookLog(log) {
-  store.webhookLogs.unshift(log);
-  if (store.webhookLogs.length > 50) {
-    store.webhookLogs = store.webhookLogs.slice(0, 50);
-  }
-}
-async function dispatchAutomationWebhooks(eventName, payload, targetFilter) {
-  if (!store?.platformIntegrations) return [];
-  const cfg = store.platformIntegrations;
-  if (eventName !== "test_ping" && !cfg.automation.enabledEvents[eventName]) {
-    return [];
-  }
-  const targets = [
-    { name: "zapier", url: cfg.automation.zapierWebhookUrl },
-    { name: "make", url: cfg.automation.makeWebhookUrl },
-    { name: "n8n", url: cfg.automation.n8nWebhookUrl },
-    { name: "custom", url: cfg.automation.customWebhookUrl }
-  ].filter((t) => Boolean(t.url && (!targetFilter || targetFilter === t.name)));
-  const results = [];
-  for (const tgt of targets) {
-    const resLog = await sendSignedWebhookPost(
-      tgt.name,
-      tgt.url,
-      eventName,
-      payload,
-      cfg.automation.webhookSecret
-    );
-    appendWebhookLog(resLog);
-    results.push(resLog);
-  }
-  if (eventName === "customer_registered" && cfg.crm.hubspot.enabled && cfg.crm.hubspot.syncNewCustomers && cfg.crm.hubspot.accessToken || targetFilter === "hubspot" && cfg.crm.hubspot.accessToken) {
-    const hsId = crypto.randomUUID();
-    const ts = (/* @__PURE__ */ new Date()).toISOString();
-    try {
-      const hsResp = await fetch("https://api.hubapi.com/crm/v3/objects/contacts", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${cfg.crm.hubspot.accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          properties: {
-            firstname: String(payload.customerName || payload.name || "PrintFlow Customer"),
-            phone: String(payload.customerPhone || payload.phone || ""),
-            lifecyclestage: "lead"
-          }
-        }),
-        signal: AbortSignal.timeout(7e3)
-      });
-      const log = {
-        id: hsId,
-        event: eventName,
-        target: "hubspot",
-        urlPreview: "api.hubapi.com/crm/v3/objects/contacts",
-        ok: hsResp.ok || hsResp.status === 409,
-        statusCode: hsResp.status,
-        message: hsResp.ok ? "HubSpot Contact Synced" : hsResp.status === 409 ? "HubSpot Contact Already Exists" : `HubSpot HTTP ${hsResp.status}`,
-        timestamp: ts
-      };
-      appendWebhookLog(log);
-      results.push(log);
-    } catch (err) {
-      const log = {
-        id: hsId,
-        event: eventName,
-        target: "hubspot",
-        urlPreview: "api.hubapi.com/crm/v3/objects/contacts",
-        ok: false,
-        statusCode: 0,
-        message: err instanceof Error ? err.message.slice(0, 140) : "HubSpot network error",
-        timestamp: ts
-      };
-      appendWebhookLog(log);
-      results.push(log);
-    }
-  }
-  if ((eventName === "payment_paid" && cfg.extras.accountingGst.enabled || targetFilter === "tally") && cfg.extras.accountingGst.tallyOrZohoSyncUrl) {
-    const accLog = await sendSignedWebhookPost(
-      "accounting_gst",
-      cfg.extras.accountingGst.tallyOrZohoSyncUrl,
-      eventName,
-      {
-        ...payload,
-        gstin: cfg.extras.accountingGst.gstin,
-        hsnSacCode: cfg.extras.accountingGst.hsnSacCode,
-        gstRatePercent: cfg.extras.accountingGst.gstRatePercent
-      },
-      cfg.automation.webhookSecret
-    );
-    appendWebhookLog(accLog);
-    results.push(accLog);
-  }
-  if (results.length > 0) {
-    saveStore(store);
-  }
-  return results;
-}
-function createDefaultShop(overrides) {
-  return {
-    id: "shop-main",
-    slug: "main",
-    active: true,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-    agentKey: crypto.randomBytes(24).toString("hex"),
-    accessPermissions: { ...DEFAULT_SHOP_ACCESS_PERMISSIONS },
-    settings: mergeSettings(overrides)
-  };
-}
-function slugify(input) {
-  const cleaned = input.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
-  return cleaned || `shop-${crypto.randomInt(100, 999)}`;
-}
-function loadStore() {
-  const tryParseStoreFile = (filePath) => {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, "utf8");
-    if (!raw.trim()) return null;
-    return JSON.parse(raw);
-  };
-  let parsed = null;
-  try {
-    parsed = tryParseStoreFile(STORE_PATH);
-  } catch (err) {
-    console.error("Failed to parse store.json, trying store.backup.json:", err);
-    try {
-      if (fs.existsSync(STORE_PATH)) {
-        fs.copyFileSync(STORE_PATH, path.resolve(DATA_DIR, `store.corrupt.${Date.now()}.json`));
-      }
-      parsed = tryParseStoreFile(STORE_BACKUP_PATH);
-    } catch (backupErr) {
-      console.error("Backup store recovery also failed:", backupErr);
-    }
-  }
-  if (parsed) {
-    try {
-      let shops = [];
-      if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
-        shops = parsed.shops.map((s) => ({
-          id: s.id || crypto.randomUUID(),
-          slug: s.slug || slugify(s.settings?.shopName || "branch"),
-          active: s.active !== false,
-          createdAt: s.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-          agentKey: s.agentKey || crypto.randomBytes(24).toString("hex"),
-          ownerAuth: s.ownerAuth && s.ownerAuth.hash ? s.ownerAuth : null,
-          accessPermissions: sanitizeShopAccessPermissions(s.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS),
-          settings: mergeSettings(s.settings),
-          reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : void 0,
-          registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : void 0,
-          printersSyncedAt: typeof s.printersSyncedAt === "string" ? s.printersSyncedAt : void 0,
-          agentLastSeenAt: typeof s.agentLastSeenAt === "string" ? s.agentLastSeenAt : void 0,
-          agentDeviceName: typeof s.agentDeviceName === "string" ? s.agentDeviceName : void 0
-        }));
-      } else {
-        shops = [createDefaultShop(parsed.settings)];
-      }
-      const defaultShop2 = shops[0];
-      const jobs = Array.isArray(parsed.jobs) ? parsed.jobs.map((j) => ({
-        ...j,
-        shopId: j.shopId || defaultShop2.id,
-        shopName: j.shopName || defaultShop2.settings.shopName
-      })) : [];
-      const whatsappLogs = Array.isArray(parsed.whatsappLogs) ? parsed.whatsappLogs.map((l) => ({
-        ...l,
-        shopId: l.shopId || defaultShop2.id,
-        shopName: l.shopName || defaultShop2.settings.shopName
-      })) : [];
-      const loyaltyAccounts = parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === "object" ? parsed.loyaltyAccounts : {};
-      const customerAccounts = parsed.customerAccounts && typeof parsed.customerAccounts === "object" ? parsed.customerAccounts : {};
-      const rawPlat = parsed.platformSettings;
-      const platformSettings = {
-        adminCommissionUpiId: String(rawPlat?.adminCommissionUpiId || "").trim().slice(0, 80),
-        adminCommissionPayeeName: String(rawPlat?.adminCommissionPayeeName || "PrintFlow Main Admin").trim().slice(0, 80) || "PrintFlow Main Admin",
-        commissionNote: String(
-          rawPlat?.commissionNote || "Pay pending admin commission via UPI QR & submit UTR for verification."
-        ).trim().slice(0, 240)
-      };
-      const commissionPayouts = Array.isArray(
-        parsed.commissionPayouts
-      ) ? parsed.commissionPayouts : [];
-      const rawExtended = parsed;
-      const batches = Array.isArray(rawExtended.batches) ? rawExtended.batches : [];
-      const services = Array.isArray(rawExtended.services) ? rawExtended.services : shops.flatMap((s) => createDefaultDigitalServicesForShop(s.id));
-      const posts = Array.isArray(rawExtended.posts) ? rawExtended.posts : [];
-      const serviceRequests = Array.isArray(rawExtended.serviceRequests) ? rawExtended.serviceRequests : [];
-      const announcements = Array.isArray(rawExtended.announcements) ? rawExtended.announcements : [];
-      const platformIntegrations = mergePlatformIntegrations(rawExtended.platformIntegrations || null);
-      const crashLogs = Array.isArray(rawExtended.crashLogs) ? rawExtended.crashLogs.slice(0, 50) : [];
-      const webhookLogs = Array.isArray(rawExtended.webhookLogs) ? rawExtended.webhookLogs.slice(0, 50) : [];
-      const rawAutoTemplates = Array.isArray(
-        rawExtended.formAutomationTemplates
-      ) ? rawExtended.formAutomationTemplates : createDefaultFormAutomationTemplates();
-      const formAutomationTemplates = upgradeFormAutomationTemplatesList(
-        rawAutoTemplates,
-        true
-      ).templates;
-      const formAutomationRuns = Array.isArray(rawExtended.formAutomationRuns) ? rawExtended.formAutomationRuns.slice(0, 40) : [];
-      const installedAutomationBrowsers = sanitizeInstalledBrowsers(
-        rawExtended.installedAutomationBrowsers
-      );
-      const automationBrowserPreference = sanitizeBrowserPreference(
-        rawExtended.automationBrowserPreference
-      );
-      const chatMessages = Array.isArray(rawExtended.chatMessages) ? rawExtended.chatMessages.slice(-1e3) : [];
-      const callSignals = Array.isArray(rawExtended.callSignals) ? rawExtended.callSignals.slice(-200) : [];
-      const voiceCallSettings = {
-        enabled: rawExtended.voiceCallSettings?.enabled !== false,
-        ...typeof rawExtended.voiceCallSettings?.updatedAt === "string" ? { updatedAt: rawExtended.voiceCallSettings.updatedAt } : {}
-      };
-      const processedMutationIds = Array.isArray(rawExtended.processedMutationIds) ? rawExtended.processedMutationIds.slice(-300) : [];
-      const migrated = {
-        shops,
-        jobs,
-        batches,
-        services,
-        posts,
-        serviceRequests,
-        announcements,
-        whatsappLogs,
-        loyaltyAccounts,
-        customerAccounts,
-        adminAuth: parsed.adminAuth || null,
-        platformSettings,
-        commissionPayouts,
-        platformIntegrations,
-        crashLogs,
-        webhookLogs,
-        formAutomationTemplates,
-        formAutomationRuns,
-        installedAutomationBrowsers,
-        automationBrowserPreference,
-        chatMessages,
-        callSignals,
-        voiceCallSettings,
-        processedMutationIds
-      };
-      saveStore(migrated);
-      return migrated;
-    } catch (err) {
-      console.error("Failed to normalize loaded store:", err);
-    }
-  }
-  const defaultShop = createDefaultShop();
-  const initial = {
-    shops: [defaultShop],
-    jobs: [],
-    batches: [],
-    services: createDefaultDigitalServicesForShop(defaultShop.id),
-    posts: [],
-    serviceRequests: [],
-    announcements: [],
-    whatsappLogs: [],
-    loyaltyAccounts: {},
-    customerAccounts: {},
-    adminAuth: null,
-    platformSettings: {
-      adminCommissionUpiId: "",
-      adminCommissionPayeeName: "PrintFlow Main Admin",
-      commissionNote: "Pay pending admin commission via UPI QR & submit UTR for verification."
-    },
-    commissionPayouts: [],
-    platformIntegrations: createDefaultPlatformIntegrations(),
-    crashLogs: [],
-    webhookLogs: [],
-    formAutomationTemplates: createDefaultFormAutomationTemplates(),
-    formAutomationRuns: [],
-    installedAutomationBrowsers: [],
-    automationBrowserPreference: { mode: "auto" },
-    chatMessages: [],
-    callSignals: [],
-    voiceCallSettings: { enabled: true, updatedAt: (/* @__PURE__ */ new Date()).toISOString() },
-    processedMutationIds: []
-  };
-  saveStore(initial);
-  return initial;
-}
-function saveStore(data) {
-  const serialized = JSON.stringify(data, null, 2);
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, serialized, "utf8");
-  fs.renameSync(tmpPath, STORE_PATH);
-  try {
-    const backupTmp = `${STORE_BACKUP_PATH}.tmp`;
-    fs.writeFileSync(backupTmp, serialized, "utf8");
-    fs.renameSync(backupTmp, STORE_BACKUP_PATH);
-  } catch {
-  }
-}
-var store = loadStore();
-function resolveShop(idOrSlug) {
-  const q = (idOrSlug || "").trim().toLowerCase();
-  if (q) {
-    const found = store.shops.find(
-      (s) => s.active && (s.id.toLowerCase() === q || s.slug.toLowerCase() === q)
-    );
-    if (found) return found;
-  }
-  return store.shops.find((s) => s.active) || store.shops[0];
-}
-function getPublicShops() {
-  return store.shops.filter((s) => s.active).map((s) => ({
-    id: s.id,
-    slug: s.slug,
-    shopName: s.settings.shopName,
-    shopAddress: s.settings.shopAddress,
-    upiId: s.settings.payment.upiId,
-    whatsappNumber: s.settings.whatsapp.businessNumber,
-    whatsappEnabled: s.settings.whatsapp.enabled
-  }));
-}
-var sseClients = /* @__PURE__ */ new Set();
-function broadcastEvent(event, payload) {
-  const frame = `event: ${event}
-data: ${JSON.stringify(payload)}
-
-`;
-  for (const res of sseClients) {
-    try {
-      res.write(frame);
-    } catch {
-      sseClients.delete(res);
-    }
-  }
-}
-function normalizePhoneKey(phone) {
-  const digits = (phone || "").replace(/\D/g, "");
-  if (digits.length < 6) return "";
-  return digits.length > 10 ? digits.slice(-10) : digits;
-}
-function computeJobLoyaltyPoints(printablePages, copies, totalAmount, loyaltyCfg) {
-  if (!loyaltyCfg.enabled || loyaltyCfg.earnRate <= 0) return 0;
-  let raw = 0;
-  if (loyaltyCfg.earnMode === "per_page") {
-    raw = printablePages * Math.max(1, copies) * loyaltyCfg.earnRate;
-  } else if (loyaltyCfg.earnMode === "per_job") {
-    raw = loyaltyCfg.earnRate;
-  } else {
-    raw = totalAmount * loyaltyCfg.earnRate;
-  }
-  return Math.max(1, Math.floor(raw));
-}
-function creditLoyaltyAccount(phone, customerName, points, countJob) {
-  const key = normalizePhoneKey(phone);
-  if (!key || points <= 0) return 0;
-  const existing = store.loyaltyAccounts[key];
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  if (existing) {
-    existing.points += points;
-    existing.totalEarned += points;
-    if (countJob) existing.totalJobsCompleted += 1;
-    if (customerName && customerName !== "Walk-in Customer") {
-      existing.customerName = customerName;
-    }
-    existing.updatedAt = now;
-    return existing.points;
-  }
-  const created = {
-    phone: key,
-    customerName: customerName || "PrintFlow Member",
-    points,
-    totalJobsCompleted: countJob ? 1 : 0,
-    totalEarned: points,
-    updatedAt: now
-  };
-  store.loyaltyAccounts[key] = created;
-  return created.points;
-}
-function awardLoyaltyPointsForJob(job) {
-  if (job.paymentStatus !== "paid" || job.printStatus !== "completed" || job.loyaltyAwarded) {
-    return;
-  }
-  void dispatchAutomationWebhooks("print_completed", {
-    jobId: job.id,
-    code: job.code,
-    shopId: job.shopId,
-    shopName: job.shopName,
-    customerName: job.customerName,
-    customerPhone: maskPhone(job.customerPhone),
-    printablePages: job.printablePages,
-    copies: job.options.copies,
-    totalAmount: job.pricingBreakdown?.totalAmount ?? 0,
-    assignedPrinter: job.assignedPrinter
-  });
-  if (job.paymentMethod === "loyalty_points" || job.paymentMethod === "admin_free" || Number(job.pricingBreakdown?.totalAmount || 0) <= 0) {
-    job.loyaltyPointsEarned = 0;
-    job.loyaltyAwarded = true;
-    return;
-  }
-  const shop = resolveShop(job.shopId);
-  const points = computeJobLoyaltyPoints(
-    job.printablePages,
-    job.options.copies,
-    job.pricingBreakdown.totalAmount,
-    shop.settings.loyalty
-  );
-  job.loyaltyPointsEarned = points;
-  job.loyaltyAwarded = true;
-  if (points > 0) {
-    const key = normalizePhoneKey(job.customerPhone);
-    if (key) {
-      job.loyaltyCustomerBalance = creditLoyaltyAccount(
-        job.customerPhone,
-        job.customerName,
-        points,
-        true
-      );
-    }
-  }
-}
-function applyJobCommission(job, shop) {
-  const method = job.paymentMethod || "";
-  const gross = Number(job.pricingBreakdown?.totalAmount || 0);
-  void dispatchAutomationWebhooks("payment_paid", {
-    jobId: job.id,
-    code: job.code,
-    shopId: job.shopId,
-    shopName: job.shopName,
-    customerName: job.customerName,
-    paymentMethod: method,
-    amount: gross,
-    utrNumber: job.utrNumber || ""
-  });
-  if (method === "admin_free" || method === "loyalty_points" || gross <= 0) {
-    job.commissionPercent = 0;
-    job.commissionAmount = 0;
-    job.shopNetAmount = 0;
-    return;
-  }
-  const pct = Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0));
-  const comm = Math.round(gross * pct / 100 * 100) / 100;
-  const net2 = Math.max(0, Math.round((gross - comm) * 100) / 100);
-  job.commissionPercent = pct;
-  job.commissionAmount = comm;
-  job.shopNetAmount = net2;
-}
-function getJobCommissionMetrics(job) {
-  if (job.paymentStatus !== "paid") {
-    return { grossMoney: 0, commission: 0, shopNet: 0 };
-  }
-  if (job.paymentMethod === "admin_free" || job.paymentMethod === "loyalty_points") {
-    return { grossMoney: 0, commission: 0, shopNet: 0 };
-  }
-  const grossMoney = Math.max(0, Number(job.pricingBreakdown?.totalAmount || 0));
-  const commission = Math.max(0, Math.min(grossMoney, Number(job.commissionAmount || 0)));
-  const shopNet = typeof job.shopNetAmount === "number" ? Math.max(0, Math.round(job.shopNetAmount * 100) / 100) : Math.max(0, Math.round((grossMoney - commission) * 100) / 100);
-  return { grossMoney, commission, shopNet };
-}
-function maskPhone(phone) {
-  const cleaned = phone.trim();
-  if (cleaned.length <= 4) return "\u2022\u2022\u2022\u2022";
-  return `${cleaned.slice(0, 3)}\u2022\u2022\u2022\u2022${cleaned.slice(-4)}`;
-}
-function sanitizeJobForPublic(job) {
-  const key = normalizePhoneKey(job.customerPhone);
-  const account = key ? store.loyaltyAccounts[key] : void 0;
-  const {
-    printSubsetFilename: _omitSubset,
-    commissionPercent: _omitCommPct,
-    commissionAmount: _omitCommAmt,
-    shopNetAmount: _omitNetAmt,
-    ...safeJob
-  } = job;
-  const safeDeliveryAddress = job.deliveryAddress ? {
-    ...job.deliveryAddress,
-    phone: job.deliveryAddress.phone ? maskPhone(job.deliveryAddress.phone) : ""
-  } : void 0;
-  return {
-    ...safeJob,
-    customerPhone: job.customerPhone ? maskPhone(job.customerPhone) : "",
-    deliveryAddress: safeDeliveryAddress,
-    loyaltyCustomerBalance: account ? account.points : job.loyaltyCustomerBalance
-  };
-}
-function getEnvPasscode() {
-  return (process.env.ADMIN_PASSCODE || "").trim();
-}
-function hashPasscode(passcode, saltHex) {
-  const salt = saltHex || crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(passcode, salt, 64).toString("hex");
-  return { salt, hash: derived, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
-}
-function verifyHashRecord(passcode, record) {
-  if (!record || !record.salt || !record.hash) return false;
-  const candidate = crypto.scryptSync(passcode, record.salt, 64);
-  const stored = Buffer.from(record.hash, "hex");
-  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
-}
-function verifyPasscode(passcode) {
-  const envPass = getEnvPasscode();
-  if (envPass.length > 0) {
-    const a = Buffer.from(passcode);
-    const b = Buffer.from(envPass);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
-  return verifyHashRecord(passcode, store.adminAuth);
-}
-function signSessionToken(role = "super_admin", shopId = null) {
-  const payload = Buffer.from(
-    JSON.stringify({
-      sub: "admin_console",
-      role,
-      shopId: role === "shop_owner" ? shopId : null,
-      iat: Date.now(),
-      exp: Date.now() + 1e3 * 60 * 60 * 12
-    })
-  ).toString("base64url");
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
-  return `${payload}.${sig}`;
-}
-function verifySessionToken(token) {
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [payload, sig] = parts;
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (typeof decoded.exp !== "number" || decoded.exp <= Date.now()) return null;
-    if (decoded.role === "super_admin") {
-      return { role: "super_admin", shopId: null };
-    }
-    if (decoded.role === "shop_owner" && typeof decoded.shopId === "string" && decoded.shopId) {
-      const ownsShop = store.shops.some((s) => s.id === decoded.shopId);
-      if (!ownsShop) return null;
-      return { role: "shop_owner", shopId: decoded.shopId };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-function extractBearerToken(req) {
-  const authHeader = req.headers.authorization || "";
-  if (authHeader.startsWith("Bearer ")) {
-    return authHeader.slice(7).trim();
-  }
-  return "";
-}
-function getAdminSession(req) {
-  const cached = req.adminSession;
-  if (cached) return cached;
-  return { role: "super_admin", shopId: null };
-}
-function requireAdmin(req, res, next) {
-  const token = extractBearerToken(req);
-  const session = token ? verifySessionToken(token) : null;
-  if (!session) {
-    res.status(401).json({ error: "Unauthorized. Admin or Shop Owner sign-in required." });
-    return;
-  }
-  req.adminSession = session;
-  next();
-}
-function requireSuperAdmin(req, res, next) {
-  const token = extractBearerToken(req);
-  const session = token ? verifySessionToken(token) : null;
-  if (!session) {
-    res.status(401).json({ error: "Unauthorized. Main Admin sign-in required." });
-    return;
-  }
-  if (session.role !== "super_admin") {
-    res.status(403).json({ error: "Forbidden. Only Main Admin has access to this control." });
-    return;
-  }
-  req.adminSession = session;
-  next();
-}
-function requireFormAutomationAccess(req, res, next) {
-  const token = extractBearerToken(req);
-  const session = token ? verifySessionToken(token) : null;
-  if (!session) {
-    res.status(401).json({ error: "Unauthorized. Admin sign-in required." });
-    return;
-  }
-  if (session.role === "shop_owner") {
-    const shop = resolveShop(session.shopId || "");
-    if (!getEffectiveShopPermissions(shop).formAutomation) {
-      res.status(403).json({ error: "Forbidden. Form Automation access is disabled for your shop by Main Admin." });
-      return;
-    }
-  }
-  req.adminSession = session;
-  next();
-}
-function assertShopOwnerPermission(session, permKey, res, deniedMsg) {
-  if (session.role !== "shop_owner" || !session.shopId) return true;
-  const shop = resolveShop(session.shopId);
-  const perms = getEffectiveShopPermissions(shop);
-  if (!perms[permKey]) {
-    res.status(403).json({
-      error: deniedMsg || `Forbidden. '${permKey}' access has been disabled for your shop by Main Admin.`
-    });
-    return false;
-  }
-  return true;
-}
-function resolveAuthorizedShopScope(session, requestedShopParam, res) {
-  const cleaned = String(requestedShopParam || "").trim();
-  if (session.role === "shop_owner") {
-    if (cleaned && cleaned !== "all") {
-      const matched = store.shops.find((s) => s.id === cleaned || s.slug === cleaned);
-      if (!matched || matched.id !== session.shopId) {
-        res.status(403).json({ error: "Access denied. You can only manage your own shop." });
-        return null;
-      }
-    }
-    return session.shopId;
-  }
-  if (!cleaned || cleaned === "all") return "all";
-  return resolveShop(cleaned).id;
-}
-function linkCustomerPhoneToShop(rawPhone, shopId) {
-  const phoneKey = normalizeTenDigitPhone(rawPhone);
-  if (!phoneKey || !shopId) return;
-  const acct = store.customerAccounts[phoneKey];
-  if (!acct) return;
-  const list = Array.isArray(acct.shopIds) ? [...acct.shopIds] : [];
-  if (acct.registeredShopId && !list.includes(acct.registeredShopId)) {
-    list.push(acct.registeredShopId);
-  }
-  if (!list.includes(shopId)) {
-    list.push(shopId);
-  }
-  acct.shopIds = list;
-  if (!acct.registeredShopId) {
-    acct.registeredShopId = shopId;
-  }
-}
-function buildCommissionOverview(session) {
-  const visibleShops = session.role === "shop_owner" && session.shopId ? store.shops.filter((s) => s.id === session.shopId) : store.shops;
-  const shopLedgers = visibleShops.map((shop) => {
-    const shopPaidJobs = store.jobs.filter((j) => j.shopId === shop.id && j.paymentStatus === "paid");
-    const grossRevenue = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).grossMoney, 0);
-    const commissionEarned = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).commission, 0);
-    const shopNetAmount = shopPaidJobs.reduce((a, j) => a + getJobCommissionMetrics(j).shopNet, 0);
-    const shopPayouts = store.commissionPayouts.filter((p) => p.shopId === shop.id);
-    const commissionSettled = shopPayouts.filter((p) => p.status === "verified").reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
-    const pendingCommissionSubmission = shopPayouts.filter((p) => p.status === "pending_verification").reduce((a, p) => a + Math.max(0, Number(p.amount || 0)), 0);
-    const pendingDue = Math.max(0, Math.round((commissionEarned - commissionSettled) * 100) / 100);
-    return {
-      shopId: shop.id,
-      shopName: shop.settings.shopName,
-      shopSlug: shop.slug,
-      commissionPercent: Math.min(50, Math.max(0, Number(shop.settings.payment.commissionPercent ?? 0) || 0)),
-      grossRevenue: Math.round(grossRevenue * 100) / 100,
-      commissionEarned: Math.round(commissionEarned * 100) / 100,
-      commissionSettled: Math.round(commissionSettled * 100) / 100,
-      pendingCommissionSubmission: Math.round(pendingCommissionSubmission * 100) / 100,
-      pendingDue,
-      shopNetAmount: Math.round(shopNetAmount * 100) / 100
-    };
-  });
-  const payouts = session.role === "shop_owner" && session.shopId ? store.commissionPayouts.filter((p) => p.shopId === session.shopId) : store.commissionPayouts;
-  const totals = shopLedgers.reduce(
-    (acc, s) => ({
-      grossRevenue: Math.round((acc.grossRevenue + s.grossRevenue) * 100) / 100,
-      commissionEarned: Math.round((acc.commissionEarned + s.commissionEarned) * 100) / 100,
-      commissionSettled: Math.round((acc.commissionSettled + s.commissionSettled) * 100) / 100,
-      pendingDue: Math.round((acc.pendingDue + s.pendingDue) * 100) / 100
-    }),
-    { grossRevenue: 0, commissionEarned: 0, commissionSettled: 0, pendingDue: 0 }
-  );
-  return {
-    role: session.role,
-    platformSettings: store.platformSettings,
-    shops: shopLedgers,
-    payouts: payouts.slice(0, 100),
-    totals
-  };
-}
-function normalizeTenDigitPhone(rawPhone) {
-  const digits = String(rawPhone || "").replace(/\D/g, "");
-  if (digits.length < 10 || digits.length > 15) return "";
-  return digits.length > 10 ? digits.slice(-10) : digits;
-}
-function hashCustomerPin(pin) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const hash = crypto.scryptSync(pin, salt, 64).toString("hex");
-  return { salt, hash };
-}
-function verifyCustomerPin(pin, acct) {
-  if (!acct.pinSalt || !acct.pinHash) return false;
-  const candidate = crypto.scryptSync(pin, acct.pinSalt, 64);
-  const stored = Buffer.from(acct.pinHash, "hex");
-  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
-}
-function signCustomerToken(phoneKey) {
-  const payload = Buffer.from(
-    JSON.stringify({
-      role: "customer",
-      phone: phoneKey,
-      iat: Date.now(),
-      exp: Date.now() + 1e3 * 60 * 60 * 24 * 30
-    })
-  ).toString("base64url");
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
-  return `${payload}.${sig}`;
-}
-function verifyCustomerToken(token) {
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [payload, sig] = parts;
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (decoded.role === "customer" && typeof decoded.phone === "string" && decoded.phone.length >= 10 && typeof decoded.exp === "number" && decoded.exp > Date.now()) {
-      return decoded.phone;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-function sanitizeDeliveryAddress(raw, fallbackPhone = "") {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw;
-  const fullName = String(r.fullName || "").trim().slice(0, 80);
-  const rawPhone = String(r.phone || fallbackPhone || "").trim().slice(0, 20);
-  const phoneKey = normalizeTenDigitPhone(rawPhone);
-  const addressLine1 = String(r.addressLine1 || "").trim().slice(0, 200);
-  const addressLine2 = String(r.addressLine2 || "").trim().slice(0, 160);
-  const landmark = String(r.landmark || "").trim().slice(0, 120);
-  const city = String(r.city || "").trim().slice(0, 80);
-  const pincode = String(r.pincode || "").trim().slice(0, 12);
-  const label = String(r.label || "").trim().slice(0, 40) || "Home";
-  const latRaw = typeof r.lat === "number" ? r.lat : Number(r.lat);
-  const lngRaw = typeof r.lng === "number" ? r.lng : Number(r.lng);
-  const hasCoords = Number.isFinite(latRaw) && Number.isFinite(lngRaw) && Math.abs(latRaw) <= 90 && Math.abs(lngRaw) <= 180;
-  if (fullName.length < 2 || !phoneKey || addressLine1.length < 4 || city.length < 2 || pincode.length < 4) {
-    return null;
-  }
-  return {
-    id: typeof r.id === "string" && r.id.trim() ? r.id.trim().slice(0, 64) : crypto.randomUUID(),
-    label,
-    fullName,
-    phone: phoneKey,
-    addressLine1,
-    ...addressLine2 ? { addressLine2 } : {},
-    ...landmark ? { landmark } : {},
-    city,
-    pincode,
-    ...hasCoords ? { lat: Math.round(latRaw * 1e6) / 1e6, lng: Math.round(lngRaw * 1e6) / 1e6 } : {}
-  };
-}
-function upsertCustomerSavedAddress(phoneKey, addr) {
-  const acct = store.customerAccounts[phoneKey];
-  if (!acct) return;
-  const list = Array.isArray(acct.savedAddresses) ? [...acct.savedAddresses] : [];
-  const norm = (s) => s.trim().toLowerCase();
-  const idx = list.findIndex(
-    (a) => addr.id && a.id === addr.id || norm(a.addressLine1) === norm(addr.addressLine1) && norm(a.pincode) === norm(addr.pincode)
-  );
-  if (idx >= 0) {
-    list[idx] = addr;
-  } else {
-    list.unshift(addr);
-  }
-  acct.savedAddresses = list.slice(0, 8);
-}
-function sanitizeResumeData(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw;
-  const fullName = String(r.fullName || "").trim().slice(0, 100);
-  if (fullName.length < 1) return null;
-  const validResumeTpls = /* @__PURE__ */ new Set([
-    "classic",
-    "modern",
-    "compact",
-    "executive",
-    "minimal",
-    "creative",
-    "govt_biodata",
-    "tech_grid"
-  ]);
-  const tpl = validResumeTpls.has(r.template) ? r.template : "classic";
-  const accentColor = typeof r.accentColor === "string" && /^#[0-9a-f]{3,8}$/i.test(r.accentColor.trim()) ? r.accentColor.trim() : void 0;
-  const rawPhoto = typeof r.photoDataUrl === "string" && r.photoDataUrl.startsWith("data:image/") && r.photoDataUrl.length <= 75e4 ? r.photoDataUrl : void 0;
-  const education = Array.isArray(r.education) ? r.education.slice(0, 10).map((ed) => {
-    const e = ed && typeof ed === "object" ? ed : {};
-    return {
-      id: typeof e.id === "string" && e.id.trim() ? e.id.trim().slice(0, 48) : crypto.randomUUID(),
-      degree: String(e.degree || "").trim().slice(0, 120),
-      institution: String(e.institution || "").trim().slice(0, 140),
-      year: String(e.year || "").trim().slice(0, 40),
-      ...e.score ? { score: String(e.score).trim().slice(0, 40) } : {}
-    };
-  }) : [];
-  const experience = Array.isArray(r.experience) ? r.experience.slice(0, 12).map((ex) => {
-    const x = ex && typeof ex === "object" ? ex : {};
-    return {
-      id: typeof x.id === "string" && x.id.trim() ? x.id.trim().slice(0, 48) : crypto.randomUUID(),
-      role: String(x.role || "").trim().slice(0, 120),
-      organization: String(x.organization || "").trim().slice(0, 140),
-      duration: String(x.duration || "").trim().slice(0, 60),
-      details: String(x.details || "").trim().slice(0, 800)
-    };
-  }) : [];
-  return {
-    template: tpl,
-    ...accentColor ? { accentColor } : {},
-    fullName,
-    headline: String(r.headline || "").trim().slice(0, 120),
-    email: String(r.email || "").trim().slice(0, 120),
-    phone: String(r.phone || "").trim().slice(0, 30),
-    address: String(r.address || "").trim().slice(0, 220),
-    ...r.linkedinOrWebsite ? { linkedinOrWebsite: String(r.linkedinOrWebsite).trim().slice(0, 160) } : {},
-    ...rawPhoto ? { photoDataUrl: rawPhoto } : {},
-    summary: String(r.summary || "").trim().slice(0, 1200),
-    education,
-    experience,
-    skills: String(r.skills || "").trim().slice(0, 600),
-    languages: String(r.languages || "").trim().slice(0, 300),
-    certifications: String(r.certifications || "").trim().slice(0, 600),
-    ...r.declaration ? { declaration: String(r.declaration).trim().slice(0, 500) } : {}
-  };
-}
-function buildCustomerAuthPayload(phoneKey) {
-  const acct = store.customerAccounts[phoneKey];
-  if (!acct) return null;
-  const loy = store.loyaltyAccounts[phoneKey];
-  const recentJobs = store.jobs.filter((j) => normalizePhoneKey(j.customerPhone) === phoneKey).slice(0, 15).map(sanitizeJobForPublic);
-  const serviceRequests = store.serviceRequests.filter((r) => normalizeTenDigitPhone(r.customerPhone) === phoneKey).slice(0, 40);
-  return {
-    customer: {
-      phone: acct.phone,
-      name: acct.name,
-      loyaltyPoints: loy?.points || 0,
-      totalJobsCompleted: loy?.totalJobsCompleted || 0,
-      savedAddresses: Array.isArray(acct.savedAddresses) ? acct.savedAddresses : [],
-      resumes: Array.isArray(acct.resumes) ? acct.resumes : [],
-      serviceRequests,
-      createdAt: acct.createdAt
-    },
-    recentJobs
-  };
-}
-function verifyShopAgentKey(req) {
-  const providedKey = String(req.headers["x-agent-key"] || "").trim();
-  if (!providedKey) return null;
-  const a = Buffer.from(providedKey);
-  for (const shop of store.shops) {
-    const b = Buffer.from(shop.agentKey);
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return shop;
-    }
-  }
-  return null;
-}
-function normalizePageRangeKey(pageRange) {
-  const trimmed = String(pageRange || "").trim().toLowerCase().replace(/\s+/g, "");
-  return trimmed === "" ? "all" : trimmed;
-}
-function parsePageRangeNumbers(pageRange, detectedPages) {
-  const total = Math.max(0, Math.floor(detectedPages || 0));
-  const trimmed = String(pageRange || "").trim().toLowerCase();
-  if (!trimmed || trimmed === "all" || total <= 0) {
-    return Array.from({ length: total }, (_, idx) => idx + 1);
-  }
-  const selected = /* @__PURE__ */ new Set();
-  const parts = trimmed.split(",");
-  for (const part of parts) {
-    const seg = part.trim();
-    if (!seg) continue;
-    if (seg.includes("-")) {
-      const [startStr, endStr] = seg.split("-", 2);
-      const startRaw = Number.parseInt(startStr.trim(), 10);
-      const endRaw = Number.parseInt(endStr.trim(), 10);
-      const start = Math.max(1, Number.isFinite(startRaw) ? startRaw : 1);
-      const end = Math.min(total, Number.isFinite(endRaw) ? endRaw : total);
-      for (let i = start; i <= end; i++) selected.add(i);
-    } else {
-      const p = Number.parseInt(seg, 10);
-      if (Number.isFinite(p) && p >= 1 && p <= total) selected.add(p);
-    }
-  }
-  if (selected.size === 0) {
-    return Array.from({ length: total }, (_, idx) => idx + 1);
-  }
-  return Array.from(selected).sort((a, b) => a - b);
-}
-function parsePageRangeCount(pageRange, detectedPages) {
-  return parsePageRangeNumbers(pageRange, detectedPages).length;
-}
-function isCustomPdfPageRange(job) {
-  if ((job.fileExtension || "").toLowerCase() !== ".pdf") return false;
-  if ((job.detectedPages || 1) <= 1) return false;
-  const selected = parsePageRangeNumbers(job.options?.pageRange || "all", job.detectedPages);
-  return selected.length > 0 && selected.length < job.detectedPages;
-}
-function unlinkPrintSubsetFile(job) {
-  if (job.printSubsetFilename) {
-    try {
-      const p = resolveUploadPath(job.printSubsetFilename);
-      if (fs.existsSync(p)) fs.unlinkSync(p);
-    } catch {
-    }
-  }
-  delete job.printSubsetFilename;
-  delete job.printSubsetPageRange;
-}
-async function ensurePdfSubsetForJob(job) {
-  const originalPath = resolveUploadPath(job.storedFilename);
-  if (!isCustomPdfPageRange(job)) {
-    if (job.printSubsetFilename) {
-      unlinkPrintSubsetFile(job);
-      saveStore(store);
-    }
-    return { filePath: originalPath, sliced: false };
-  }
-  const targetKey = normalizePageRangeKey(job.options.pageRange);
-  if (job.printSubsetFilename && job.printSubsetPageRange === targetKey) {
-    try {
-      const cachedPath = resolveUploadPath(job.printSubsetFilename);
-      if (fs.existsSync(cachedPath)) {
-        return { filePath: cachedPath, sliced: true };
-      }
-    } catch {
-    }
-  }
-  try {
-    if (!fs.existsSync(originalPath)) {
-      return { filePath: originalPath, sliced: false };
-    }
-    const origBytes = fs.readFileSync(originalPath);
-    const srcDoc = await PDFDocument.load(origBytes, { ignoreEncryption: true });
-    const actualPages = srcDoc.getPageCount() || job.detectedPages;
-    const selectedPages = parsePageRangeNumbers(job.options.pageRange, actualPages);
-    if (selectedPages.length === 0 || selectedPages.length >= actualPages) {
-      unlinkPrintSubsetFile(job);
-      saveStore(store);
-      return { filePath: originalPath, sliced: false };
-    }
-    const outDoc = await PDFDocument.create();
-    const copied = await outDoc.copyPages(
-      srcDoc,
-      selectedPages.map((p) => p - 1)
-    );
-    copied.forEach((p) => outDoc.addPage(p));
-    const outBytes = await outDoc.save();
-    const outBuf = Buffer.from(outBytes);
-    unlinkPrintSubsetFile(job);
-    const subsetFilename = `${crypto.randomUUID()}.pdf`;
-    const subsetPath = resolveUploadPath(subsetFilename);
-    fs.writeFileSync(subsetPath, outBuf);
-    job.printSubsetFilename = subsetFilename;
-    job.printSubsetPageRange = targetKey;
-    saveStore(store);
-    return { filePath: subsetPath, buffer: outBuf, sliced: true };
-  } catch (err) {
-    console.warn(`PDF subset slice skipped for ${job.code}:`, err);
-    return { filePath: originalPath, sliced: false };
-  }
-}
-function normalizePaperType(raw) {
-  if (raw === "gsm_80" || raw === "gsm_100" || raw === "glossy") return raw;
-  return "normal";
-}
-function getPaperExtraRate(paperType, pricing) {
-  if (paperType === "gsm_80") return Math.max(0, Number(pricing.paper80GsmExtra ?? 1) || 0);
-  if (paperType === "gsm_100") return Math.max(0, Number(pricing.paper100GsmExtra ?? 3) || 0);
-  if (paperType === "glossy") return Math.max(0, Number(pricing.paperGlossyExtra ?? 15) || 0);
-  return 0;
-}
-function resolvePrinterProfile(options, mimeType, fileExtension) {
-  const ext = (fileExtension || "").toLowerCase();
-  const mime = (mimeType || "").toLowerCase();
-  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
-  const paperType = normalizePaperType(options.paperType);
-  const isHighPhoto = paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
-  if (isHighPhoto) return "high_photo_glossy";
-  if (options.colorMode === "color") return "standard_color";
-  return "standard_bw";
-}
-function isPhotoPrintApprovalNeeded(options, settings, mimeType, fileExtension) {
-  if (settings.payment?.requirePhotoAdminApproval === false) return false;
-  const ext = (fileExtension || "").toLowerCase();
-  const mime = (mimeType || "").toLowerCase();
-  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
-  const paperType = normalizePaperType(options.paperType);
-  return paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color";
-}
-function computePricing(printablePages, options, settings, fulfillmentMode = "pickup") {
-  const { pricing } = settings;
-  const copies = Math.max(1, Math.min(200, Math.floor(options.copies || 1)));
-  const paperType = normalizePaperType(options.paperType);
-  const paperExtraRate = getPaperExtraRate(paperType, pricing);
-  const physicalSheets = options.sides === "double" ? Math.ceil(printablePages * copies / 2) : printablePages * copies;
-  const paperSurcharge = Math.round(physicalSheets * paperExtraRate * 100) / 100;
-  const deliveryCharge = fulfillmentMode === "delivery" && settings.delivery?.enabled ? Math.max(0, Math.round(Number(settings.delivery.deliveryCharge || 0) * 100) / 100) : 0;
-  const rawPhotoCount = Math.max(0, Math.min(500, Math.floor(Number(options.photoCount || 0) || 0)));
-  if (options.isPhotoSheet && rawPhotoCount > 0) {
-    const photoUnitRate = Math.max(0.5, Number(pricing.photoPerUnitRate ?? 5) || 5);
-    const totalPhotos = rawPhotoCount * copies;
-    const photoCharge = Math.round(totalPhotos * photoUnitRate * 100) / 100;
-    const subtotal2 = Math.round((photoCharge + paperSurcharge) * 100) / 100;
-    const printTotal2 = Math.max(pricing.minOrderAmount, subtotal2);
-    const totalAmount2 = Math.round((printTotal2 + deliveryCharge) * 100) / 100;
-    return {
-      unitRate: photoUnitRate,
-      multiplier: 1,
-      duplexDiscount: 0,
-      paperType,
-      paperExtraRate,
-      paperSurcharge,
-      photoCount: totalPhotos,
-      photoUnitRate,
-      photoCharge,
-      ...deliveryCharge > 0 ? { deliveryCharge } : {},
-      subtotal: subtotal2,
-      totalAmount: totalAmount2,
-      currency: "INR"
-    };
-  }
-  let unitRate = options.colorMode === "color" ? pricing.colorPerPage : pricing.bwPerPage;
-  let multiplier = 1;
-  if (options.paperSize === "Photo_4x6") {
-    unitRate = pricing.photo4x6Rate;
-  } else if (options.paperSize === "A3") {
-    multiplier = pricing.a3Multiplier;
-  } else if (options.paperSize === "Legal") {
-    multiplier = 1.25;
-  }
-  const rawPerSheet = unitRate * multiplier;
-  const duplexDiscountRate = options.sides === "double" && printablePages * copies >= 2 ? pricing.duplexDiscountPercent / 100 : 0;
-  const baseSubtotal = Math.round(printablePages * copies * rawPerSheet * 100) / 100;
-  const discountAmount = Math.round(baseSubtotal * duplexDiscountRate * 100) / 100;
-  const afterDiscount = Math.max(0, baseSubtotal - discountAmount);
-  const subtotal = Math.round((baseSubtotal + paperSurcharge) * 100) / 100;
-  const printTotal = Math.max(
-    pricing.minOrderAmount,
-    Math.round((afterDiscount + paperSurcharge) * 100) / 100
-  );
-  const totalAmount = Math.round((printTotal + deliveryCharge) * 100) / 100;
-  return {
-    unitRate,
-    multiplier,
-    duplexDiscount: discountAmount,
-    paperType,
-    paperExtraRate,
-    paperSurcharge,
-    ...deliveryCharge > 0 ? { deliveryCharge } : {},
-    subtotal,
-    totalAmount,
-    currency: "INR"
-  };
-}
-function canDispatchOrPrintJob(job) {
-  if (job.photoApprovalStatus === "pending_approval" || job.photoApprovalStatus === "rejected") {
-    return false;
-  }
-  if (job.blankApprovalStatus === "pending_approval" || job.blankApprovalStatus === "rejected") {
-    return false;
-  }
-  return job.paymentStatus === "paid" || job.paymentMethod === "cod";
-}
-function ensureDeliveryOrderInitialized(job, shop, note) {
-  if (job.fulfillmentMode !== "delivery") return;
-  if (!job.shopLocation && shop.settings.delivery?.shopLocation) {
-    job.shopLocation = shop.settings.delivery.shopLocation;
-  }
-  if (!job.deliveryStatus) {
-    job.deliveryStatus = "pending";
-  }
-  if (!Array.isArray(job.deliveryHistory) || job.deliveryHistory.length === 0) {
-    job.deliveryHistory = [
-      {
-        status: job.deliveryStatus,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-        note
-      }
-    ];
-  }
-}
-function markDeliveryPrintedIfApplicable(job, note = "Document printed & ready for packing") {
-  if (job.fulfillmentMode !== "delivery") return;
-  if (!job.deliveryStatus || job.deliveryStatus === "pending") {
-    job.deliveryStatus = "printed";
-    const hist = Array.isArray(job.deliveryHistory) ? [...job.deliveryHistory] : [];
-    hist.push({
-      status: "printed",
-      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      note: note.slice(0, 180)
-    });
-    job.deliveryHistory = hist;
-  }
-}
-function buildUpiUri(jobId, code, amount, settings) {
-  const pa = settings.payment.upiId || "printflow@upi";
-  const pn = settings.payment.upiPayeeName || settings.shopName || "PrintFlow";
-  const params = new URLSearchParams({
-    pa,
-    pn,
-    am: amount.toFixed(2),
-    cu: "INR",
-    tn: `Print ${code}`,
-    tr: jobId
-  });
-  return `upi://pay?${params.toString()}`;
-}
-function pickAssignedPrinter(options, settings, mimeType, fileExtension) {
-  const ext = (fileExtension || "").toLowerCase();
-  const mime = (mimeType || "").toLowerCase();
-  const isImagePhoto = mime.startsWith("image/") || ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp";
-  const paperType = normalizePaperType(options.paperType);
-  if (paperType === "glossy" || options.paperSize === "Photo_4x6" || Boolean(options.isPhotoSheet) || isImagePhoto && options.colorMode === "color") {
-    return settings.printers.photoPrinterName || settings.printers.colorPrinterName;
-  }
-  return options.colorMode === "color" ? settings.printers.colorPrinterName : settings.printers.bwPrinterName;
-}
-async function detectPageCount(buffer, ext) {
-  if (ext === ".pdf") {
-    try {
-      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-      return Math.max(1, doc.getPageCount());
-    } catch {
-      return 1;
-    }
-  }
-  if (ext === ".txt" || ext === ".csv") {
-    const text = buffer.toString("utf8");
-    const lines = text.split(/\r?\n/).length;
-    return Math.max(1, Math.ceil(lines / 45));
-  }
-  return 1;
-}
-function generateJobCode() {
-  const num = crypto.randomInt(1e3, 9999);
-  return `PF-${num}`;
-}
-function generatePin() {
-  return String(crypto.randomInt(1e5, 999999));
-}
-function resolveUploadPath(storedFilename) {
-  const safeBase = path.basename(storedFilename);
-  const resolved = path.resolve(UPLOAD_DIR, safeBase);
-  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
-    throw new Error("Invalid file path");
-  }
-  return resolved;
-}
-function resolveJobNetworkEndpoint(job, shop) {
-  const targetName = (job.assignedPrinter || "").trim().toLowerCase();
-  const candidates = [
-    ...Array.isArray(shop.registeredPrinters) ? shop.registeredPrinters : [],
-    ...Array.isArray(shop.reportedPrinters) ? shop.reportedPrinters : []
-  ];
-  const matched = candidates.find((p) => p.name.trim().toLowerCase() === targetName);
-  if (matched) {
-    if (matched.portName && /^(https?|ipps?|socket):\/\//i.test(matched.portName)) {
-      return matched.portName;
-    }
-    if (matched.ipAddress) {
-      return matched.connectionType === "wifi" ? `http://${matched.ipAddress}:631/ipp/print` : `socket://${matched.ipAddress}:9100`;
-    }
-  }
-  const fallback = shop.settings.printers.ippEndpoint?.trim();
-  return fallback || void 0;
-}
-function buildIppAttribute(tag, name, value) {
-  const nameBuf = Buffer.from(name, "utf8");
-  const valBuf = Buffer.isBuffer(value) ? value : Buffer.from(value, "utf8");
-  const out = Buffer.alloc(1 + 2 + nameBuf.length + 2 + valBuf.length);
-  let offset = 0;
-  out.writeUInt8(tag, offset);
-  offset += 1;
-  out.writeUInt16BE(nameBuf.length, offset);
-  offset += 2;
-  nameBuf.copy(out, offset);
-  offset += nameBuf.length;
-  out.writeUInt16BE(valBuf.length, offset);
-  offset += 2;
-  valBuf.copy(out, offset);
-  return out;
-}
-function buildIppPrintJobPayload(params) {
-  const header = Buffer.from([2, 0, 0, 2, 0, 0, 0, 1]);
-  const copiesBuf = Buffer.alloc(4);
-  copiesBuf.writeInt32BE(Math.max(1, Math.min(200, params.copies)), 0);
-  const profileAttrs = [];
-  if (params.includeProfileAttrs !== false && params.printerProfile) {
-    const qualityVal = Buffer.alloc(4);
-    qualityVal.writeInt32BE(params.printerProfile === "high_photo_glossy" ? 5 : 4, 0);
-    profileAttrs.push(buildIppAttribute(35, "print-quality", qualityVal));
-    if (params.printerProfile === "high_photo_glossy") {
-      profileAttrs.push(buildIppAttribute(68, "media-type", "photographic-glossy"));
-      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
-    } else if (params.printerProfile === "standard_color") {
-      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
-      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "color"));
-    } else {
-      profileAttrs.push(buildIppAttribute(68, "media-type", "stationery"));
-      profileAttrs.push(buildIppAttribute(68, "print-color-mode", "monochrome"));
-    }
-  }
-  return Buffer.concat([
-    header,
-    Buffer.from([1]),
-    // operation-attributes-tag
-    buildIppAttribute(71, "attributes-charset", "utf-8"),
-    buildIppAttribute(72, "attributes-natural-language", "en"),
-    buildIppAttribute(69, "printer-uri", params.printerUri),
-    buildIppAttribute(66, "requesting-user-name", "PrintFlow"),
-    buildIppAttribute(66, "job-name", params.jobName.slice(0, 64)),
-    buildIppAttribute(73, "document-format", params.documentFormat),
-    Buffer.from([2]),
-    // job-attributes-tag
-    buildIppAttribute(33, "copies", copiesBuf),
-    buildIppAttribute(68, "sides", params.duplex ? "two-sided-long-edge" : "one-sided"),
-    ...profileAttrs,
-    Buffer.from([3]),
-    // end-of-attributes-tag
-    params.fileBuffer
-  ]);
-}
-function sendRawTcp9100(host, port, payload, timeoutMs = 4500) {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    let settled = false;
-    const finish = (ok, error) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve({ ok, error });
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once("timeout", () => finish(false, `TCP ${host}:${port} timed out`));
-    socket.once("error", (err) => finish(false, err.message || `TCP ${host}:${port} connection failed`));
-    socket.connect(port, host, () => {
-      socket.write(payload, () => {
-        socket.end(() => finish(true));
-      });
-    });
-  });
-}
-function resolveDocumentMimeForIpp(mimeType, ext) {
-  const e = ext.toLowerCase();
-  if (e === ".pdf" || mimeType === "application/pdf") return "application/pdf";
-  if (e === ".jpg" || e === ".jpeg" || mimeType === "image/jpeg") return "image/jpeg";
-  if (e === ".png" || mimeType === "image/png") return "image/png";
-  if (e === ".txt" || e === ".csv" || mimeType.startsWith("text/")) return "text/plain";
-  return "application/octet-stream";
-}
-async function dispatchToNetworkPrinter(params) {
-  const rawEndpoint = params.endpoint.trim();
-  const isSocketUri = /^socket:\/\//i.test(rawEndpoint);
-  const parsed = parseSafePrinterHost(rawEndpoint.replace(/^socket:\/\//i, ""));
-  if (!parsed) {
-    return { ok: false, unreachable: false, message: "Invalid or blocked printer host/IP." };
-  }
-  let useTcp9100 = isSocketUri || parsed.port === 9100;
-  let targetHttpUrl = "";
-  let ippUri = "";
-  if (!useTcp9100 && parsed.isUrl) {
-    targetHttpUrl = rawEndpoint.replace(/^ipps:\/\//i, "https://").replace(/^ipp:\/\//i, "http://");
-    ippUri = rawEndpoint.replace(/^https:\/\//i, "ipps://").replace(/^http:\/\//i, "ipp://");
-  } else if (!useTcp9100 && !parsed.isUrl) {
-    const [open631, open9100] = await Promise.all([
-      tcpProbePort(parsed.host, parsed.port || 631, 1e3),
-      tcpProbePort(parsed.host, 9100, 1e3)
-    ]);
-    if (open631) {
-      targetHttpUrl = `http://${parsed.host}:${parsed.port || 631}/ipp/print`;
-      ippUri = `ipp://${parsed.host}:${parsed.port || 631}/ipp/print`;
-    } else if (open9100) {
-      useTcp9100 = true;
-    } else {
-      return {
-        ok: false,
-        unreachable: true,
-        message: `Printer ${parsed.host} unreachable on port 631/9100 from server`
-      };
-    }
-  }
-  if (useTcp9100) {
-    const port = parsed.port || 9100;
-    const isText = params.fileExtension === ".txt" || params.fileExtension === ".csv";
-    const rawPayload = isText ? Buffer.concat([params.fileBuffer, Buffer.from("\r\n\f", "utf8")]) : params.fileBuffer;
-    const copiesCount = Math.max(1, Math.min(50, params.copies));
-    for (let c = 0; c < copiesCount; c++) {
-      const tcpRes = await sendRawTcp9100(parsed.host, port, rawPayload);
-      if (!tcpRes.ok) {
-        return { ok: false, unreachable: true, message: tcpRes.error || `TCP ${parsed.host}:${port} unreachable` };
-      }
-    }
-    return {
-      ok: true,
-      method: "tcp9100",
-      message: `Sent directly to RAW TCP Network Printer (${parsed.host}:${port})`
-    };
-  }
-  const docFmt = resolveDocumentMimeForIpp(params.mimeType, params.fileExtension);
-  const sendIpp = async (fmt, includeProfileAttrs = true) => {
-    const ippBody = buildIppPrintJobPayload({
-      printerUri: ippUri,
-      jobName: params.jobName,
-      documentFormat: fmt,
-      copies: params.copies,
-      duplex: params.duplex,
-      printerProfile: params.printerProfile,
-      includeProfileAttrs,
-      fileBuffer: params.fileBuffer
-    });
-    const resp = await fetch(targetHttpUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/ipp" },
-      body: new Uint8Array(ippBody),
-      signal: AbortSignal.timeout(5e3)
-    });
-    const respBuf = Buffer.from(await resp.arrayBuffer());
-    const ippStatus = respBuf.length >= 4 ? respBuf.readUInt16BE(2) : resp.ok ? 0 : 1280;
-    return { httpOk: resp.ok, httpStatus: resp.status, ippStatus };
-  };
-  try {
-    let includeProfile = true;
-    let res = await sendIpp(docFmt, includeProfile);
-    if (res.ippStatus === 1035) {
-      includeProfile = false;
-      res = await sendIpp(docFmt, false);
-    }
-    if (res.ippStatus === 1034 && docFmt !== "application/octet-stream") {
-      res = await sendIpp("application/octet-stream", includeProfile);
-      if (res.ippStatus === 1035 && includeProfile) {
-        res = await sendIpp("application/octet-stream", false);
-      }
-    }
-    if (res.httpOk && res.ippStatus < 256) {
-      return {
-        ok: true,
-        method: "ipp",
-        message: `Sent & accepted by IPP Network Printer (${targetHttpUrl})`
-      };
-    }
-    return {
-      ok: false,
-      unreachable: false,
-      message: `IPP printer returned HTTP ${res.httpStatus} / IPP 0x${res.ippStatus.toString(16)}`
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      unreachable: true,
-      message: err instanceof Error ? err.message : `Cannot reach IPP printer ${targetHttpUrl}`
-    };
-  }
-}
-function triggerAutoPrintPipeline(jobId) {
-  const job = store.jobs.find((j) => j.id === jobId);
-  if (!job) return;
-  if (job.photoApprovalStatus === "pending_approval") {
-    job.printStatus = "queued";
-    job.dispatchStage = "awaiting_admin_approval";
-    job.dispatchMessage = "Payment Verified \xB7 Waiting for Shop Admin Photo Approval before printing";
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    return;
-  }
-  if (job.photoApprovalStatus === "rejected") {
-    job.printStatus = "cancelled";
-    job.dispatchStage = "dispatch_failed";
-    job.dispatchMessage = job.photoApprovalNote || "Photo print rejected by Shop Admin";
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    return;
-  }
-  if (job.blankApprovalStatus === "pending_approval") {
-    job.printStatus = "queued";
-    job.dispatchStage = "awaiting_blank_approval";
-    job.dispatchMessage = "AI Blank/Solid Page Alert \xB7 Waiting for Shop Admin approval before printing";
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    return;
-  }
-  if (job.blankApprovalStatus === "rejected") {
-    job.printStatus = "cancelled";
-    job.dispatchStage = "dispatch_failed";
-    job.dispatchMessage = job.blankApprovalNote || "Blank/Solid-color print rejected by Shop Admin";
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    return;
-  }
-  if (!canDispatchOrPrintJob(job)) return;
-  const shop = resolveShop(job.shopId);
-  const bridgeMode = shop.settings.printers.bridgeMode;
-  const pcOnline = isShopPcAgentOnline(shop);
-  const networkEndpoint = resolveJobNetworkEndpoint(job, shop);
-  job.printerProfile = job.printerProfile || resolvePrinterProfile(job.options, job.mimeType, job.fileExtension);
-  job.networkEndpoint = networkEndpoint;
-  job.lastPrinterError = void 0;
-  if (bridgeMode === "ipp_network" && networkEndpoint) {
-    job.printStatus = "printing";
-    job.dispatchStage = "printing_on_network";
-    job.dispatchMessage = `Sending to Network Printer (${networkEndpoint})...`;
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    void (async () => {
-      try {
-        const resolved = await ensurePdfSubsetForJob(job);
-        const fileBuffer = resolved.buffer ?? fs.readFileSync(resolved.filePath);
-        const netRes = await dispatchToNetworkPrinter({
-          endpoint: networkEndpoint,
-          fileBuffer,
-          mimeType: job.mimeType,
-          fileExtension: job.fileExtension,
-          jobName: `${job.code} ${job.originalFilename}`,
-          copies: job.options.copies,
-          duplex: job.options.sides === "double",
-          printerProfile: job.printerProfile
-        });
-        const curr = store.jobs.find((j) => j.id === jobId);
-        if (!curr) return;
-        const livePcOnline = isShopPcAgentOnline(shop);
-        if (netRes.ok) {
-          const sheetsUsed = curr.options.sides === "double" ? Math.ceil(curr.printablePages * curr.options.copies / 2) : curr.printablePages * curr.options.copies;
-          shop.settings.printers.paperTrayRemaining = Math.max(
-            0,
-            shop.settings.printers.paperTrayRemaining - sheetsUsed
-          );
-          curr.printStatus = "completed";
-          curr.printedAt = (/* @__PURE__ */ new Date()).toISOString();
-          curr.dispatchStage = "printed_by_network";
-          curr.dispatchMessage = netRes.message;
-          curr.lastPrinterError = void 0;
-          awardLoyaltyPointsForJob(curr);
-          markDeliveryPrintedIfApplicable(curr, netRes.message);
-          saveStore(store);
-          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
-        } else if (livePcOnline) {
-          curr.printStatus = "queued";
-          curr.dispatchStage = "waiting_for_pc";
-          curr.lastPrinterError = netRes.message;
-          curr.dispatchMessage = `Direct LAN unreachable from server \u2014 sent to Shop PC (${shop.agentDeviceName || "PC"}) to print on ${networkEndpoint}`;
-          saveStore(store);
-          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
-        } else {
-          curr.printStatus = "queued";
-          curr.dispatchStage = "not_sent_pc_offline";
-          curr.lastPrinterError = netRes.message;
-          curr.dispatchMessage = `Not Sent to Printer: ${netRes.message} & Counter PC Agent is OFFLINE`;
-          saveStore(store);
-          broadcastEvent("job_updated", sanitizeJobForPublic(curr));
-        }
-      } catch (err) {
-        const curr = store.jobs.find((j) => j.id === jobId);
-        if (!curr) return;
-        curr.printStatus = "error";
-        curr.dispatchStage = "dispatch_failed";
-        curr.lastPrinterError = err instanceof Error ? err.message : "Network print failed";
-        curr.dispatchMessage = `Network print error: ${curr.lastPrinterError}`;
-        saveStore(store);
-        broadcastEvent("job_updated", sanitizeJobForPublic(curr));
-      }
-    })();
-    return;
-  }
-  if (bridgeMode === "local_agent" || pcOnline) {
-    job.printStatus = "queued";
-    job.dispatchStage = pcOnline ? "waiting_for_pc" : "not_sent_pc_offline";
-    job.dispatchMessage = pcOnline ? `Paid! Sending to Shop PC (${shop.agentDeviceName || "Counter PC"})...` : "Not Sent to PC \u2014 Windows Print Agent is OFFLINE on Counter PC";
-    saveStore(store);
-    broadcastEvent("job_updated", sanitizeJobForPublic(job));
-    broadcastEvent("auto_print_dispatch", {
-      jobId: job.id,
-      shopId: job.shopId,
-      code: job.code,
-      printer: job.assignedPrinter,
-      bridgeMode,
-      originalFilename: job.originalFilename,
-      copies: job.options.copies,
-      colorMode: job.options.colorMode
-    });
-    return;
-  }
-  job.printStatus = "queued";
-  job.dispatchStage = "waiting_for_pc";
-  job.dispatchMessage = networkEndpoint ? `Queued for Counter Browser / PC Agent (${networkEndpoint}) \u2014 Not Printed Yet` : "Paid! Waiting for Counter PC Browser (/admin or /kiosk Auto-Print) to print...";
-  saveStore(store);
-  broadcastEvent("job_updated", sanitizeJobForPublic(job));
-  broadcastEvent("auto_print_dispatch", {
-    jobId: job.id,
-    shopId: job.shopId,
-    code: job.code,
-    printer: job.assignedPrinter,
-    bridgeMode,
-    originalFilename: job.originalFilename,
-    copies: job.options.copies,
-    colorMode: job.options.colorMode
-  });
-}
-function parseWhatsAppCaptionOptions(caption, defaultColor) {
-  const lower = (caption || "").toLowerCase();
-  const colorMode = lower.includes("color") || lower.includes("colour") || lower.includes("\u0915\u0932\u0930") || lower.includes("\u0930\u0902\u0917\u0940\u0928") ? "color" : lower.includes("bw") || lower.includes("b&w") || lower.includes("black") || lower.includes("\u092C\u094D\u0932\u0948\u0915") ? "bw" : defaultColor;
-  const sides = lower.includes("double") || lower.includes("duplex") || lower.includes("both") || lower.includes("\u0926\u094B\u0928\u094B\u0902") ? "double" : "single";
-  let paperSize = "A4";
-  if (lower.includes("a3")) paperSize = "A3";
-  else if (lower.includes("photo") || lower.includes("4x6")) paperSize = "Photo_4x6";
-  else if (lower.includes("legal")) paperSize = "Legal";
-  else if (lower.includes("letter")) paperSize = "Letter";
-  const copyMatch = lower.match(/(\d+)\s*(copy|copies|copi|प्रति|कॉपी)/);
-  const copies = copyMatch ? Math.max(1, Math.min(100, Number.parseInt(copyMatch[1], 10))) : 1;
-  const orientation = lower.includes("landscape") ? "landscape" : "auto";
-  const paperType = lower.includes("glossy") ? "glossy" : "normal";
-  return {
-    colorMode,
-    paperSize,
-    paperType,
-    sides,
-    copies,
-    pageRange: "all",
-    orientation
-  };
-}
-function getAppBaseUrl(req) {
-  if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL") {
-    return process.env.APP_URL.replace(/\/$/, "");
-  }
-  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
-  const host = String(req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`).split(",")[0].trim();
-  return `${proto}://${host}`;
-}
-function resolveClientServerUrl(rawOverride, fallbackUrl) {
-  const raw = typeof rawOverride === "string" ? rawOverride.trim() : "";
-  if (!raw) return fallbackUrl;
-  const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-  try {
-    const parsed = new URL(normalized);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return fallbackUrl;
-    const cleanPath = parsed.pathname.replace(/\/admin\/?$/i, "").replace(/\/+$/, "");
-    return `${parsed.origin}${cleanPath}`;
-  } catch {
-    return fallbackUrl;
-  }
-}
-async function sendWhatsAppReply(toPhone, messageBody) {
-  const waOv = store.platformIntegrations?.messaging?.whatsappCloudOverride;
-  const token = ((waOv?.enabled && waOv.accessToken ? waOv.accessToken : "") || process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
-  const phoneId = ((waOv?.enabled && waOv.phoneNumberId ? waOv.phoneNumberId : "") || process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
-  if (!token || !phoneId) return;
-  try {
-    await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}/messages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        to: toPhone,
-        type: "text",
-        text: { body: messageBody }
-      })
-    });
-  } catch (err) {
-    console.error("WhatsApp Cloud API reply failed:", err);
-  }
-}
-function sanitizePowerShellLiteral(val) {
-  return val.replace(/["`$'\r\n]/g, "");
-}
-function sanitizeConnectionType(raw) {
-  const val = String(raw || "").toLowerCase().trim();
-  if (val === "usb" || val === "wifi" || val === "lan" || val === "bluetooth" || val === "shared" || val === "virtual") {
-    return val;
-  }
-  return "unknown";
-}
-function classifyPortConnection(portOrUri, driverOrName = "") {
-  const port = portOrUri.trim();
-  const combo = `${port} ${driverOrName}`.toLowerCase();
-  const ipMatch = port.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
-  const ipAddress = ipMatch ? ipMatch[1] : void 0;
-  if (/^usb:\/\/|^usb\d+|^dot4|usbprint/i.test(port)) {
-    return { connectionType: "usb", ipAddress };
-  }
-  if (/^(dnssd|mdns):\/\/|^wsd|^cnbjnp|wireless|wi-fi|wifi|wlan|airprint/i.test(combo)) {
-    return { connectionType: "wifi", ipAddress };
-  }
-  if (ipAddress || /^(ipp|ipps|socket|lpd|http|https):\/\/|^ip_|^tcpip|standard tcp/i.test(port)) {
-    return { connectionType: "lan", ipAddress };
-  }
-  if (/^bluetooth:\/\/|^bth|bluetooth/i.test(combo)) {
-    return { connectionType: "bluetooth", ipAddress };
-  }
-  if (/^smb:\/\/|^\\\\/i.test(port)) {
-    return { connectionType: "shared", ipAddress };
-  }
-  if (/portprompt|file:|nul:|cups-pdf|microsoft print to pdf|xps|onenote|fax/i.test(combo)) {
-    return { connectionType: "virtual", ipAddress };
-  }
-  return { connectionType: "unknown", ipAddress };
-}
-function evaluatePrinterReadiness(printer, opts = {}) {
-  const statusStr = String(printer.status || "Ready").trim();
-  const conn = printer.connectionType || "unknown";
-  const isVirtual = conn === "virtual" || /pdf|xps|onenote|fax|portprompt|nul:|file:/i.test(`${printer.name} ${printer.driver} ${printer.portName || ""}`);
-  const workOffline = Boolean(printer.workOffline);
-  const badStatus = /offline|error|stopped|paused|dooropen|notoner|outofpaper|paperjam|notavailable|disabled/i.test(
-    statusStr
-  );
-  let isOnline = !workOffline && !badStatus;
-  if (printer.source === "windows_agent") {
-    isOnline = isOnline && opts.pcOnline !== false;
-  } else if ((printer.source === "admin_pc_usb" || printer.source === "admin_pc_manual") && opts.pcOnline === false && printer.lastSeenAt) {
-    const ageMs = Date.now() - new Date(printer.lastSeenAt).getTime();
-    if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1e3) {
-      isOnline = false;
-    }
-  }
-  if (opts.liveIpReachable === false) {
-    isOnline = false;
-  } else if (opts.liveIpReachable === true) {
-    isOnline = !workOffline && !badStatus;
-  }
-  const isReady = isOnline && !isVirtual;
-  return {
-    ...printer,
-    connectionType: isVirtual ? "virtual" : conn,
-    workOffline,
-    isOnline,
-    isReady
-  };
-}
 function createDefaultFormAutomationTemplates() {
   return buildBuiltinFormAutomationPresets();
 }
@@ -4317,6 +4695,7 @@ var upload = multer({
   }
 });
 async function startServer() {
+  await initMysqlAtStartupNode();
   const app = express();
   app.set("trust proxy", true);
   app.use(express.json({ limit: "6mb" }));
@@ -4392,8 +4771,8 @@ data: ${JSON.stringify({ ok: true })}
       accessPermissions: getEffectiveShopPermissions(shop),
       voiceCallEnabled: store.voiceCallSettings?.enabled !== false,
       announcements: store.announcements.filter((a) => a.active && (a.scope === "global" || a.shopId === shop.id)).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")),
-      services: store.services.filter((sv) => sv.active && sv.shopId === shop.id).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "")).map((sv) => maskServiceForPublic(sv)),
-      posts: store.posts.filter((p) => p.published && (p.scope === "global" || p.shopId === shop.id)).sort((a, b) => {
+      services: store.services.filter((sv) => sv.active && !sv.unlisted && sv.shopId === shop.id).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "")).map((sv) => maskServiceForPublic(sv)),
+      posts: store.posts.filter((p) => p.published && !p.unlisted && (p.scope === "global" || p.shopId === shop.id)).sort((a, b) => {
         if (Boolean(b.featured) !== Boolean(a.featured)) return b.featured ? 1 : -1;
         return (b.createdAt || "").localeCompare(a.createdAt || "");
       }),
@@ -7162,6 +7541,7 @@ File: ${filename}`;
     const pcName = String(req.query.pcName || req.headers["x-pc-name"] || "").trim().slice(0, 80);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const wasOnline = isShopPcAgentOnline(shop);
+    const prevSeenTs = shop.agentLastSeenAt ? Date.parse(shop.agentLastSeenAt) : NaN;
     shop.agentLastSeenAt = now;
     if (pcName) shop.agentDeviceName = pcName;
     const pendingJobs = store.jobs.filter(
@@ -7175,7 +7555,7 @@ File: ${filename}`;
         pj.dispatchMessage = `Shop PC (${shop.agentDeviceName || "PC"}) connected \u2014 picking up job...`;
       }
     }
-    if (!wasOnline || pendingJobs.length > 0) {
+    if (!wasOnline || pendingJobs.length > 0 || !Number.isFinite(prevSeenTs) || Date.now() - prevSeenTs >= 8e3) {
       saveStore(store);
     }
     const recentPaidJobs = store.jobs.filter((j) => j.shopId === shop.id && j.paymentStatus === "paid").sort((a, b) => {
@@ -7406,6 +7786,11 @@ File: ${filename}`;
     if (!shop || shop.id !== store.shops[0]?.id) {
       res.status(403).json({ error: "Form automation agent access is restricted to the Main Admin primary PC only." });
       return;
+    }
+    const prevSeenTs = shop.agentLastSeenAt ? Date.parse(shop.agentLastSeenAt) : NaN;
+    shop.agentLastSeenAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (!Number.isFinite(prevSeenTs) || Date.now() - prevSeenTs >= 8e3) {
+      saveStore(store);
     }
     const activeRuns = store.formAutomationRuns.filter((r) => !["submitted", "cancelled", "error", "idle"].includes(r.status)).map((run) => {
       const tpl = store.formAutomationTemplates.find((t) => t.id === run.templateId);
@@ -7684,7 +8069,8 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
       idAttr: String(f?.idAttr || "").slice(0, 80),
       placeholder: String(f?.placeholder || "").slice(0, 100),
       ...Array.isArray(f?.options) && f.options.length > 0 ? { options: f.options.map((o) => String(o || "").trim().slice(0, 80)).filter(Boolean).slice(0, 60) } : {},
-      suggestedSourceKey: String(f?.suggestedSourceKey || "custom_field").slice(0, 60)
+      suggestedSourceKey: String(f?.suggestedSourceKey || "custom_field").slice(0, 60),
+      ...f?.waitsForLoad ? { waitsForLoad: true } : {}
     }));
     latestAutomationInspectResult = {
       requestId: reqId,
@@ -7692,13 +8078,15 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
       pageUrl: String(req.body?.pageUrl || "").slice(0, 300),
       scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
       fields: fields.filter((f) => Boolean(f.selector)),
-      detectedGatewaySelector: String(req.body?.detectedGatewaySelector || "").slice(0, 160) || void 0,
-      detectedGatewayLabel: String(req.body?.detectedGatewayLabel || "").slice(0, 90) || void 0,
-      detectedLoginPage: Boolean(req.body?.detectedLoginPage),
-      detectedCaptchaSelector: String(req.body?.detectedCaptchaSelector || "").slice(0, 160) || void 0,
-      detectedSubmitSelector: String(req.body?.detectedSubmitSelector || "").slice(0, 160) || void 0,
-      detectedFileSelectors: Array.isArray(req.body?.detectedFileSelectors) ? req.body.detectedFileSelectors.map((s) => String(s).slice(0, 160)).slice(0, 10) : [],
-      aiSummary: String(req.body?.aiSummary || "").slice(0, 240) || void 0
+      ...typeof req.body?.detectedGatewaySelector === "string" && req.body.detectedGatewaySelector.trim() ? { detectedGatewaySelector: req.body.detectedGatewaySelector.trim().slice(0, 180) } : {},
+      ...typeof req.body?.detectedGatewayLabel === "string" && req.body.detectedGatewayLabel.trim() ? { detectedGatewayLabel: req.body.detectedGatewayLabel.trim().slice(0, 80) } : {},
+      ...typeof req.body?.detectedLoginPage === "boolean" ? { detectedLoginPage: req.body.detectedLoginPage } : {},
+      ...typeof req.body?.detectedCaptchaSelector === "string" && req.body.detectedCaptchaSelector.trim() ? { detectedCaptchaSelector: req.body.detectedCaptchaSelector.trim().slice(0, 160) } : {},
+      ...typeof req.body?.detectedSubmitSelector === "string" && req.body.detectedSubmitSelector.trim() ? { detectedSubmitSelector: req.body.detectedSubmitSelector.trim().slice(0, 160) } : {},
+      ...Array.isArray(req.body?.detectedFileSelectors) && req.body.detectedFileSelectors.length > 0 ? {
+        detectedFileSelectors: req.body.detectedFileSelectors.map((s) => String(s || "").trim().slice(0, 160)).filter(Boolean).slice(0, 10)
+      } : {},
+      ...typeof req.body?.aiSummary === "string" && req.body.aiSummary.trim() ? { aiSummary: req.body.aiSummary.trim().slice(0, 240) } : {}
     };
     pendingAutomationInspectRequest = null;
     res.json({ ok: true, count: latestAutomationInspectResult.fields.length });
@@ -7724,7 +8112,9 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
       "selecting_service",
       "playing_learned_steps",
       "filling_fields",
+      "waiting_load",
       "staging_documents",
+      "verifying_fields",
       "awaiting_admin_submit_permission",
       "submitted",
       "error"
@@ -7748,6 +8138,27 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
     }
     if (typeof req.body?.stagingFolderPath === "string" && req.body.stagingFolderPath.trim()) {
       run.stagingFolderPath = req.body.stagingFolderPath.trim().slice(0, 220);
+    }
+    if (req.body?.verificationReport && typeof req.body.verificationReport === "object") {
+      const vr = req.body.verificationReport;
+      const rawFields = Array.isArray(vr.fields) ? vr.fields.slice(0, 60) : [];
+      const sanitizedFields = rawFields.filter((f) => Boolean(f && typeof f === "object")).map((f) => ({
+        label: String(f.label || "Field").trim().slice(0, 100),
+        sourceKey: String(f.sourceKey || "").trim().slice(0, 60),
+        expected: String(f.expected ?? "").slice(0, 240),
+        actual: String(f.actual ?? "").slice(0, 240),
+        matched: Boolean(f.matched),
+        status: f.status === "matched" || f.status === "mismatch" || f.status === "missing" ? f.status : "skipped"
+      }));
+      run.verificationReport = {
+        verifiedAt: typeof vr.verifiedAt === "string" ? vr.verifiedAt.slice(0, 40) : (/* @__PURE__ */ new Date()).toISOString(),
+        totalChecked: Math.max(0, Number(vr.totalChecked || sanitizedFields.length) || 0),
+        matchedCount: Math.max(0, Number(vr.matchedCount || 0) || 0),
+        mismatchCount: Math.max(0, Number(vr.mismatchCount || 0) || 0),
+        missingCount: Math.max(0, Number(vr.missingCount || 0) || 0),
+        allVerified: Boolean(vr.allVerified),
+        fields: sanitizedFields
+      };
     }
     const logMsg = String(req.body?.logMessage || "").trim().slice(0, 240);
     const logLevelRaw = String(req.body?.logLevel || "info");
@@ -7907,7 +8318,8 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
         totalShopNet: Math.round(totalShopNet * 100) / 100,
         totalPagesPrinted: totalPages
       },
-      settings: maskSettingsForAdmin(activeShop.settings)
+      settings: maskSettingsForAdmin(activeShop.settings),
+      mainWebsiteName: store.platformIntegrations.extras.system.websiteBrandName || "PrintFlow"
     });
   });
   app.get("/api/admin/customers", requireAdmin, (req, res) => {
@@ -9182,9 +9594,25 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
       return;
     }
     shop.settings = updated;
+    if (isSuper && typeof body.mainWebsiteName === "string") {
+      const nextBrand = body.mainWebsiteName.trim().slice(0, 80) || "PrintFlow";
+      store.platformIntegrations = mergePlatformIntegrations(
+        {
+          extras: {
+            ...store.platformIntegrations.extras,
+            system: {
+              ...store.platformIntegrations.extras.system,
+              websiteBrandName: nextBrand
+            }
+          }
+        },
+        store.platformIntegrations
+      );
+    }
     saveStore(store);
-    broadcastEvent("settings_updated", { shopId: shop.id, shopName: updated.shopName });
-    res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop) });
+    const activeBrand = store.platformIntegrations.extras.system.websiteBrandName || "PrintFlow";
+    broadcastEvent("settings_updated", { shopId: shop.id, shopName: updated.shopName, mainWebsiteName: activeBrand });
+    res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop), mainWebsiteName: activeBrand });
   });
   app.get("/api/admin/printers/system", requireAdmin, async (req, res) => {
     const session = getAdminSession(req);
@@ -9649,6 +10077,227 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
     res.setHeader("Content-Disposition", `attachment; filename="PrintFlow-Platform-Backup-${stamp}.json"`);
     res.send(JSON.stringify(snapshot, null, 2));
   });
+  app.get("/api/admin/database/config", requireSuperAdmin, (_req, res) => {
+    res.json({
+      activeDriver: mysqlPool ? "mysql" : "json",
+      configuredDriver: activeDbConfig.driver,
+      source: activeDbConfig.source,
+      mysqlExtensionAvailable: true,
+      sqliteExtensionAvailable: false,
+      parentPersistentSupported: activeDbConfig.parentPersistentSupported,
+      host: activeDbConfig.host || "127.0.0.1",
+      port: activeDbConfig.port || 3306,
+      database: activeDbConfig.database || "",
+      username: activeDbConfig.username || "",
+      passwordConfigured: Boolean(activeDbConfig.password),
+      password: activeDbConfig.password ? SECRET_MASK : "",
+      lastError: mysqlLastError,
+      counts: {
+        shops: store.shops.length,
+        services: store.services.length,
+        serviceRequests: store.serviceRequests.length,
+        posts: store.posts.length,
+        jobs: store.jobs.length
+      }
+    });
+  });
+  app.post("/api/admin/database/test", requireSuperAdmin, async (req, res) => {
+    const host = String(req.body?.host || "127.0.0.1").trim().slice(0, 120) || "127.0.0.1";
+    const port = Math.max(1, Math.min(65535, Number(req.body?.port || 3306) || 3306));
+    const database = String(req.body?.database || "").trim().slice(0, 80);
+    const username = String(req.body?.username || "").trim().slice(0, 80);
+    const rawPass = req.body?.password !== void 0 ? String(req.body.password) : "";
+    const password = rawPass === SECRET_MASK ? activeDbConfig.password : rawPass;
+    if (!database || !username) {
+      res.status(400).json({ ok: false, error: "Database name and username are required." });
+      return;
+    }
+    const t0 = Date.now();
+    let testPool = null;
+    try {
+      testPool = await createMysqlPoolNode({ host, port, database, username, password });
+      const [rows] = await testPool.execute(
+        "SELECT state_json, updated_at FROM printflow_state WHERE state_key = ? LIMIT 1",
+        ["main"]
+      );
+      let hasExistingData = false;
+      let existingUpdatedAt = null;
+      let existingCounts = { shops: 0, services: 0, serviceRequests: 0, posts: 0, jobs: 0 };
+      const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : "";
+      if (rawJson) {
+        existingUpdatedAt = rows[0]?.updated_at ? String(rows[0].updated_at) : null;
+        const dec = JSON.parse(rawJson);
+        if (dec && typeof dec === "object") {
+          hasExistingData = true;
+          existingCounts = {
+            shops: Array.isArray(dec.shops) ? dec.shops.length : 0,
+            services: Array.isArray(dec.services) ? dec.services.length : 0,
+            serviceRequests: Array.isArray(dec.serviceRequests) ? dec.serviceRequests.length : 0,
+            posts: Array.isArray(dec.posts) ? dec.posts.length : 0,
+            jobs: Array.isArray(dec.jobs) ? dec.jobs.length : 0
+          };
+        }
+      }
+      res.json({
+        ok: true,
+        latencyMs: Date.now() - t0,
+        hasExistingData,
+        existingUpdatedAt,
+        existingCounts
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: `MySQL connection failed: ${err instanceof Error ? err.message : "Unknown error"}`
+      });
+    } finally {
+      if (testPool) {
+        await testPool.end().catch(() => {
+        });
+      }
+    }
+  });
+  app.put("/api/admin/database/config", requireSuperAdmin, async (req, res) => {
+    const driver = String(req.body?.driver || "local").trim().toLowerCase();
+    const syncMode = String(req.body?.syncMode || "auto").trim().toLowerCase();
+    if (driver === "local" || driver === "sqlite") {
+      if (mysqlPool) {
+        const oldPool = mysqlPool;
+        mysqlPool = null;
+        await oldPool.end().catch(() => {
+        });
+      }
+      mysqlLastError = "";
+      const savedFiles = saveDatabaseConfigFilesNode({
+        driver: "local",
+        host: activeDbConfig.host,
+        port: activeDbConfig.port,
+        database: activeDbConfig.database,
+        username: activeDbConfig.username,
+        password: activeDbConfig.password
+      });
+      activeDbConfig = loadDatabaseConfigNode();
+      saveStore(store);
+      res.json({
+        ok: true,
+        activeDriver: "json",
+        configuredDriver: "local",
+        savedFiles,
+        message: "Switched storage back to local JSON and saved current data."
+      });
+      return;
+    }
+    const host = String(req.body?.host || "127.0.0.1").trim().slice(0, 120) || "127.0.0.1";
+    const port = Math.max(1, Math.min(65535, Number(req.body?.port || 3306) || 3306));
+    const database = String(req.body?.database || "").trim().slice(0, 80);
+    const username = String(req.body?.username || "").trim().slice(0, 80);
+    const rawPass = req.body?.password !== void 0 ? String(req.body.password) : "";
+    const password = rawPass === SECRET_MASK ? activeDbConfig.password : rawPass;
+    if (!database || !username) {
+      res.status(400).json({ ok: false, error: "MySQL database name and username are required." });
+      return;
+    }
+    try {
+      const nextPool = await createMysqlPoolNode({ host, port, database, username, password });
+      const [rows] = await nextPool.execute(
+        "SELECT state_json FROM printflow_state WHERE state_key = ? LIMIT 1",
+        ["main"]
+      );
+      const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : "";
+      let existingMysqlStore = null;
+      if (rawJson) {
+        const dec = JSON.parse(rawJson);
+        existingMysqlStore = normalizeParsedStore(dec);
+      }
+      if (mysqlPool) {
+        const oldPool = mysqlPool;
+        mysqlPool = null;
+        await oldPool.end().catch(() => {
+        });
+      }
+      mysqlPool = nextPool;
+      mysqlLastError = "";
+      let actionTaken = "pushed_local_to_mysql";
+      if (existingMysqlStore && syncMode !== "push_local_to_mysql") {
+        Object.assign(store, existingMysqlStore);
+        actionTaken = "connected_existing_mysql";
+      }
+      saveStore(store);
+      await mysqlSyncChain;
+      const savedFiles = saveDatabaseConfigFilesNode({
+        driver: "mysql",
+        host,
+        port,
+        database,
+        username,
+        password
+      });
+      activeDbConfig = loadDatabaseConfigNode();
+      broadcastEvent("settings_updated", { scope: "database" });
+      res.json({
+        ok: true,
+        activeDriver: "mysql",
+        configuredDriver: "mysql",
+        actionTaken,
+        savedFiles,
+        counts: {
+          shops: store.shops.length,
+          services: store.services.length,
+          serviceRequests: store.serviceRequests.length,
+          posts: store.posts.length,
+          jobs: store.jobs.length
+        },
+        message: actionTaken === "connected_existing_mysql" ? "Connected to existing MySQL database and loaded saved forms & submissions without overwriting." : "Connected to MySQL and saved all forms, submissions, and settings to MySQL tables."
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: `Failed to connect/save MySQL configuration: ${err instanceof Error ? err.message : "Error"}`
+      });
+    }
+  });
+  app.post("/api/admin/database/restore-backup", requireSuperAdmin, async (req, res) => {
+    const snap = req.body?.backup && typeof req.body.backup === "object" ? req.body.backup : req.body;
+    if (!snap || typeof snap !== "object" || !Array.isArray(snap.services) && !Array.isArray(snap.shops) && !Array.isArray(snap.serviceRequests)) {
+      res.status(400).json({ error: "Invalid PrintFlow backup JSON file." });
+      return;
+    }
+    const restoredCounts = {};
+    if (Array.isArray(snap.services)) {
+      store.services = snap.services;
+      restoredCounts.services = store.services.length;
+    }
+    if (Array.isArray(snap.posts)) {
+      store.posts = snap.posts;
+      restoredCounts.posts = store.posts.length;
+    }
+    if (Array.isArray(snap.serviceRequests)) {
+      store.serviceRequests = snap.serviceRequests;
+      restoredCounts.serviceRequests = store.serviceRequests.length;
+    }
+    if (Array.isArray(snap.jobs)) {
+      store.jobs = snap.jobs.slice(0, 250);
+      restoredCounts.jobs = store.jobs.length;
+    }
+    if (Array.isArray(snap.announcements)) {
+      store.announcements = snap.announcements;
+      restoredCounts.announcements = store.announcements.length;
+    }
+    if (snap.loyaltyAccounts && typeof snap.loyaltyAccounts === "object") {
+      store.loyaltyAccounts = snap.loyaltyAccounts;
+    }
+    if (snap.platformSettings && typeof snap.platformSettings === "object") {
+      store.platformSettings = { ...store.platformSettings, ...snap.platformSettings };
+    }
+    saveStore(store);
+    await mysqlSyncChain;
+    broadcastEvent("settings_updated", { scope: "backup_restored" });
+    res.json({
+      ok: true,
+      restored: restoredCounts,
+      message: "Backup JSON restored and saved to active database."
+    });
+  });
   const buildZipArchive = (entries) => {
     const crcTable = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -9777,7 +10426,7 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
     const walkIntoZip = (dir, prefix = "", skipNames = []) => {
       if (!fs.existsSync(dir)) return;
       for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (item.name === "node_modules" || item.name === ".git" || item.name === "dev-dist" || item.name === "aistudio" || item.name === ".gmp_cache" || skipNames.includes(item.name)) {
+        if (item.name === "node_modules" || item.name === ".git" || item.name === "dev-dist" || item.name === "aistudio" || item.name === ".gmp_cache" || item.name === "data" || item.name === "config" || item.name === "tmp" || item.name.startsWith(".env") || item.name.startsWith(".printflow-db-config") || skipNames.includes(item.name)) {
           continue;
         }
         const fullPath = path.join(dir, item.name);
@@ -9810,13 +10459,15 @@ Identify what stage this page is (landing_page vs dashboard_or_menu vs applicati
         "  RewriteEngine On",
         "  RewriteCond %{HTTP:Authorization} .",
         "  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
+        "  RewriteCond %{HTTP:X-Agent-Key} .",
+        "  RewriteRule .* - [E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]",
         "  RewriteRule ^api/index\\.php$ - [L]",
         "  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]",
-        "  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]",
-        "  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
-        "  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]",
+        "  RewriteRule ^(\\.env|\\.npmrc|\\.printflow-db-config|store\\.json|printflow\\.sqlite) - [F,L]",
+        "  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization},E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]",
+        "  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization},E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]",
         "  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]",
-        "  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]",
+        "  RewriteRule ^(?:admin|support|(?:f|p|form|post)/[^/]+|[^/]+)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]",
         "  RewriteRule ^admin/?$ index.html [L]",
         "  RewriteRule ^support/?$ index.html [L]",
         "  RewriteRule ^$ index.html [L]",
@@ -10122,6 +10773,43 @@ ${guiScript}`, "utf8");
     const { integrations: _secretCfg, ...safeSvc } = svc;
     return safeSvc;
   }
+  const RESERVED_SHARE_SLUGS = /* @__PURE__ */ new Set([
+    "admin",
+    "support",
+    "api",
+    "uploads",
+    "assets",
+    "src",
+    "dist",
+    "p",
+    "f",
+    "form",
+    "post",
+    "kiosk",
+    "whatsapp",
+    "ads.txt",
+    "manifest.webmanifest",
+    "sw.js",
+    "favicon.ico",
+    "index.html"
+  ]);
+  function sanitizeShareSlug(raw) {
+    const cleaned = String(raw || "").trim().toLowerCase().replace(/^\/+|\/+$/g, "").replace(/[^a-z0-9-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+    if (!cleaned) return void 0;
+    return RESERVED_SHARE_SLUGS.has(cleaned) ? `${cleaned}-link` : cleaned;
+  }
+  function isShareSlugTaken(slug, excludeType, excludeId) {
+    const target = slug.toLowerCase();
+    for (const sv of store.services) {
+      if (excludeType === "service" && sv.id === excludeId) continue;
+      if (sv.slug && sv.slug.toLowerCase() === target) return true;
+    }
+    for (const p of store.posts) {
+      if (excludeType === "post" && p.id === excludeId) continue;
+      if (p.slug && p.slug.toLowerCase() === target) return true;
+    }
+    return false;
+  }
   function sanitizeAdImageUrl(raw) {
     const val = String(raw || "").trim();
     if (!val) return "";
@@ -10373,22 +11061,22 @@ ${guiScript}`, "utf8");
     for (let i = 0; i < Math.min(40, rawFields.length); i++) {
       const f = rawFields[i];
       if (!f || typeof f !== "object") continue;
-      const label = String(f.label || "").trim().slice(0, 100);
+      const label = String(f.label || "").trim().slice(0, 120);
       if (!label) continue;
       const type = allowedTypes.includes(f.type) ? f.type : "text";
       const rawId = String(f.id || "").trim().toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 48);
       const id = rawId || `field_${i + 1}`;
       const needsOptions = type === "select" || type === "radio" || type === "checkbox";
-      const options = needsOptions && Array.isArray(f.options) ? f.options.map((o) => String(o).trim().slice(0, 80)).filter(Boolean).slice(0, 30) : void 0;
+      const options = needsOptions && Array.isArray(f.options) ? f.options.map((o) => String(o).trim().slice(0, 100)).filter(Boolean).slice(0, 30) : void 0;
       out.push({
         id,
         label,
-        ...typeof f.labelHi === "string" && f.labelHi.trim() ? { labelHi: f.labelHi.trim().slice(0, 100) } : {},
+        ...typeof f.labelHi === "string" && f.labelHi.trim() ? { labelHi: f.labelHi.trim().slice(0, 120) } : {},
         type,
         required: type === "section" ? false : Boolean(f.required),
-        ...typeof f.placeholder === "string" && f.placeholder.trim() ? { placeholder: f.placeholder.trim().slice(0, 100) } : {},
-        ...typeof f.helpText === "string" && f.helpText.trim() ? { helpText: f.helpText.trim().slice(0, 160) } : {},
-        ...typeof f.defaultValue === "string" && f.defaultValue.trim() ? { defaultValue: f.defaultValue.trim().slice(0, 100) } : {},
+        ...typeof f.placeholder === "string" && f.placeholder.trim() ? { placeholder: f.placeholder.trim().slice(0, 140) } : {},
+        ...typeof f.helpText === "string" && f.helpText.trim() ? { helpText: f.helpText.trim().slice(0, 220) } : {},
+        ...typeof f.defaultValue === "string" && f.defaultValue.trim() ? { defaultValue: f.defaultValue.trim().slice(0, 120) } : {},
         ...options && options.length > 0 ? { options } : {}
       });
     }
@@ -10418,8 +11106,73 @@ ${guiScript}`, "utf8");
   }
   app.get("/api/services", (req, res) => {
     const shop = resolveShop(String(req.query.shop || ""));
-    const services = store.services.filter((sv) => sv.active && sv.shopId === shop.id).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "")).map((sv) => maskServiceForPublic(sv));
+    const services = store.services.filter((sv) => sv.active && !sv.unlisted && sv.shopId === shop.id).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "")).map((sv) => maskServiceForPublic(sv));
     res.json({ shopId: shop.id, shopName: shop.settings.shopName, services });
+  });
+  app.get("/api/public/share", (req, res) => {
+    const rawSlug = String(req.query.slug || "");
+    const slug = sanitizeShareSlug(rawSlug) || rawSlug.trim().toLowerCase();
+    const mode = String(req.query.type || "auto").toLowerCase();
+    const preferredShop = resolveShop(String(req.query.shop || ""));
+    if (!slug) {
+      res.status(400).json({ found: false, error: "Share slug is required." });
+      return;
+    }
+    const activeServices = store.services.filter((sv) => sv.active);
+    const publishedPosts = store.posts.filter((p) => p.published);
+    const findService = () => activeServices.find((sv) => sv.slug?.toLowerCase() === slug && sv.shopId === preferredShop.id) || activeServices.find((sv) => sv.slug?.toLowerCase() === slug) || activeServices.find(
+      (sv) => sv.shopId === preferredShop.id && (sv.code.toLowerCase() === slug || sv.id.toLowerCase() === slug)
+    ) || activeServices.find((sv) => sv.code.toLowerCase() === slug || sv.id.toLowerCase() === slug);
+    const findPost = () => publishedPosts.find(
+      (p) => p.slug?.toLowerCase() === slug && (p.scope === "global" || p.shopId === preferredShop.id)
+    ) || publishedPosts.find((p) => p.slug?.toLowerCase() === slug) || publishedPosts.find((p) => p.id.toLowerCase() === slug);
+    let matchedService;
+    let matchedPost;
+    if (mode === "form") {
+      matchedService = findService();
+    } else if (mode === "post") {
+      matchedPost = findPost();
+    } else {
+      matchedService = activeServices.find((sv) => sv.slug?.toLowerCase() === slug && sv.shopId === preferredShop.id) || activeServices.find((sv) => sv.slug?.toLowerCase() === slug);
+      if (!matchedService) {
+        matchedPost = publishedPosts.find(
+          (p) => p.slug?.toLowerCase() === slug && (p.scope === "global" || p.shopId === preferredShop.id)
+        ) || publishedPosts.find((p) => p.slug?.toLowerCase() === slug);
+      }
+      if (!matchedService && !matchedPost) {
+        matchedService = findService();
+      }
+      if (!matchedService && !matchedPost) {
+        matchedPost = findPost();
+      }
+    }
+    if (matchedService) {
+      const targetShop = resolveShop(matchedService.shopId);
+      res.json({
+        found: true,
+        type: "form",
+        slug: matchedService.slug || matchedService.code.toLowerCase(),
+        shopId: targetShop.id,
+        shopSlug: targetShop.slug,
+        service: maskServiceForPublic(matchedService)
+      });
+      return;
+    }
+    if (matchedPost) {
+      const targetShop = matchedPost.scope === "global" ? preferredShop : resolveShop(matchedPost.shopId);
+      const linked = matchedPost.linkedServiceId ? activeServices.find((sv) => sv.id === matchedPost.linkedServiceId) : void 0;
+      res.json({
+        found: true,
+        type: "post",
+        slug: matchedPost.slug || matchedPost.id,
+        shopId: targetShop.id,
+        shopSlug: targetShop.slug,
+        post: matchedPost,
+        ...linked ? { linkedService: maskServiceForPublic(linked) } : {}
+      });
+      return;
+    }
+    res.status(404).json({ found: false, error: "Shared form or post was not found." });
   });
   app.get("/api/customer/service-requests", (req, res) => {
     const token = extractBearerToken(req);
@@ -10895,21 +11648,71 @@ ${guiScript}`, "utf8");
       updatedServicesCount
     });
   });
+  const extractDocxPlainTextFromBase64 = (b64) => {
+    try {
+      const buf = Buffer.from(b64, "base64");
+      let offset = 0;
+      const chunks = [];
+      while (offset + 30 <= buf.length) {
+        if (buf.readUInt32LE(offset) !== 67324752) break;
+        const compression = buf.readUInt16LE(offset + 8);
+        const compressedSize = buf.readUInt32LE(offset + 18);
+        const nameLen = buf.readUInt16LE(offset + 26);
+        const extraLen = buf.readUInt16LE(offset + 28);
+        const nameStart = offset + 30;
+        const dataStart = nameStart + nameLen + extraLen;
+        if (dataStart + compressedSize > buf.length) break;
+        const entryName = buf.subarray(nameStart, nameStart + nameLen).toString("utf8");
+        const compressedData = buf.subarray(dataStart, dataStart + compressedSize);
+        if (/^word\/(document|header\d+|footer\d+)\.xml$/i.test(entryName)) {
+          const xmlBuf = compression === 0 ? compressedData : compression === 8 ? zlib.inflateRawSync(compressedData) : Buffer.alloc(0);
+          if (xmlBuf.length > 0) {
+            const text = xmlBuf.toString("utf8").replace(/<\/w:p>/gi, "\n").replace(/<w:tab\/>/gi, " ").replace(/<[^>]+>/g, " ").replace(/[ \t]+/g, " ").replace(/\n{2,}/g, "\n").trim();
+            if (text) chunks.push(text);
+          }
+        }
+        offset = dataStart + compressedSize;
+      }
+      return chunks.join("\n").slice(0, 18e3);
+    } catch {
+      return "";
+    }
+  };
   app.post("/api/admin/services/ai-generate-form", requireAdmin, async (req, res) => {
     const session = getAdminSession(req);
     if (!assertShopOwnerPermission(session, "digitalServices", res)) return;
     const prompt = String(req.body?.prompt || "").trim().slice(0, 2e3);
     const sourceUrl = String(req.body?.sourceUrl || "").trim().slice(0, 600);
     const postContent = String(req.body?.postContent || "").trim().slice(0, 6e3);
+    const documentName = String(req.body?.documentName || "").trim().slice(0, 140);
+    const documentBase64 = String(req.body?.documentBase64 || "").trim().slice(0, 45e5);
+    let documentText = String(req.body?.documentText || "").trim().slice(0, 18e3);
+    if (!documentText && documentBase64 && /\.docx?$/i.test(documentName)) {
+      documentText = extractDocxPlainTextFromBase64(documentBase64);
+    }
+    const rawImages = Array.isArray(req.body?.referenceImages) ? req.body.referenceImages : [];
+    const referenceImages = rawImages.slice(0, 4).map((item) => {
+      const rec = item && typeof item === "object" ? item : {};
+      const rawData = String(rec.data || "").trim().replace(/^data:image\/[^;]+;base64,/i, "");
+      const mime = /^image\/(png|jpeg|jpg|webp)$/i.test(String(rec.mimeType || "")) ? String(rec.mimeType).toLowerCase() === "image/jpg" ? "image/jpeg" : String(rec.mimeType).toLowerCase() : "image/jpeg";
+      return rawData.length >= 40 ? { mimeType: mime, data: rawData.slice(0, 15e5) } : null;
+    }).filter((x) => Boolean(x));
     const language = req.body?.language === "en" || req.body?.language === "bilingual" ? req.body.language : "hi";
-    if (!prompt && !sourceUrl && !postContent) {
-      res.status(400).json({ error: "Provide a topic/prompt, URL link, or post text to build the form." });
+    const bs = req.body?.builderSettings && typeof req.body.builderSettings === "object" ? req.body.builderSettings : {};
+    const includeContactFields = bs.includeContactFields !== false;
+    const includeDocumentUploads = bs.includeDocumentUploads !== false;
+    const detailedSections = bs.detailedSections !== false;
+    const preferredPricingMode = bs.defaultPricingMode === "fixed" || bs.defaultPricingMode === "auto_plus_fee" || bs.defaultPricingMode === "free" || bs.defaultPricingMode === "quote_later" ? bs.defaultPricingMode : "";
+    if (!prompt && !sourceUrl && !postContent && !documentText && referenceImages.length === 0) {
+      res.status(400).json({
+        error: "Provide a topic/prompt, URL link, PDF, document, or image to build the form."
+      });
       return;
     }
     const ai = getServerGeminiClient();
     if (!ai) {
       res.status(400).json({
-        error: "Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Form Builder."
+        error: "Server GEMINI_API_KEY is not configured. Open Settings > Secrets in AI Studio (or configure GEMINI_API_KEY in your server .env) to use AI Form Builder."
       });
       return;
     }
@@ -10923,20 +11726,41 @@ Reference Page Content:
 ${scraped.text}`;
       }
     }
-    try {
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: `You are designing a complete, clean digital application form for an Indian cyber-cafe / print shop portal.
+    const parts = [];
+    for (const img of referenceImages) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data
+        }
+      });
+    }
+    parts.push({
+      text: `You are designing a complete, clean digital application form for an Indian cyber-cafe / print shop portal.
 Language Preference: ${language === "hi" ? "Hindi labels prioritized (with clear English id/title)" : language === "en" ? "English" : "Bilingual Hindi + English"}
-Topic / Instructions: ${prompt || "Create application form from reference material"}
+Topic / Instructions: ${prompt || (documentName ? `Extract every form field accurately from uploaded reference file "${documentName}"` : "Create application form from reference material")}
+${documentName ? `
+Uploaded Reference File Name: ${documentName}` : ""}
+${documentText ? `
+Extracted Document / PDF Text:
+${documentText}` : ""}
 ${postContent ? `
 Post Content:
 ${postContent}` : ""}
 ${fetchedLinkContext}
+${referenceImages.length > 0 ? "\nReference page/form image(s) are attached above. Inspect every blank line, table column, checkbox, radio group, signature box, and required attachment shown in the image(s) and convert them into structured fields." : ""}
 
-Use only valid field types from: text, number, tel, email, url, date, time, textarea, select, radio, checkbox, file, section.
-Always include Applicant Name and Mobile Number unless already covered, plus relevant documents (file) and section dividers if the form has multiple parts.
-Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, auto_plus_fee, free.`,
+Form Builder Rules:
+- Use only valid field types from: text, number, tel, email, url, date, time, textarea, select, radio, checkbox, file, section.
+- ${includeContactFields ? "Ensure Applicant Name and Mobile Number fields are included (unless already extracted)." : "Only include contact fields if explicitly present in the source document/instructions."}
+- ${includeDocumentUploads ? "Include appropriate file upload fields (Photo / Signature / Aadhaar / Supporting Document) relevant to this form." : "Only include file upload fields if explicitly requested."}
+- ${detailedSections ? 'Use "section" divider headers cleanly when the form has logical sections (e.g., Personal Details, Address, Academic/Document Upload).' : "Keep field list flat and compact without extra section headers unless needed."}
+- ${preferredPricingMode ? `Prefer pricingMode "${preferredPricingMode}" unless the reference material clearly specifies another.` : "Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, auto_plus_fee, free."}`
+    });
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: { parts },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
@@ -10977,7 +11801,8 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
         res.status(422).json({ error: "AI did not produce any usable form fields. Try adding more detail." });
         return;
       }
-      const pMode = raw.pricingMode === "fixed" || raw.pricingMode === "auto_plus_fee" || raw.pricingMode === "free" ? raw.pricingMode : "quote_later";
+      const rawMode = raw.pricingMode === "fixed" || raw.pricingMode === "auto_plus_fee" || raw.pricingMode === "free" ? raw.pricingMode : "quote_later";
+      const pMode = preferredPricingMode || rawMode;
       res.json({
         ok: true,
         draft: {
@@ -10993,16 +11818,15 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       });
     } catch (err) {
       console.error("AI Form Builder error:", err);
-      res.status(502).json({
-        error: err instanceof Error ? err.message : "AI Form Builder request failed."
-      });
+      const formatted = formatGeminiApiError(err, "AI Form Builder");
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
   app.post("/api/admin/services", requireAdmin, (req, res) => {
     const session = getAdminSession(req);
     if (!assertShopOwnerPermission(session, "digitalServices", res)) return;
     const body = req.body;
-    const title = String(body.title || "").trim().slice(0, 80);
+    const title = String(body.title || "").trim().slice(0, 120);
     if (!title) {
       res.status(400).json({ error: "Service title is required." });
       return;
@@ -11012,8 +11836,8 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       res.status(400).json({ error: "Add at least one application form field." });
       return;
     }
-    const category = String(body.category || "Custom Service").trim().slice(0, 40) || "Custom Service";
-    const description = String(body.description || "").trim().slice(0, 240);
+    const category = String(body.category || "Custom Service").trim().slice(0, 60) || "Custom Service";
+    const description = String(body.description || "").trim().slice(0, 500);
     const pricingMode = body.pricingMode === "fixed" || body.pricingMode === "auto_plus_fee" || body.pricingMode === "free" ? body.pricingMode : "quote_later";
     const basePrice = Math.max(0, Math.min(5e4, Math.round((Number(body.basePrice || 0) || 0) * 100) / 100));
     const hasExplicitFee = body.serviceFeeFlat !== void 0 || body.serviceFeePercent !== void 0;
@@ -11022,6 +11846,14 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     const autoFeeSourceFieldId = pricingMode === "auto_plus_fee" && typeof body.autoFeeSourceFieldId === "string" ? body.autoFeeSourceFieldId.trim().slice(0, 60) || void 0 : void 0;
     const integrations = sanitizeFormIntegrations(body.integrations);
     const code = String(body.code || title).toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) || `SVC${crypto.randomInt(100, 999)}`;
+    const slug = sanitizeShareSlug(body.slug);
+    if (slug && isShareSlugTaken(slug, "service")) {
+      res.status(409).json({
+        error: `Share link "/${slug}" is already used by another form or post. Choose a different custom URL.`
+      });
+      return;
+    }
+    const unlisted = Boolean(body.unlisted);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     let targetShopIds = [];
     if (session.role === "shop_owner" && session.shopId) {
@@ -11034,16 +11866,20 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       targetShopIds = [effectiveScope === "all" ? store.shops[0].id : effectiveScope];
     }
     const created = [];
-    for (const sid of targetShopIds) {
+    for (let idx = 0; idx < targetShopIds.length; idx++) {
+      const sid = targetShopIds[idx];
       const targetShop = store.shops.find((s) => s.id === sid);
       const shopAutoFee = targetShop?.settings.serviceAutoFee;
       const shouldInheritShopFee = !hasExplicitFee && shopAutoFee?.enabled && shopAutoFee?.autoApplyToNewServices;
+      const perShopSlug = slug ? idx === 0 ? slug : `${slug}-${sid}`.slice(0, 80) : void 0;
       const item = {
         id: `svc-${sid}-${crypto.randomUUID().slice(0, 8)}`,
         shopId: sid,
         code,
+        ...perShopSlug ? { slug: perShopSlug } : {},
+        ...unlisted ? { unlisted: true } : {},
         title,
-        ...typeof body.titleHi === "string" && body.titleHi.trim() ? { titleHi: body.titleHi.trim().slice(0, 80) } : {},
+        ...typeof body.titleHi === "string" && body.titleHi.trim() ? { titleHi: body.titleHi.trim().slice(0, 120) } : {},
         category,
         description,
         pricingMode,
@@ -11054,6 +11890,7 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
         allowGuestSubmit: body.allowGuestSubmit !== false,
         ...body.aiGenerated ? { aiGenerated: true } : {},
         ...typeof body.sourceUrl === "string" && body.sourceUrl.trim() ? { sourceUrl: body.sourceUrl.trim().slice(0, 500) } : {},
+        ...typeof body.automationTemplateId === "string" && body.automationTemplateId.trim() ? { automationTemplateId: body.automationTemplateId.trim().slice(0, 80) } : {},
         ...integrations ? { integrations } : {},
         active: body.active !== false,
         fields,
@@ -11080,10 +11917,10 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       return;
     }
     const body = req.body;
-    if (typeof body.title === "string" && body.title.trim()) svc.title = body.title.trim().slice(0, 80);
-    if (typeof body.titleHi === "string") svc.titleHi = body.titleHi.trim().slice(0, 80) || void 0;
-    if (typeof body.category === "string" && body.category.trim()) svc.category = body.category.trim().slice(0, 40);
-    if (typeof body.description === "string") svc.description = body.description.trim().slice(0, 240);
+    if (typeof body.title === "string" && body.title.trim()) svc.title = body.title.trim().slice(0, 120);
+    if (typeof body.titleHi === "string") svc.titleHi = body.titleHi.trim().slice(0, 120) || void 0;
+    if (typeof body.category === "string" && body.category.trim()) svc.category = body.category.trim().slice(0, 60);
+    if (typeof body.description === "string") svc.description = body.description.trim().slice(0, 500);
     if (body.pricingMode === "fixed" || body.pricingMode === "auto_plus_fee" || body.pricingMode === "quote_later" || body.pricingMode === "free") {
       svc.pricingMode = body.pricingMode;
     }
@@ -11103,7 +11940,23 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     if (body.integrations !== void 0) {
       svc.integrations = sanitizeFormIntegrations(body.integrations, svc.integrations);
     }
+    if (body.slug !== void 0) {
+      const nextSlug = sanitizeShareSlug(body.slug);
+      if (nextSlug && isShareSlugTaken(nextSlug, "service", svc.id)) {
+        res.status(409).json({
+          error: `Share link "/${nextSlug}" is already used by another form or post. Choose a different custom URL.`
+        });
+        return;
+      }
+      svc.slug = nextSlug;
+    }
+    if (body.unlisted !== void 0) {
+      svc.unlisted = Boolean(body.unlisted);
+    }
     if (body.active !== void 0) svc.active = Boolean(body.active);
+    if (typeof body.automationTemplateId === "string") {
+      svc.automationTemplateId = body.automationTemplateId.trim().slice(0, 80) || void 0;
+    }
     if (Array.isArray(body.fields)) {
       const sanitized = sanitizeServiceFields(body.fields);
       if (sanitized.length === 0) {
@@ -11381,7 +12234,7 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
   }
   app.get("/api/public/posts", (req, res) => {
     const shop = resolveShop(String(req.query.shop || ""));
-    const posts = store.posts.filter((p) => p.published && (p.scope === "global" || p.shopId === shop.id)).sort((a, b) => {
+    const posts = store.posts.filter((p) => p.published && !p.unlisted && (p.scope === "global" || p.shopId === shop.id)).sort((a, b) => {
       if (Boolean(b.featured) !== Boolean(a.featured)) return b.featured ? 1 : -1;
       return (b.createdAt || "").localeCompare(a.createdAt || "");
     });
@@ -11413,7 +12266,7 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     const ai = getServerGeminiClient();
     if (!ai) {
       res.status(400).json({
-        error: "Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Post Generator."
+        error: "Server GEMINI_API_KEY is not configured. Open Settings > Secrets in AI Studio (or configure GEMINI_API_KEY in your server .env) to use AI Post Generator."
       });
       return;
     }
@@ -11522,9 +12375,8 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
       });
     } catch (err) {
       console.error("AI Post Generator error:", err);
-      res.status(502).json({
-        error: err instanceof Error ? err.message : "AI Post Generator request failed."
-      });
+      const formatted = formatGeminiApiError(err, "AI Post Generator");
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
   app.post("/api/admin/posts", requireAdmin, (req, res) => {
@@ -11543,11 +12395,20 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
     const language = body.language === "en" || body.language === "bilingual" ? body.language : "hi";
     const ctaCheck = normalizeAnnouncementLinkUrl(body.ctaUrl || "");
     const coverImg = sanitizeAdImageUrl(body.coverImageUrl);
+    const slug = sanitizeShareSlug(body.slug);
+    if (slug && isShareSlugTaken(slug, "post")) {
+      res.status(409).json({
+        error: `Share link "/${slug}" is already used by another form or post. Choose a different custom URL.`
+      });
+      return;
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const post = {
       id: `post-${crypto.randomUUID().slice(0, 8)}`,
       shopId,
       scope,
+      ...slug ? { slug } : {},
+      ...body.unlisted ? { unlisted: true } : {},
       title,
       ...typeof body.titleHi === "string" && body.titleHi.trim() ? { titleHi: body.titleHi.trim().slice(0, 160) } : {},
       category: String(body.category || "General").trim().slice(0, 50) || "General",
@@ -11619,6 +12480,17 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
     if (body.coverImageUrl !== void 0) {
       post.coverImageUrl = sanitizeAdImageUrl(body.coverImageUrl) || void 0;
     }
+    if (body.slug !== void 0) {
+      const nextSlug = sanitizeShareSlug(body.slug);
+      if (nextSlug && isShareSlugTaken(nextSlug, "post", post.id)) {
+        res.status(409).json({
+          error: `Share link "/${nextSlug}" is already used by another form or post. Choose a different custom URL.`
+        });
+        return;
+      }
+      post.slug = nextSlug;
+    }
+    if (body.unlisted !== void 0) post.unlisted = Boolean(body.unlisted);
     if (body.featured !== void 0) post.featured = Boolean(body.featured);
     if (body.published !== void 0) post.published = Boolean(body.published);
     post.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -12319,7 +13191,7 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
       learnSession: activeLearnSession,
       installedBrowsers: store.installedAutomationBrowsers || [],
       browserPreference: store.automationBrowserPreference || { mode: "auto" },
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim())
+      geminiConfigured: Boolean(getServerGeminiApiKey())
     });
   });
   app.put("/api/admin/form-automation/browser", requireFormAutomationAccess, (req, res) => {
@@ -12557,7 +13429,9 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
         language: m?.language === "hi" || m?.language === "en" ? m.language : "both",
         ...m?.fieldType ? { fieldType: m.fieldType } : {},
         ...m?.placeholderHint ? { placeholderHint: String(m.placeholderHint).slice(0, 80) } : {},
-        ...m?.staticValue ? { staticValue: String(m.staticValue).slice(0, 140) } : {}
+        ...m?.staticValue ? { staticValue: String(m.staticValue).slice(0, 140) } : {},
+        ...m?.waitsForLoad ? { waitsForLoad: true } : {},
+        ...Array.isArray(m?.options) && m.options.length > 0 ? { options: m.options.map((o) => String(o || "").trim().slice(0, 80)).filter(Boolean).slice(0, 60) } : {}
       })).filter((m) => m.portalLabel && m.portalSelector) : match?.fieldMappings || [];
       const entry = {
         id: match ? match.id : String(b.id || `auto-${crypto.randomUUID().slice(0, 8)}`),
@@ -12586,6 +13460,7 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
         selfDocTitle: String(b.selfDocTitle || match?.selfDocTitle || "\u0938\u094D\u0935\u092A\u094D\u0930\u092E\u093E\u0923\u093F\u0924 \u0918\u094B\u0937\u0923\u093E \u092A\u0924\u094D\u0930").trim().slice(0, 140),
         selfDocBodyTemplate: String(b.selfDocBodyTemplate || match?.selfDocBodyTemplate || "").trim().slice(0, 1200),
         fieldMappings: mappings,
+        ...typeof b.linkedServiceId === "string" && b.linkedServiceId.trim() ? { linkedServiceId: b.linkedServiceId.trim().slice(0, 80) } : match?.linkedServiceId ? { linkedServiceId: match.linkedServiceId } : {},
         ...Array.isArray(b.learnedSteps) ? { learnedSteps: b.learnedSteps.slice(0, 40) } : match?.learnedSteps ? { learnedSteps: match.learnedSteps } : {},
         learnedVerified: Boolean(b.learnedVerified ?? match?.learnedVerified),
         lastLearnedAt: b.lastLearnedAt || match?.lastLearnedAt,
@@ -12645,7 +13520,8 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
       ...m?.fieldType ? { fieldType: m.fieldType } : {},
       ...typeof m?.placeholderHint === "string" && m.placeholderHint.trim() ? { placeholderHint: m.placeholderHint.trim().slice(0, 80) } : {},
       ...typeof m?.staticValue === "string" && m.staticValue.trim() ? { staticValue: m.staticValue.trim().slice(0, 140) } : {},
-      ...Array.isArray(m?.options) && m.options.length > 0 ? { options: m.options.map((o) => String(o || "").trim().slice(0, 80)).filter(Boolean).slice(0, 60) } : {}
+      ...Array.isArray(m?.options) && m.options.length > 0 ? { options: m.options.map((o) => String(o || "").trim().slice(0, 80)).filter(Boolean).slice(0, 60) } : {},
+      ...m?.waitsForLoad ? { waitsForLoad: true } : {}
     })).filter((m) => m.portalLabel && m.portalSelector) : existing?.fieldMappings || [];
     const entry = {
       id: existing ? existing.id : `auto-${crypto.randomUUID().slice(0, 8)}`,
@@ -12691,6 +13567,7 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
       })) : existing?.learnedSteps || [],
       learnedVerified: Boolean(b.learnedVerified ?? existing?.learnedVerified),
       ...b.lastLearnedAt || existing?.lastLearnedAt ? { lastLearnedAt: b.lastLearnedAt || existing?.lastLearnedAt } : {},
+      ...typeof b.linkedServiceId === "string" && b.linkedServiceId.trim() ? { linkedServiceId: b.linkedServiceId.trim().slice(0, 80) } : existing?.linkedServiceId ? { linkedServiceId: existing.linkedServiceId } : {},
       ...typeof b.preferredBrowserId === "string" ? { preferredBrowserId: b.preferredBrowserId.trim().toLowerCase().slice(0, 40) || void 0 } : existing?.preferredBrowserId ? { preferredBrowserId: existing.preferredBrowserId } : {},
       active: b.active !== false,
       createdAt: existing?.createdAt || now,
@@ -12704,6 +13581,535 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
     }
     saveStore(store);
     res.json({ template: maskAutomationTemplateForAdmin(entry) });
+  });
+  function decodeHtmlEntitiesBasic(str) {
+    return str.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n > 0 && n < 65535 ? String.fromCharCode(n) : " ";
+    }).replace(/\s+/g, " ").trim();
+  }
+  function parseHtmlAttr(tag, attrName) {
+    const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+    const m = tag.match(re);
+    return decodeHtmlEntitiesBasic(String(m?.[1] ?? m?.[2] ?? m?.[3] ?? ""));
+  }
+  function guessAutomationSourceKeyFromLabel(label, nameAttr, idAttr, inputType) {
+    const hay = `${label} ${nameAttr} ${idAttr}`.toLowerCase();
+    if (/father|husband|guardian|पिता|पति/.test(hay)) return { sourceKey: "fatherName", sourceType: "service_field" };
+    if (/mother|माता/.test(hay)) return { sourceKey: "motherName", sourceType: "service_field" };
+    if (/applicant|full.?name|beneficiary|candidate|student|customer.?name|आवेदक|नाम/.test(hay) || /^name$/i.test(nameAttr.trim()) && !/user|father|mother/i.test(hay)) {
+      return { sourceKey: "customerName", sourceType: "customer_profile" };
+    }
+    if (/mobile|phone|contact|whatsapp|मोबाइल|फोन/.test(hay) || inputType === "tel") {
+      return { sourceKey: "customerPhone", sourceType: "customer_profile" };
+    }
+    if (/email|e-mail|ईमेल/.test(hay) || inputType === "email") return { sourceKey: "email", sourceType: "service_field" };
+    if (/aadhaar|aadhar|uidai|आधार/.test(hay)) return { sourceKey: "aadhaarNumber", sourceType: "service_field" };
+    if (/pan.?no|pancard|pan_number|पैन/.test(hay)) return { sourceKey: "panNumber", sourceType: "service_field" };
+    if (/dob|birth|जन्म/.test(hay) || inputType === "date") return { sourceKey: "dob", sourceType: "service_field" };
+    if (/gender|sex|लिंग/.test(hay)) return { sourceKey: "gender", sourceType: "service_field" };
+    if (/caste|category|जाति|वर्ग/.test(hay)) return { sourceKey: "category", sourceType: "service_field" };
+    if (/income|आय/.test(hay)) return { sourceKey: "annualIncome", sourceType: "service_field" };
+    if (/district|जिला|janpad/.test(hay)) return { sourceKey: "district", sourceType: "service_field" };
+    if (/state|राज्य|pradesh/.test(hay)) return { sourceKey: "state", sourceType: "service_field" };
+    if (/tehsil|taluka|block|तहसील|ब्लॉक/.test(hay)) return { sourceKey: "tehsil", sourceType: "service_field" };
+    if (/village|gram|ward|town|गांव|ग्राम/.test(hay)) return { sourceKey: "village", sourceType: "service_field" };
+    if (/pin.?code|postal|zip|पिन/.test(hay)) return { sourceKey: "pincode", sourceType: "service_field" };
+    if (/address|residence|पता|निवास/.test(hay)) return { sourceKey: "address", sourceType: "service_field" };
+    if (/ifsc/.test(hay)) return { sourceKey: "ifscCode", sourceType: "service_field" };
+    if (/account|खाता/.test(hay)) return { sourceKey: "bankAccount", sourceType: "service_field" };
+    if (/bank|बैंक/.test(hay)) return { sourceKey: "bankName", sourceType: "service_field" };
+    const cleanKey = (nameAttr || idAttr || label).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+    return { sourceKey: cleanKey || "custom_field", sourceType: "service_field" };
+  }
+  function buildSafeCssSelector(tagName, idAttr, nameAttr, inputType) {
+    const cleanId = idAttr.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (cleanId && !/^\d/.test(cleanId)) {
+      return `#${cleanId}`.slice(0, 140);
+    }
+    const cleanName = nameAttr.replace(/["\\]/g, "").trim();
+    if (cleanName) {
+      if (tagName === "input" && inputType) {
+        return `input[name="${cleanName}"][type="${inputType}"]`.slice(0, 140);
+      }
+      return `${tagName}[name="${cleanName}"]`.slice(0, 140);
+    }
+    return "";
+  }
+  function extractFormStructureFromHtmlNode(html, sourceUrl) {
+    const cleanedHtml = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
+    const titleMatch = cleanedHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const pageTitle = titleMatch ? decodeHtmlEntitiesBasic(titleMatch[1].replace(/<[^>]+>/g, " ")).slice(0, 140) : "";
+    const labelByFor = /* @__PURE__ */ new Map();
+    const labelRegex = /<label\b([^>]*)>([\s\S]*?)<\/label>/gi;
+    let lm;
+    while ((lm = labelRegex.exec(cleanedHtml)) !== null) {
+      const forAttr = parseHtmlAttr(lm[1], "for").trim();
+      const text = decodeHtmlEntitiesBasic(lm[2].replace(/<[^>]+>/g, " ")).replace(/\*+$/g, "").trim();
+      if (forAttr && text) {
+        labelByFor.set(forAttr, text.slice(0, 90));
+      }
+    }
+    let hasPassword = false;
+    let usernameSelector = "";
+    let passwordSelector = "";
+    let captchaSelector = "";
+    let submitButtonSelector = "";
+    const fileSelectors = [];
+    const fieldMappings = [];
+    const serviceFields = [];
+    const usedKeys = /* @__PURE__ */ new Set();
+    const usedRadioNames = /* @__PURE__ */ new Set();
+    const controlRegex = /<select\b([^>]*)>([\s\S]*?)<\/select>|<textarea\b([^>]*)>[\s\S]*?<\/textarea>|<input\b([^>]*)\/?>|<button\b([^>]*)>([\s\S]*?)<\/button>|<img\b([^>]*)\/?>/gi;
+    let m;
+    while ((m = controlRegex.exec(cleanedHtml)) !== null && fieldMappings.length < 35) {
+      const fullTag = m[0];
+      const tagLower = fullTag.slice(1, 9).toLowerCase();
+      if (tagLower.startsWith("img")) {
+        const imgAttrs = m[7] || "";
+        const src = parseHtmlAttr(imgAttrs, "src");
+        const idAttr2 = parseHtmlAttr(imgAttrs, "id");
+        const alt = parseHtmlAttr(imgAttrs, "alt");
+        if (!captchaSelector && /captcha/i.test(`${src} ${idAttr2} ${alt}`)) {
+          captchaSelector = buildSafeCssSelector("img", idAttr2, "") || 'img[src*="captcha" i]';
+        }
+        continue;
+      }
+      if (tagLower.startsWith("button")) {
+        const btnAttrs = m[5] || "";
+        const btnType = parseHtmlAttr(btnAttrs, "type").toLowerCase() || "submit";
+        const btnText = decodeHtmlEntitiesBasic((m[6] || "").replace(/<[^>]+>/g, " "));
+        const idAttr2 = parseHtmlAttr(btnAttrs, "id");
+        const nameAttr2 = parseHtmlAttr(btnAttrs, "name");
+        if (!submitButtonSelector && (btnType === "submit" || /submit|apply|save|next|register|proceed|दर्ज|सबमिट/i.test(btnText))) {
+          submitButtonSelector = buildSafeCssSelector("button", idAttr2, nameAttr2) || 'button[type="submit"]';
+        }
+        continue;
+      }
+      if (tagLower.startsWith("select")) {
+        const attrs2 = m[1] || "";
+        const inner = m[2] || "";
+        const idAttr2 = parseHtmlAttr(attrs2, "id");
+        const nameAttr2 = parseHtmlAttr(attrs2, "name");
+        const onchangeAttr2 = parseHtmlAttr(attrs2, "onchange");
+        const selector2 = buildSafeCssSelector("select", idAttr2, nameAttr2);
+        if (!selector2) continue;
+        const optionValues = [];
+        const optRegex = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+        let om;
+        while ((om = optRegex.exec(inner)) !== null && optionValues.length < 60) {
+          const valAttr = parseHtmlAttr(om[1] || "", "value");
+          const optText = decodeHtmlEntitiesBasic((om[2] || "").replace(/<[^>]+>/g, " "));
+          if (!optText || /^(--|\s*select\b|चुनें|choose\b)/i.test(optText) || valAttr === "-1" || valAttr === "0" && /^select/i.test(optText)) {
+            continue;
+          }
+          optionValues.push(optText.slice(0, 80));
+        }
+        const label = (idAttr2 ? labelByFor.get(idAttr2) : "") || parseHtmlAttr(attrs2, "aria-label") || parseHtmlAttr(attrs2, "title") || (nameAttr2 || idAttr2 || "Dropdown Field").replace(/[_-]+/g, " ").trim();
+        const cleanLabel2 = label.slice(0, 80) || "Select Option";
+        const guessed2 = guessAutomationSourceKeyFromLabel(cleanLabel2, nameAttr2, idAttr2, "select");
+        let finalKey2 = guessed2.sourceKey;
+        if (usedKeys.has(finalKey2)) finalKey2 = `${finalKey2}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey2);
+        const waitsForLoad2 = Boolean(onchangeAttr2) || /dopostback|load|state|district|janpad|tehsil|taluka|block|village|panchayat|category|scheme|sub|bank|branch|year|class|board|subject|राज्य|जिला|तहसील|ब्लॉक|ग्राम/i.test(
+          `${onchangeAttr2} ${cleanLabel2} ${nameAttr2} ${idAttr2}`
+        );
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: cleanLabel2,
+          portalSelector: selector2,
+          sourceType: guessed2.sourceType,
+          sourceKey: finalKey2,
+          language: "both",
+          fieldType: "select",
+          ...optionValues.length > 0 ? { options: optionValues } : {},
+          ...waitsForLoad2 ? { waitsForLoad: true } : {}
+        });
+        if (guessed2.sourceType !== "customer_profile") {
+          serviceFields.push({
+            id: finalKey2,
+            label: cleanLabel2,
+            type: "select",
+            required: /required/i.test(attrs2) || serviceFields.length < 6,
+            options: optionValues.length > 0 ? optionValues : ["Option 1", "Option 2"]
+          });
+        }
+        continue;
+      }
+      if (tagLower.startsWith("textarea")) {
+        const attrs2 = m[3] || "";
+        const idAttr2 = parseHtmlAttr(attrs2, "id");
+        const nameAttr2 = parseHtmlAttr(attrs2, "name");
+        const placeholder2 = parseHtmlAttr(attrs2, "placeholder");
+        const selector2 = buildSafeCssSelector("textarea", idAttr2, nameAttr2);
+        if (!selector2) continue;
+        const cleanLabel2 = ((idAttr2 ? labelByFor.get(idAttr2) : "") || parseHtmlAttr(attrs2, "aria-label") || placeholder2 || nameAttr2 || idAttr2 || "Details").replace(/[_-]+/g, " ").trim().slice(0, 80);
+        const guessed2 = guessAutomationSourceKeyFromLabel(cleanLabel2, nameAttr2, idAttr2, "textarea");
+        let finalKey2 = guessed2.sourceKey;
+        if (usedKeys.has(finalKey2)) finalKey2 = `${finalKey2}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey2);
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: cleanLabel2,
+          portalSelector: selector2,
+          sourceType: guessed2.sourceType,
+          sourceKey: finalKey2,
+          language: "both",
+          fieldType: "textarea",
+          ...placeholder2 ? { placeholderHint: placeholder2.slice(0, 80) } : {}
+        });
+        if (guessed2.sourceType !== "customer_profile") {
+          serviceFields.push({
+            id: finalKey2,
+            label: cleanLabel2,
+            type: "textarea",
+            required: /required/i.test(attrs2),
+            ...placeholder2 ? { placeholder: placeholder2.slice(0, 80) } : {}
+          });
+        }
+        continue;
+      }
+      const attrs = m[4] || "";
+      const inputType = (parseHtmlAttr(attrs, "type") || "text").toLowerCase();
+      const idAttr = parseHtmlAttr(attrs, "id");
+      const nameAttr = parseHtmlAttr(attrs, "name");
+      const placeholder = parseHtmlAttr(attrs, "placeholder");
+      const onchangeAttr = parseHtmlAttr(attrs, "onchange");
+      if (inputType === "hidden" || inputType === "button" || inputType === "reset" || inputType === "image") {
+        continue;
+      }
+      if (/__viewstate|__eventvalidation|__requestverificationtoken|csrf/i.test(`${idAttr} ${nameAttr}`)) {
+        continue;
+      }
+      if (inputType === "submit") {
+        if (!submitButtonSelector) {
+          submitButtonSelector = buildSafeCssSelector("input", idAttr, nameAttr, "submit") || 'input[type="submit"]';
+        }
+        continue;
+      }
+      if (inputType === "password") {
+        hasPassword = true;
+        if (!passwordSelector) {
+          passwordSelector = buildSafeCssSelector("input", idAttr, nameAttr, "password") || 'input[type="password"]';
+        }
+        continue;
+      }
+      if (inputType === "file") {
+        const fsel = buildSafeCssSelector("input", idAttr, nameAttr, "file") || 'input[type="file"]';
+        fileSelectors.push(fsel);
+        const fLabel = ((idAttr ? labelByFor.get(idAttr) : "") || nameAttr || idAttr || "Upload Supporting Document").replace(/[_-]+/g, " ").trim().slice(0, 80);
+        const fileKey = `doc_${fileSelectors.length}`;
+        serviceFields.push({
+          id: fileKey,
+          label: fLabel,
+          type: "file",
+          required: /required/i.test(attrs)
+        });
+        continue;
+      }
+      if (/captcha/i.test(`${idAttr} ${nameAttr} ${placeholder}`)) {
+        continue;
+      }
+      if (inputType === "radio") {
+        const rName = nameAttr || idAttr || `radio_${fieldMappings.length + 1}`;
+        if (usedRadioNames.has(rName)) continue;
+        usedRadioNames.add(rName);
+        const selector2 = buildSafeCssSelector("input", idAttr, nameAttr, "radio");
+        if (!selector2) continue;
+        const rLabel = ((idAttr ? labelByFor.get(idAttr) : "") || rName).replace(/[_-]+/g, " ").trim().slice(0, 80);
+        const guessed2 = guessAutomationSourceKeyFromLabel(rLabel, nameAttr, idAttr, "radio");
+        let finalKey2 = guessed2.sourceKey;
+        if (usedKeys.has(finalKey2)) finalKey2 = `${finalKey2}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey2);
+        const waitsForLoad2 = Boolean(onchangeAttr) || /dopostback/i.test(onchangeAttr);
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: rLabel,
+          portalSelector: selector2,
+          sourceType: guessed2.sourceType,
+          sourceKey: finalKey2,
+          language: "both",
+          fieldType: "radio",
+          ...waitsForLoad2 ? { waitsForLoad: true } : {}
+        });
+        if (guessed2.sourceType !== "customer_profile") {
+          serviceFields.push({
+            id: finalKey2,
+            label: rLabel,
+            type: "radio",
+            required: true,
+            options: ["Yes", "No"]
+          });
+        }
+        continue;
+      }
+      const selector = buildSafeCssSelector("input", idAttr, nameAttr, inputType !== "text" ? inputType : void 0);
+      if (!selector) continue;
+      if (!usernameSelector && /user|login|userid|uname/i.test(`${idAttr} ${nameAttr}`)) {
+        usernameSelector = selector;
+      }
+      const rawLabel = (idAttr ? labelByFor.get(idAttr) : "") || parseHtmlAttr(attrs, "aria-label") || placeholder || nameAttr || idAttr || `Field ${fieldMappings.length + 1}`;
+      const cleanLabel = rawLabel.replace(/[_-]+/g, " ").trim().slice(0, 80) || "Input Field";
+      const guessed = guessAutomationSourceKeyFromLabel(cleanLabel, nameAttr, idAttr, inputType);
+      let finalKey = guessed.sourceKey;
+      if (usedKeys.has(finalKey)) finalKey = `${finalKey}_${fieldMappings.length + 1}`;
+      usedKeys.add(finalKey);
+      const mappedFieldType = inputType === "date" ? "date" : inputType === "number" ? "number" : inputType === "checkbox" ? "checkbox" : "text";
+      const mappedServiceType = inputType === "date" ? "date" : inputType === "number" ? "number" : inputType === "email" ? "email" : inputType === "tel" ? "tel" : inputType === "checkbox" ? "checkbox" : "text";
+      const waitsForLoad = Boolean(onchangeAttr) || /dopostback|blur|lookup|verify/i.test(onchangeAttr);
+      fieldMappings.push({
+        id: `fm-${fieldMappings.length + 1}`,
+        portalLabel: cleanLabel,
+        portalSelector: selector,
+        sourceType: guessed.sourceType,
+        sourceKey: finalKey,
+        language: "both",
+        fieldType: mappedFieldType,
+        ...placeholder ? { placeholderHint: placeholder.slice(0, 80) } : {},
+        ...waitsForLoad ? { waitsForLoad: true } : {}
+      });
+      if (guessed.sourceType !== "customer_profile") {
+        serviceFields.push({
+          id: finalKey,
+          label: cleanLabel,
+          type: mappedServiceType,
+          required: /required/i.test(attrs) || serviceFields.length < 5,
+          ...placeholder ? { placeholder: placeholder.slice(0, 80) } : {},
+          ...mappedServiceType === "checkbox" ? { options: [cleanLabel] } : {}
+        });
+      }
+    }
+    if (serviceFields.length === 0 && fieldMappings.length > 0) {
+      serviceFields.push({
+        id: "applicant_notes",
+        label: "Additional Application Details",
+        type: "textarea",
+        required: false
+      });
+    }
+    const hostname = (() => {
+      try {
+        return new URL(sourceUrl).hostname.replace(/^www\./, "");
+      } catch {
+        return "External Portal";
+      }
+    })();
+    return {
+      pageTitle: pageTitle || `${hostname} Application Form`,
+      hasPassword,
+      usernameSelector: usernameSelector || 'input[name*="user" i], input[id*="user" i]',
+      passwordSelector: passwordSelector || 'input[type="password"]',
+      captchaSelector: captchaSelector || 'img[src*="captcha" i], img[id*="captcha" i]',
+      submitButtonSelector: submitButtonSelector || 'button[type="submit"], input[type="submit"]',
+      uploadSelector: fileSelectors[0] || 'input[type="file"]',
+      fieldMappings,
+      serviceFields,
+      fileSelectors
+    };
+  }
+  function buildLinkedServiceFromTemplateNode(tpl, targetShopId, opts) {
+    const existingSvc = tpl.linkedServiceId ? store.services.find((s) => s.id === tpl.linkedServiceId && s.shopId === targetShopId) : store.services.find((s) => s.automationTemplateId === tpl.id && s.shopId === targetShopId);
+    const fields = [];
+    const seenIds = /* @__PURE__ */ new Set();
+    if (Array.isArray(opts?.extraServiceFields) && opts.extraServiceFields.length > 0) {
+      for (const ef of opts.extraServiceFields.slice(0, 35)) {
+        if (!ef.id || seenIds.has(ef.id)) continue;
+        seenIds.add(ef.id);
+        fields.push(ef);
+      }
+    } else {
+      for (let i = 0; i < tpl.fieldMappings.length; i++) {
+        const m = tpl.fieldMappings[i];
+        if (m.sourceType === "static") continue;
+        if (m.sourceKey === "customerName" || m.sourceKey === "customerPhone") continue;
+        const fid = (m.sourceKey || `field_${i + 1}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+        if (!fid || seenIds.has(fid)) continue;
+        seenIds.add(fid);
+        const ftype = m.fieldType === "select" ? "select" : m.fieldType === "textarea" ? "textarea" : m.fieldType === "date" ? "date" : m.fieldType === "number" ? "number" : m.fieldType === "radio" ? "radio" : m.fieldType === "checkbox" ? "checkbox" : "text";
+        fields.push({
+          id: fid,
+          label: m.portalLabel || fid,
+          type: ftype,
+          required: i < 6,
+          ...m.placeholderHint ? { placeholder: m.placeholderHint } : {},
+          ...Array.isArray(m.options) && m.options.length > 0 ? { options: m.options } : ftype === "select" || ftype === "radio" ? { options: ["Option 1", "Option 2"] } : ftype === "checkbox" ? { options: [m.portalLabel || "Confirm"] } : {}
+        });
+      }
+      if (tpl.selfDeclarationUploadSelector) {
+        fields.push({
+          id: "supporting_document",
+          label: "Supporting Document / Photo / PDF Upload",
+          labelHi: "\u0906\u0935\u0936\u094D\u092F\u0915 \u0926\u0938\u094D\u0924\u093E\u0935\u0947\u091C\u093C / \u092B\u094B\u091F\u094B \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0947\u0902",
+          type: "file",
+          required: false
+        });
+      }
+      if (fields.length === 0) {
+        fields.push(
+          { id: "fatherName", label: "Father / Husband Name", labelHi: "\u092A\u093F\u0924\u093E / \u092A\u0924\u093F \u0915\u093E \u0928\u093E\u092E", type: "text", required: true },
+          { id: "address", label: "Full Address", labelHi: "\u092A\u0942\u0930\u093E \u092A\u0924\u093E", type: "textarea", required: true },
+          { id: "aadhaarNumber", label: "Aadhaar / ID Number", labelHi: "\u0906\u0927\u093E\u0930 / \u092A\u0939\u091A\u093E\u0928 \u0938\u0902\u0916\u094D\u092F\u093E", type: "text", required: false }
+        );
+      }
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const rawSlug = sanitizeShareSlug(opts?.slug || existingSvc?.slug || `${tpl.name}-${crypto.randomBytes(2).toString("hex")}`);
+    const uniqueSlug = rawSlug && !isShareSlugTaken(rawSlug, "service", existingSvc?.id) ? rawSlug : `${rawSlug || "form"}-${crypto.randomInt(100, 999)}`;
+    if (existingSvc) {
+      existingSvc.title = tpl.name.slice(0, 120);
+      if (tpl.nameHi) existingSvc.titleHi = tpl.nameHi.slice(0, 120);
+      existingSvc.sourceUrl = tpl.portalUrl;
+      existingSvc.automationTemplateId = tpl.id;
+      existingSvc.fields = sanitizeServiceFields(fields);
+      if (opts?.slug !== void 0 && uniqueSlug) existingSvc.slug = uniqueSlug;
+      if (opts?.unlisted !== void 0) existingSvc.unlisted = opts.unlisted;
+      existingSvc.updatedAt = now;
+      tpl.linkedServiceId = existingSvc.id;
+      return existingSvc;
+    }
+    const code = tpl.name.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) || `WEB${crypto.randomInt(100, 999)}`;
+    const newSvc = {
+      id: `svc-${targetShopId}-${crypto.randomUUID().slice(0, 8)}`,
+      shopId: targetShopId,
+      code,
+      slug: uniqueSlug,
+      ...opts?.unlisted !== void 0 ? { unlisted: opts.unlisted } : {},
+      title: tpl.name.slice(0, 120),
+      ...tpl.nameHi ? { titleHi: tpl.nameHi.slice(0, 120) } : {},
+      category: tpl.category || "Copied Website Form",
+      description: `Customer data collection form synced with ${tpl.portalUrl} for 1-click website auto-fill.`,
+      pricingMode: opts?.pricingMode || "fixed",
+      basePrice: Number(opts?.basePrice ?? 50) || 50,
+      serviceFeeFlat: 0,
+      serviceFeePercent: 0,
+      allowGuestSubmit: true,
+      sourceUrl: tpl.portalUrl,
+      automationTemplateId: tpl.id,
+      active: true,
+      fields: sanitizeServiceFields(fields),
+      createdAt: now,
+      updatedAt: now
+    };
+    store.services.unshift(newSvc);
+    tpl.linkedServiceId = newSvc.id;
+    return newSvc;
+  }
+  app.post("/api/admin/form-automation/clone-website", requireFormAutomationAccess, async (req, res) => {
+    const portalUrl = String(req.body?.portalUrl || "").trim().slice(0, 500);
+    if (!portalUrl || !isSafeExternalHttpUrl(portalUrl)) {
+      res.status(400).json({ error: "Please provide a valid public http:// or https:// website URL." });
+      return;
+    }
+    try {
+      const resp = await fetch(portalUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
+        },
+        signal: AbortSignal.timeout(12e3)
+      });
+      if (resp.url && !isSafeExternalHttpUrl(resp.url)) {
+        res.status(400).json({ error: "Redirected website URL is not a valid public http/https host." });
+        return;
+      }
+      if (!resp.ok) {
+        res.status(400).json({
+          error: `Website returned HTTP ${resp.status}. If this site requires login or blocks bots, use "Scan / Learn in PC Chrome/Edge" to copy the live logged-in form.`
+        });
+        return;
+      }
+      const html = (await resp.text()).slice(0, 12e5);
+      const extracted = extractFormStructureFromHtmlNode(html, portalUrl);
+      if (extracted.fieldMappings.length === 0) {
+        res.status(422).json({
+          error: 'This website renders its form dynamically via JavaScript or requires Login first. Use "Auto-Learn in Live PC Browser" to scan the opened form directly.'
+        });
+        return;
+      }
+      const customName = String(req.body?.name || extracted.pageTitle).trim().slice(0, 100);
+      const customCategory = String(req.body?.category || "Copied Website Form").trim().slice(0, 60);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const tpl = {
+        id: `auto-${crypto.randomUUID().slice(0, 8)}`,
+        version: LATEST_PRESET_PACK_VERSION,
+        name: customName,
+        nameHi: customName,
+        category: customCategory,
+        portalType: "custom",
+        authMode: extracted.hasPassword ? "login_captcha_otp" : "direct_form",
+        portalUrl,
+        loginUrl: portalUrl,
+        loginGatewaySelector: "",
+        loginGatewayKeywords: ["Login", "Sign In"],
+        usernameSelector: extracted.usernameSelector,
+        passwordSelector: extracted.passwordSelector,
+        captchaSelector: extracted.captchaSelector,
+        autoSolveCaptcha: true,
+        loginSubmitSelector: extracted.submitButtonSelector,
+        otpPromptKeywords: ["otp", "verification code", "\u0913\u091F\u0940\u092A\u0940"],
+        serviceSelectKeywords: [customName],
+        selfDeclarationUploadSelector: extracted.uploadSelector,
+        submitButtonSelector: extracted.submitButtonSelector,
+        portalUsername: "",
+        portalPassword: "",
+        selfDocTitle: `${customName} \u2014 Declaration`,
+        selfDocBodyTemplate: "I {{customerName}}, son/daughter/wife of {{fatherName}}, confirm that all provided details are accurate.",
+        fieldMappings: extracted.fieldMappings,
+        learnedVerified: true,
+        lastLearnedAt: now,
+        active: true,
+        createdAt: now,
+        updatedAt: now
+      };
+      store.formAutomationTemplates.unshift(tpl);
+      let createdService = null;
+      if (req.body?.createCustomerForm !== false) {
+        const targetShopId = String(req.body?.shopId || store.shops[0]?.id || "shop-1").trim();
+        createdService = buildLinkedServiceFromTemplateNode(tpl, targetShopId, {
+          slug: typeof req.body?.slug === "string" ? req.body.slug : void 0,
+          unlisted: Boolean(req.body?.unlisted),
+          pricingMode: req.body?.pricingMode || "fixed",
+          basePrice: Number(req.body?.basePrice ?? 50) || 50,
+          extraServiceFields: extracted.serviceFields
+        });
+      }
+      saveStore(store);
+      if (createdService) {
+        broadcastEvent("settings_updated", { servicesUpdated: true });
+      }
+      res.status(201).json({
+        ok: true,
+        template: maskAutomationTemplateForAdmin(tpl),
+        service: createdService ? maskServiceForAdmin(createdService) : null,
+        fieldsCount: tpl.fieldMappings.length,
+        dependentFieldsCount: tpl.fieldMappings.filter((f) => f.waitsForLoad).length
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? `Could not fetch website form: ${err.message}` : "Failed to clone website form."
+      });
+    }
+  });
+  app.post("/api/admin/form-automation/create-linked-service", requireFormAutomationAccess, (req, res) => {
+    const tpl = store.formAutomationTemplates.find((t) => t.id === String(req.body?.templateId || ""));
+    if (!tpl) {
+      res.status(404).json({ error: "Automation template not found." });
+      return;
+    }
+    const targetShopId = String(req.body?.shopId || store.shops[0]?.id || "shop-1").trim();
+    const svc = buildLinkedServiceFromTemplateNode(tpl, targetShopId, {
+      slug: typeof req.body?.slug === "string" ? req.body.slug : void 0,
+      unlisted: req.body?.unlisted !== void 0 ? Boolean(req.body.unlisted) : void 0,
+      pricingMode: req.body?.pricingMode,
+      basePrice: req.body?.basePrice !== void 0 ? Number(req.body.basePrice) : void 0
+    });
+    saveStore(store);
+    broadcastEvent("settings_updated", { servicesUpdated: true });
+    res.json({
+      ok: true,
+      template: maskAutomationTemplateForAdmin(tpl),
+      service: maskServiceForAdmin(svc)
+    });
   });
   app.delete("/api/admin/form-automation/templates/:id", requireFormAutomationAccess, (req, res) => {
     const idx = store.formAutomationTemplates.findIndex((t) => t.id === req.params.id);
@@ -12853,6 +14259,16 @@ ${includeLinkedForm ? "Also generate suggestedFormFields so customers can fill o
         timestamp: now,
         level: "ok",
         message: "Main Admin approved final form submission."
+      });
+    } else if (action === "reverify") {
+      run.adminSubmitApproved = false;
+      delete run.verificationReport;
+      run.status = "filling_fields";
+      run.statusMessage = "Main Admin requested re-fill & live field verification on website...";
+      run.logs.push({
+        timestamp: now,
+        level: "info",
+        message: "Re-checking & re-verifying all filled fields on website."
       });
     } else if (action === "cancel") {
       run.status = "cancelled";
@@ -13626,6 +15042,13 @@ ${text}`
     });
     app.use("/admin", express.static(distDir, staticOpts));
     app.use("/support", express.static(distDir, staticOpts));
+    app.use((req, res, next) => {
+      const m = req.path.match(/^\/(?:f|p|form|post|[^/]+)\/((?:assets|src\/assets)\/.*|manifest\.webmanifest|sw\.js|registerSW\.js|workbox-[^/]+\.js|[^/]+\.(?:png|svg|ico|webp|jpg))$/i);
+      if (m?.[1]) {
+        req.url = `/${m[1]}`;
+      }
+      next();
+    });
     app.use(express.static(distDir, staticOpts));
     app.get("*", (req, res) => {
       if (/\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i.test(req.path)) {

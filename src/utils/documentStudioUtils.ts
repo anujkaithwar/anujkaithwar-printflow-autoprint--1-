@@ -1094,4 +1094,147 @@ export async function renderCollageCanvas(
   return { canvas, pagePt };
 }
 
+export interface ExtractedFormSourcePayload {
+  filename: string;
+  kind: 'pdf' | 'image' | 'document';
+  extractedText: string;
+  images: Array<{ mimeType: string; data: string }>;
+  documentBase64?: string;
+  pageCount?: number;
+}
+
+export async function extractFormSourceFromFile(
+  file: File
+): Promise<ExtractedFormSourcePayload> {
+  const filename = file.name || 'reference-file';
+  const lower = filename.toLowerCase();
+
+  // 1. Image files (photo of form, screenshot, scanned JPEG/PNG/WebP)
+  if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(lower)) {
+    const dataUrl = await readFileAsDataUrl(file);
+    const img = await loadImageElement(dataUrl);
+    const maxDim = 1500;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round((img.width || 800) * scale));
+    canvas.height = Math.max(1, Math.round((img.height || 600) * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas unavailable to process reference image.');
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    canvas.width = 0;
+    canvas.height = 0;
+    return {
+      filename,
+      kind: 'image',
+      extractedText: '',
+      images: [
+        {
+          mimeType: 'image/jpeg',
+          data: jpegDataUrl.replace(/^data:image\/[^;]+;base64,/i, ''),
+        },
+      ],
+    };
+  }
+
+  // 2. PDF files (extract up to 8 pages of text + render up to 3 pages as images for tables/scanned forms)
+  if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
+    const raw = new Uint8Array(await file.arrayBuffer());
+    const loadingTask = pdfjsLib.getDocument({ data: raw.slice() });
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages;
+    const textChunks: string[] = [];
+    const images: Array<{ mimeType: string; data: string }> = [];
+
+    try {
+      const maxTextPages = Math.min(totalPages, 8);
+      for (let i = 1; i <= maxTextPages; i++) {
+        const page = await pdfDoc.getPage(i);
+        try {
+          const textContent = await page.getTextContent();
+          const pageLines = textContent.items
+            .map((it) => ('str' in it ? String(it.str || '') : ''))
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (pageLines) {
+            textChunks.push(`[Page ${i}]\n${pageLines}`);
+          }
+          if (i <= 3) {
+            const baseVp = page.getViewport({ scale: 1.0 });
+            const scale = Math.min(2.0, Math.max(1.1, 1250 / Math.max(baseVp.width, baseVp.height)));
+            const vp = page.getViewport({ scale });
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
+              const jpg = canvas.toDataURL('image/jpeg', 0.8);
+              images.push({
+                mimeType: 'image/jpeg',
+                data: jpg.replace(/^data:image\/[^;]+;base64,/i, ''),
+              });
+            }
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        } finally {
+          page.cleanup();
+        }
+      }
+    } finally {
+      await pdfDoc.cleanup();
+      await loadingTask.destroy();
+    }
+
+    return {
+      filename,
+      kind: 'pdf',
+      extractedText: textChunks.join('\n\n').slice(0, 18000),
+      images,
+      pageCount: totalPages,
+    };
+  }
+
+  // 3. Word / binary office document (.docx sent to server for XML extraction)
+  if (lower.endsWith('.docx') || lower.endsWith('.doc')) {
+    const dataUrl = await readFileAsDataUrl(file);
+    const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    return {
+      filename,
+      kind: 'document',
+      extractedText: '',
+      images: [],
+      documentBase64: b64,
+    };
+  }
+
+  // 4. Plain text / CSV / JSON / HTML / Markdown documents
+  const rawText = await file.text();
+  const cleaned =
+    lower.endsWith('.html') || lower.endsWith('.htm')
+      ? rawText
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : rawText.trim();
+
+  return {
+    filename,
+    kind: 'document',
+    extractedText: cleaned.slice(0, 18000),
+    images: [],
+  };
+}
+
+
 

@@ -142,6 +142,7 @@ import type {
   PrintBatch,
   PrinterConnectionType,
   PrintJob,
+  ServiceRequestItem,
   ShopAccessPermissions,
   ShopConfig,
   ShopWebsiteTheme,
@@ -248,6 +249,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     | 'automation'
     | 'integrations'
   >('queue');
+  const [automationLaunchRequest, setAutomationLaunchRequest] = useState<ServiceRequestItem | null>(
+    null
+  );
 
   const [shops, setShops] = useState<ShopConfig[]>([]);
   const [selectedShopId, setSelectedShopId] = useState<string>('all');
@@ -259,6 +263,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [dismissedAutoMonitorId, setDismissedAutoMonitorId] = useState<string | null>(null);
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [settings, rawSetSettings] = useState<BusinessSettings | null>(null);
+  const [mainWebsiteName, setMainWebsiteName] = useState<string>('PrintFlow');
+  const loadedMainWebsiteNameRef = useRef<string>('PrintFlow');
   const settingsLoadedShopIdRef = useRef<string>('');
   const settingsDirtyRef = useRef<boolean>(false);
   const [hasUnsavedSettings, setHasUnsavedSettings] = useState<boolean>(false);
@@ -676,9 +682,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         const [jobsRes, intRes, callCfgRes] = await Promise.all([
           fetch(apiUrl(`/api/admin/jobs?shopId=${encodeURIComponent(scope)}`), {
             headers: { Authorization: `Bearer ${activeToken}` },
+            cache: 'no-store',
           }),
           fetch(apiUrl('/api/admin/integration-status'), {
             headers: { Authorization: `Bearer ${activeToken}` },
+            cache: 'no-store',
           }),
           fetch(apiUrl('/api/chat/call-settings')).catch(() => null),
         ]);
@@ -729,6 +737,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           setJobs(loadedJobs);
           setShops(loadedShops);
           setStats(data.stats || null);
+          if (typeof data.mainWebsiteName === 'string' && data.mainWebsiteName.trim()) {
+            const cleanBrand = data.mainWebsiteName.trim();
+            loadedMainWebsiteNameRef.current = cleanBrand;
+            if (!settingsDirtyRef.current || forceSyncSettings) {
+              setMainWebsiteName(cleanBrand);
+            }
+          }
 
           let hasNewBlankAlert = false;
           for (const bj of loadedJobs) {
@@ -1028,7 +1043,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               includeOffline ? '1' : '0'
             }`
           ),
-          { headers: { Authorization: `Bearer ${activeToken}` } }
+          {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            cache: 'no-store',
+          }
         );
         if (res.ok) {
           const data = (await res.json()) as {
@@ -1718,16 +1736,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSaveNotice('');
     setSaveError('');
     try {
+      const settingsPayload = {
+        ...settings,
+        shopId: editingShopId,
+        ...(isSuperAdmin ? { mainWebsiteName: mainWebsiteName.trim() || 'PrintFlow' } : {}),
+      };
       const res = await fetch(apiUrl('/api/admin/settings'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ ...settings, shopId: editingShopId }),
+        body: JSON.stringify(settingsPayload),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
+        if (typeof data.mainWebsiteName === 'string' && data.mainWebsiteName.trim()) {
+          loadedMainWebsiteNameRef.current = data.mainWebsiteName.trim();
+          setMainWebsiteName(data.mainWebsiteName.trim());
+        }
         if (data.settings) {
           settingsLoadedShopIdRef.current = editingShopId;
           setSettings(data.settings, false);
@@ -4979,6 +5006,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           selectedShopId={selectedShopId}
           liveEventCounter={liveEventCounter}
           onPublicDataChanged={onSettingsUpdated}
+          onOpenFormAutomation={
+            isSuperAdmin || ownerPerms?.formAutomation === true
+              ? (req) => {
+                  setAutomationLaunchRequest(req);
+                  setActiveSubTab('automation');
+                }
+              : undefined
+          }
         />
       )}
 
@@ -6215,6 +6250,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 type="button"
                 onClick={() => {
                   const found = shops.find((s) => s.id === editingShop.id);
+                  setMainWebsiteName(loadedMainWebsiteNameRef.current);
                   if (found) {
                     settingsLoadedShopIdRef.current = found.id;
                     setSettings(found.settings, false);
@@ -6249,6 +6285,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {lang === 'hi' ? '1. शॉप प्रोफाइल' : '1. Shop Profile'}
               </h2>
               <div className="space-y-3">
+                {isSuperAdmin && (
+                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-1.5">
+                    <label className="block text-xs font-bold text-indigo-950">
+                      {lang === 'hi'
+                        ? 'मेन वेबसाइट का नाम (PrintFlow की जगह दिखेगा)'
+                        : 'Main Website Brand Name (Replaces "PrintFlow")'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={mainWebsiteName}
+                      onChange={(e) => {
+                        setMainWebsiteName(e.target.value);
+                        settingsDirtyRef.current = true;
+                        setHasUnsavedSettings(true);
+                        setSaveNotice('');
+                        setSaveError('');
+                      }}
+                      placeholder="PrintFlow"
+                      className="w-full min-h-[42px] rounded-lg border border-indigo-300 bg-white px-3 text-sm font-semibold text-slate-900"
+                    />
+                    <p className="text-[11px] text-indigo-800">
+                      {lang === 'hi'
+                        ? 'यह नाम मुख्य वेबसाइट के टॉप हेडर लोगो और ब्राउज़र टैब टाइटल में दिखेगा।'
+                        : 'Shown in the main website top header logo and browser tab title.'}
+                    </p>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Shop Name</label>
                   <input
@@ -8644,6 +8708,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   </div>
 
+                  {isSuperAdmin && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-indigo-950">
+                          {lang === 'hi' ? 'मुख्य वेबसाइट ब्रांड नाम (PrintFlow बदलें)' : 'Main Website Brand Name'}
+                        </div>
+                        <p className="text-[11px] text-indigo-800">
+                          {lang === 'hi'
+                            ? 'पूरे पोर्टल के टॉप नेविगेशन बार और टैब टाइटल का नाम बदलें।'
+                            : 'Rename the top header brand text and browser page title across the whole website.'}
+                        </p>
+                      </div>
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={mainWebsiteName}
+                        onChange={(e) => {
+                          setMainWebsiteName(e.target.value);
+                          settingsDirtyRef.current = true;
+                          setHasUnsavedSettings(true);
+                          setSaveNotice('');
+                          setSaveError('');
+                        }}
+                        placeholder="PrintFlow"
+                        className="sm:w-64 min-h-[40px] rounded-lg border border-indigo-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                      />
+                    </div>
+                  )}
+
                   {/* After Effects Motion Graphics Showcase Controls */}
                   <div className="pt-4 border-t border-slate-200 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -9354,6 +9447,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           authHeaders={{ Authorization: `Bearer ${token}` }}
           onError={(msg) => setSaveError(msg)}
           onSuccess={(msg) => setSaveNotice(msg)}
+          initialServiceRequest={automationLaunchRequest}
+          onConsumeInitialRequest={() => setAutomationLaunchRequest(null)}
+          onServicesUpdated={onSettingsUpdated}
         />
       )}
 
@@ -9578,8 +9674,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </li>
                 <li>
                   {lang === 'hi'
-                    ? 'VS Code → GitHub से Pull कर रहे हैं तो पुश करने से पहले हमेशा "npm run build" चलाएं।'
-                    : 'If deploying via VS Code → GitHub Pull, always run "npm run build" before pushing so dist/ updates.'}
+                    ? 'VS Code → GitHub से Pull कर रहे हैं तो पुश करने से पहले हमेशा "npm run build" चलाएं। नया ZIP निकालने से पहले "MySQL Database & Backup" टैब में अपना MySQL कनेक्ट रखें ताकि फॉर्म व डेटा कभी रीसेट न हो।'
+                    : 'If deploying via VS Code → GitHub Pull, always run "npm run build" before pushing. Keep MySQL connected in the "MySQL Database & Backup" tab above so ZIP updates or rebuilds never reset your saved forms and submissions.'}
                 </li>
               </ol>
             </div>

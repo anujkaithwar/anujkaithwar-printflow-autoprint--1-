@@ -114,11 +114,16 @@ try {
 
 # Download Full Offline Web Bundle + Initial Data Snapshot so Admin Portal runs offline immediately
 try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072 -bor 12288
+  } catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+  }
+  [Net.ServicePointManager]::Expect100Continue = $false
   $bundleZip = Join-Path $InstallDir "web-dist.zip"
   $hdrs = @{ "X-Agent-Key" = $AgentKey }
   Write-Host "Downloading Offline Admin Web Bundle from $ServerUrl..." -ForegroundColor Cyan
-  $bundleResp = Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-bundle" -Headers $hdrs -OutFile $bundleZip -PassThru -TimeoutSec 45
+  $bundleResp = Invoke-WebRequest -Uri "$ServerUrl/api/agent/offline-bundle?agentKey=$([uri]::EscapeDataString($AgentKey))" -Headers $hdrs -OutFile $bundleZip -PassThru -TimeoutSec 45
   $isZipFile = $false
   if ((Test-Path $bundleZip) -and ((Get-Item $bundleZip).Length -gt 2048)) {
     try {
@@ -164,6 +169,83 @@ try {
 }
 
 $SharedHelperScript = @'
+function Initialize-PrintFlowTls {
+  try {
+    $proto = [Net.SecurityProtocolType]::Tls12
+    try { $proto = $proto -bor [Net.SecurityProtocolType]3072 } catch { }
+    try { $proto = $proto -bor [Net.SecurityProtocolType]12288 } catch { }
+    [Net.ServicePointManager]::SecurityProtocol = $proto
+  } catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+  }
+  try { [Net.ServicePointManager]::Expect100Continue = $false } catch { }
+}
+Initialize-PrintFlowTls
+
+function Invoke-PrintFlowApi {
+  param(
+    [string]$BaseServer,
+    [string]$ApiPath,
+    $Headers,
+    [string]$Method = "Get",
+    $Body = $null,
+    [string]$ContentType = "application/json; charset=utf-8",
+    [int]$TimeoutSec = 12
+  )
+  Initialize-PrintFlowTls
+  $cleanBase = ([string]$BaseServer).Trim().TrimEnd('/')
+  $normPath = if ($ApiPath.StartsWith('/')) { $ApiPath } else { "/$ApiPath" }
+  $sep = if ($normPath.Contains('?')) { '&' } else { '?' }
+  $agentKeyVal = ""
+  if ($Headers -and $Headers["X-Agent-Key"]) { $agentKeyVal = [string]$Headers["X-Agent-Key"] }
+  $keyQs = if ($agentKeyVal) { "${sep}agentKey=$([uri]::EscapeDataString($agentKeyVal))" } else { "" }
+  $primaryUri = "$cleanBase$normPath$keyQs"
+
+  $routeOnly = $normPath
+  $extraQs = ""
+  $qPos = $normPath.IndexOf('?')
+  if ($qPos -ge 0) {
+    $routeOnly = $normPath.Substring(0, $qPos)
+    $extraQs = $normPath.Substring($qPos + 1)
+  }
+  $fallbackUri = "$cleanBase/api/index.php?_route=$([uri]::EscapeDataString($routeOnly))"
+  if ($extraQs) { $fallbackUri += "&$extraQs" }
+  if ($agentKeyVal) { $fallbackUri += "&agentKey=$([uri]::EscapeDataString($agentKeyVal))" }
+
+  $callOnce = {
+    param([string]$u)
+    $wrParams = @{
+      Uri = $u
+      Headers = $Headers
+      Method = $Method
+      TimeoutSec = $TimeoutSec
+      UseBasicParsing = $true
+    }
+    if ($null -ne $Body -and $Method -ne "Get") {
+      $wrParams["ContentType"] = $ContentType
+      $wrParams["Body"] = $Body
+    }
+    $r = Invoke-WebRequest @wrParams
+    $txt = [string]$r.Content
+    if ($txt.TrimStart().StartsWith('<')) {
+      throw "Server returned HTML instead of JSON API response for $u"
+    }
+    if ([string]::IsNullOrWhiteSpace($txt)) { return $null }
+    return ($txt | ConvertFrom-Json)
+  }
+
+  try {
+    return (& $callOnce $primaryUri)
+  } catch {
+    $firstErr = $_
+    try {
+      return (& $callOnce $fallbackUri)
+    } catch {
+      throw $firstErr
+    }
+  }
+}
+
 function Get-PrintFlowPrinterPayload {
   $portMap = @{}
   try {
@@ -706,10 +788,14 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.Windows.Forms.Application]::EnableVisualStyles()
 try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls
+  $proto = [Net.SecurityProtocolType]::Tls12
+  try { $proto = $proto -bor [Net.SecurityProtocolType]3072 } catch { }
+  try { $proto = $proto -bor [Net.SecurityProtocolType]12288 } catch { }
+  [Net.ServicePointManager]::SecurityProtocol = $proto
 } catch {
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 }
+try { [Net.ServicePointManager]::Expect100Continue = $false } catch { }
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "PrintFlowAdminPC"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -823,6 +909,7 @@ $httpServerCode = {
   Add-Type -AssemblyName System.Printing -ErrorAction SilentlyContinue
   Add-Type -AssemblyName ReachFramework -ErrorAction SilentlyContinue
   . $HelperScriptPath
+  Initialize-PrintFlowTls
 
   function Push-HttpLog([string]$lvl, [string]$txt) {
     $shared.Logs.Enqueue([PSCustomObject]@{ Time = (Get-Date -Format "HH:mm:ss"); Level = $lvl; Message = $txt })
@@ -1404,6 +1491,7 @@ $workerCode = {
   Add-Type -AssemblyName ReachFramework -ErrorAction SilentlyContinue
   Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
   . $HelperScriptPath
+  Initialize-PrintFlowTls
 
   function Push-Log([string]$lvl, [string]$txt) {
     $shared.Logs.Enqueue([PSCustomObject]@{ Time = (Get-Date -Format "HH:mm:ss"); Level = $lvl; Message = $txt })
@@ -1614,6 +1702,110 @@ $workerCode = {
   function Post-AutomationUpdate([string]$baseServer, $hdrs, [string]$runId, $updateBody) {
     $json = $updateBody | ConvertTo-Json -Depth 10 -Compress
     Invoke-RestMethod -Uri "$baseServer/api/agent/automation/$runId/update" -Headers $hdrs -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 12 | Out-Null
+  }
+
+  function Install-PageActivityHook($ws) {
+    $jsHook = @"
+(() => {
+  if (window.__pfHookInstalled) return 'ok';
+  window.__pfHookInstalled = true;
+  window.__pfPendingRequests = 0;
+  try {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function() {
+        window.__pfPendingRequests = (window.__pfPendingRequests || 0) + 1;
+        return origFetch.apply(this, arguments).finally(() => {
+          window.__pfPendingRequests = Math.max(0, (window.__pfPendingRequests || 1) - 1);
+        });
+      };
+    }
+    const origSend = XMLHttpRequest && XMLHttpRequest.prototype && XMLHttpRequest.prototype.send;
+    if (typeof origSend === 'function') {
+      XMLHttpRequest.prototype.send = function() {
+        window.__pfPendingRequests = (window.__pfPendingRequests || 0) + 1;
+        this.addEventListener('loadend', () => {
+          window.__pfPendingRequests = Math.max(0, (window.__pfPendingRequests || 1) - 1);
+        }, { once: true });
+        return origSend.apply(this, arguments);
+      };
+    }
+  } catch {}
+  return 'installed';
+})()
+"@
+    try { $null = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsHook; returnByValue = $true } } catch { }
+  }
+
+  function Wait-BrowserPageReady([ref]$wsRef, [int]$cdpPort, [ref]$tabIdRef, [int]$maxWaitSec = 18) {
+    $deadline = (Get-Date).AddSeconds($maxWaitSec)
+    $idleStreak = 0
+    $jsCheckReady = @"
+(() => {
+  try {
+    if (document.readyState !== 'complete') return 'loading:doc';
+    if (window.Sys && window.Sys.WebForms && window.Sys.WebForms.PageRequestManager) {
+      const prm = window.Sys.WebForms.PageRequestManager.getInstance();
+      if (prm && prm.get_isInAsyncPostBack && prm.get_isInAsyncPostBack()) return 'loading:aspnet';
+    }
+    if (window.jQuery && window.jQuery.active > 0) return 'loading:jq';
+    if ((window.__pfPendingRequests || 0) > 0) return 'loading:net';
+    const overlays = document.querySelectorAll('.loading, .loader, .spinner, .blockUI, .blockOverlay, [aria-busy="true"], #loading, #loader, #UpdateProgress1');
+    for (const ov of overlays) {
+      const st = window.getComputedStyle(ov);
+      const r = ov.getBoundingClientRect();
+      if (st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05 && r.width > 8 && r.height > 8) {
+        return 'loading:overlay';
+      }
+    }
+    return 'ready';
+  } catch (e) {
+    return 'loading:err';
+  }
+})()
+"@
+    while ((Get-Date) -lt $deadline) {
+      $wsCur = $wsRef.Value
+      $needReattach = ($null -eq $wsCur) -or ($wsCur.State -ne [System.Net.WebSockets.WebSocketState]::Open)
+      $evalState = ""
+      if (-not $needReattach) {
+        try {
+          $res = Invoke-CdpCommand $wsCur "Runtime.evaluate" @{ expression = $jsCheckReady; returnByValue = $true }
+          $evalState = if ($res -and $res.result -and $res.result.value) { [string]$res.result.value } else { "loading:eval" }
+        } catch {
+          $needReattach = $true
+        }
+      }
+      if ($needReattach) {
+        Start-Sleep -Milliseconds 500
+        try {
+          $tabs = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/list" -TimeoutSec 3
+          $pageTabs = @($tabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" })
+          $chosen = $pageTabs | Where-Object { [string]$_.id -eq [string]$tabIdRef.Value } | Select-Object -First 1
+          if (-not $chosen) { $chosen = $pageTabs | Select-Object -Last 1 }
+          if ($chosen -and $chosen.webSocketDebuggerUrl) {
+            try { if ($wsRef.Value) { $wsRef.Value.Dispose() } } catch { }
+            $wsNew = Connect-CdpWebSocket ([string]$chosen.webSocketDebuggerUrl)
+            $null = Invoke-CdpCommand $wsNew "Page.enable" @{}
+            $null = Invoke-CdpCommand $wsNew "DOM.enable" @{}
+            $wsRef.Value = $wsNew
+            $tabIdRef.Value = [string]$chosen.id
+            Install-PageActivityHook $wsNew
+          }
+        } catch { }
+        $idleStreak = 0
+        continue
+      }
+      if ($evalState -eq "ready") {
+        Install-PageActivityHook $wsCur
+        $idleStreak++
+        if ($idleStreak -ge 2) { return $true }
+      } else {
+        $idleStreak = 0
+      }
+      Start-Sleep -Milliseconds 380
+    }
+    return $false
   }
 
   $activeRunStates = @{}
@@ -1978,19 +2170,28 @@ $workerCode = {
     if (!sel || seen.has(sel)) continue;
     seen.add(sel);
     const lbl = labelFor(el).replace(/\s+/g, ' ').slice(0, 90);
+    const tpLow = (el.type || el.tagName).toLowerCase();
     const selOpts = el.tagName.toLowerCase() === 'select'
       ? Array.from(el.options || []).map(o => (o.text || o.value || '').trim()).filter(x => x && !/^--?select/i.test(x)).slice(0, 60)
       : [];
+    const waitsFlag = (
+      el.tagName.toLowerCase() === 'select' ||
+      tpLow === 'radio' ||
+      tpLow === 'checkbox' ||
+      el.hasAttribute('onchange') ||
+      /state|district|janpad|tehsil|taluka|block|village|panchayat|category|scheme|sub|bank|branch|year|class/i.test(lbl + ' ' + (el.name || '') + ' ' + (el.id || ''))
+    );
     fields.push({
       tagName: el.tagName.toLowerCase(),
-      inputType: (el.type || el.tagName).toLowerCase(),
+      inputType: tpLow,
       label: lbl,
       selector: sel,
       nameAttr: el.name || '',
       idAttr: el.id || '',
       placeholder: el.placeholder || '',
       options: selOpts,
-      suggestedSourceKey: guessKey(lbl + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || ''))
+      suggestedSourceKey: guessKey(lbl + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')),
+      waitsForLoad: waitsFlag
     });
   }
   const capImg = document.querySelector('img[id*="captcha" i],img[src*="captcha" i],img[alt*="captcha" i],canvas[id*="captcha" i]');
@@ -2103,9 +2304,11 @@ const setNativeVal = (el, v) => {
         $targetTab = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/new?$([uri]::EscapeDataString($targetUrl))" -Method Put -TimeoutSec 4
       }
       if (-not $targetTab -or -not $targetTab.webSocketDebuggerUrl) { throw "Browser CDP debugger socket unavailable." }
+      $curTabId = [string]$targetTab.id
       $ws = Connect-CdpWebSocket ([string]$targetTab.webSocketDebuggerUrl)
       $null = Invoke-CdpCommand $ws "Page.enable" @{}
       $null = Invoke-CdpCommand $ws "DOM.enable" @{}
+      Install-PageActivityHook $ws
 
       $jsGwSel = ([string]$tpl.loginGatewaySelector) | ConvertTo-Json -Compress
       $jsGwKws = (@($tpl.loginGatewayKeywords) | ConvertTo-Json -Compress)
@@ -2187,11 +2390,13 @@ const setNativeVal = (el, v) => {
             # Re-attach in case a popup/new tab became active
             $freshTabs = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/list" -TimeoutSec 3
             $latestTab = $freshTabs | Where-Object { $_.type -eq "page" -and $_.url -notlike "devtools://*" } | Select-Object -Last 1
-            if ($latestTab -and $latestTab.webSocketDebuggerUrl -and ([string]$latestTab.id -ne [string]$targetTab.id)) {
+            if ($latestTab -and $latestTab.webSocketDebuggerUrl -and ([string]$latestTab.id -ne $curTabId)) {
               $ws.Dispose()
+              $curTabId = [string]$latestTab.id
               $ws = Connect-CdpWebSocket ([string]$latestTab.webSocketDebuggerUrl)
               $null = Invoke-CdpCommand $ws "Page.enable" @{}
               $null = Invoke-CdpCommand $ws "DOM.enable" @{}
+              Install-PageActivityHook $ws
             }
           }
         }
@@ -2403,20 +2608,24 @@ const setNativeVal = (el, v) => {
         $st = "selecting_service"
       }
 
-      # Stage 4: Replay Learned Navigation Steps + Service Selection + Self-Healing Bilingual Form Fill + Multi-File Staging
+      # Stage 4: Replay Learned Steps + Service Selection + Sequential Wait-Aware Form Fill + Multi-File Staging + Live Verification
+      if ($st -eq "filling_fields" -and -not $run.verificationReport) {
+        $state.FilledDone = $false
+      }
       if (($st -in @("filling_login", "selecting_service", "playing_learned_steps", "filling_fields")) -and -not $state.FilledDone) {
-        $navSteps = @($tpl.learnedSteps | Where-Object { $_ -and $_.stage -ne "gateway" -and $_.action -eq "click" -and $_.selector })
-        if ($navSteps.Count -gt 0) {
-          Post-AutomationUpdate $baseServer $hdrs $runId @{
-            status = "playing_learned_steps"
-            statusMessage = "Replaying $($navSteps.Count) learned navigation step(s)..."
-            logMessage = "Replaying $($navSteps.Count) learned portal click step(s)..."
-            logLevel = "info"
-          }
-          foreach ($lStep in $navSteps) {
-            $jsLSel = ([string]$lStep.selector) | ConvertTo-Json -Compress
-            $jsLFb = ([string]$lStep.fallbackText) | ConvertTo-Json -Compress
-            $jsRunStep = @"
+        if (-not $state.HasReachedFormOnce) {
+          $navSteps = @($tpl.learnedSteps | Where-Object { $_ -and $_.stage -ne "gateway" -and $_.action -eq "click" -and $_.selector })
+          if ($navSteps.Count -gt 0) {
+            Post-AutomationUpdate $baseServer $hdrs $runId @{
+              status = "playing_learned_steps"
+              statusMessage = "Replaying $($navSteps.Count) learned navigation step(s)..."
+              logMessage = "Replaying $($navSteps.Count) learned portal click step(s)..."
+              logLevel = "info"
+            }
+            foreach ($lStep in $navSteps) {
+              $jsLSel = ([string]$lStep.selector) | ConvertTo-Json -Compress
+              $jsLFb = ([string]$lStep.fallbackText) | ConvertTo-Json -Compress
+              $jsRunStep = @"
 (() => {
   $jsSafePickHelper
   let el = pick($jsLSel);
@@ -2428,22 +2637,23 @@ const setNativeVal = (el, v) => {
   return false;
 })()
 "@
-            $srHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsRunStep; returnByValue = $true }
-            if ($srHit -and $srHit.result.value -eq $true) {
-              Start-Sleep -Seconds 2
+              $srHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsRunStep; returnByValue = $true }
+              if ($srHit -and $srHit.result.value -eq $true) {
+                Start-Sleep -Milliseconds 600
+                $null = Wait-BrowserPageReady ([ref]$ws) $cdpPort ([ref]$curTabId) 14
+              }
             }
           }
-        }
 
-        if ($tpl.serviceSelectKeywords -and @($tpl.serviceSelectKeywords).Count -gt 0) {
-          Post-AutomationUpdate $baseServer $hdrs $runId @{
-            status = "selecting_service"
-            statusMessage = "Matching target service link on portal..."
-            logMessage = "Matching target service link on portal..."
-            logLevel = "info"
-          }
-          $kwsJson = (@($tpl.serviceSelectKeywords) | ConvertTo-Json -Compress)
-          $jsSelectSvc = @"
+          if ($tpl.serviceSelectKeywords -and @($tpl.serviceSelectKeywords).Count -gt 0) {
+            Post-AutomationUpdate $baseServer $hdrs $runId @{
+              status = "selecting_service"
+              statusMessage = "Matching target service link on portal..."
+              logMessage = "Matching target service link on portal..."
+              logLevel = "info"
+            }
+            $kwsJson = (@($tpl.serviceSelectKeywords) | ConvertTo-Json -Compress)
+            $jsSelectSvc = @"
 (() => {
   const kws = $kwsJson || [];
   const links = Array.from(document.querySelectorAll('a,button,span,li'));
@@ -2456,15 +2666,18 @@ const setNativeVal = (el, v) => {
   return '';
 })()
 "@
-          $svcRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsSelectSvc; returnByValue = $true }
-          if ($svcRes -and $svcRes.result.value) { Start-Sleep -Seconds 2 }
-        }
+            $svcRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsSelectSvc; returnByValue = $true }
+            if ($svcRes -and $svcRes.result.value) {
+              Start-Sleep -Milliseconds 600
+              $null = Wait-BrowserPageReady ([ref]$ws) $cdpPort ([ref]$curTabId) 14
+            }
+          }
 
-        # Fallback: If still on dashboard with <3 form inputs, let AI Page Analyzer locate the target service link
-        $svcCheck = Invoke-AnalyzeAutomationPage $ws $baseServer $hdrs ("Open target application form for service: " + [string]$tpl.name)
-        if ($svcCheck -and $svcCheck.snapshot.fieldCount -lt 3 -and $svcCheck.analysis.recommendedAction -eq "click_service" -and $svcCheck.analysis.recommendedSelector) {
-          $jsSvcAiSel = ([string]$svcCheck.analysis.recommendedSelector) | ConvertTo-Json -Compress
-          $jsClickAiSvc = @"
+          # Fallback: If still on dashboard with <3 form inputs, let AI Page Analyzer locate the target service link
+          $svcCheck = Invoke-AnalyzeAutomationPage $ws $baseServer $hdrs ("Open target application form for service: " + [string]$tpl.name)
+          if ($svcCheck -and $svcCheck.snapshot.fieldCount -lt 3 -and $svcCheck.analysis.recommendedAction -eq "click_service" -and $svcCheck.analysis.recommendedSelector) {
+            $jsSvcAiSel = ([string]$svcCheck.analysis.recommendedSelector) | ConvertTo-Json -Compress
+            $jsClickAiSvc = @"
 (() => {
   $jsSafePickHelper
   const el = pick($jsSvcAiSel);
@@ -2472,34 +2685,46 @@ const setNativeVal = (el, v) => {
   return false;
 })()
 "@
-          $aiSvcHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsClickAiSvc; returnByValue = $true }
-          if ($aiSvcHit -and $aiSvcHit.result.value -eq $true) { Start-Sleep -Seconds 2 }
+            $aiSvcHit = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsClickAiSvc; returnByValue = $true }
+            if ($aiSvcHit -and $aiSvcHit.result.value -eq $true) {
+              Start-Sleep -Milliseconds 600
+              $null = Wait-BrowserPageReady ([ref]$ws) $cdpPort ([ref]$curTabId) 14
+            }
+          }
+          $state.HasReachedFormOnce = $true
         }
+
+        $null = Wait-BrowserPageReady ([ref]$ws) $cdpPort ([ref]$curTabId) 14
 
         Post-AutomationUpdate $baseServer $hdrs $runId @{
           status = "filling_fields"
-          statusMessage = "Auto-filling Hindi/English form fields (with self-healing label matcher)..."
-          logMessage = "Filling Hindi/English form fields via selector & heuristic label matching..."
+          statusMessage = "Auto-filling fields sequentially & waiting for dependent reloads..."
+          logMessage = "Sequential fill started (waits cleanly after dropdowns/reloads)..."
           logLevel = "info"
         }
-        $prepJson = ($run.preparedData | ConvertTo-Json -Depth 8 -Compress)
-        $mapsJson = (@($tpl.fieldMappings) | ConvertTo-Json -Depth 6 -Compress)
-        $jsFillAll = @"
-(() => {
+
+        $prepMap = @{}
+        if ($run.preparedData) {
+          foreach ($prop in $run.preparedData.PSObject.Properties) {
+            $prepMap[[string]$prop.Name] = [string]$prop.Value
+          }
+        }
+
+        $jsFieldHelper = @"
   $jsSafePickHelper
-  const data = $prepJson || {};
-  const maps = $mapsJson || [];
-  const visibleControls = Array.from(document.querySelectorAll('input, select, textarea')).filter(el => {
+  const visibleControls = () => Array.from(document.querySelectorAll('input, select, textarea')).filter(el => {
     const tp = (el.type || '').toLowerCase();
     if (tp === 'hidden' || tp === 'submit' || tp === 'button' || tp === 'file') return false;
     const r = el.getBoundingClientRect();
-    return r.width > 8 && r.height > 8;
+    return r.width > 6 && r.height > 6;
   });
   const labelTextFor = (el) => {
     let txt = '';
     if (el.id) {
-      const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-      if (l) txt += ' ' + (l.innerText || '');
+      try {
+        const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (l) txt += ' ' + (l.innerText || '');
+      } catch {}
     }
     const p = el.closest('tr, .form-group, .row, div');
     if (p) {
@@ -2508,54 +2733,153 @@ const setNativeVal = (el, v) => {
     }
     return (txt + ' ' + (el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
   };
-  const heuristicPick = (m) => {
-    const tokens = String((m.portalLabel || '') + ' ' + (m.sourceKey || '')).toLowerCase().split(/[\s\/,_()-]+/).filter(t => t.length >= 3);
-    for (const el of visibleControls) {
+  const heuristicPick = (portalLabel, sourceKey) => {
+    const tokens = String((portalLabel || '') + ' ' + (sourceKey || '')).toLowerCase().split(/[\s\/,_()-]+/).filter(t => t.length >= 3);
+    for (const el of visibleControls()) {
       const haystack = labelTextFor(el);
       if (tokens.some(tk => haystack.includes(tk))) return el;
     }
     return null;
   };
-  let filledCount = 0;
-  for (const m of maps) {
-    let val = '';
-    if (m.sourceKey === 'customerName') val = data.customerName || '';
-    else if (m.sourceKey === 'customerPhone') val = data.customerPhone || '';
-    else val = data[m.sourceKey] || '';
-    if (!val && m.staticValue) val = m.staticValue;
-    if (!val) continue;
-    const el = pick(m.portalSelector || m.selector) || heuristicPick(m);
-    if (!el) continue;
-    if (el.tagName === 'SELECT') {
-      const opt = Array.from(el.options).find(o => o.value === val || o.text.toLowerCase().includes(String(val).toLowerCase()));
-      if (opt) {
-        setNativeVal(el, opt.value);
-        filledCount++;
-      }
-    } else if (el.type === 'checkbox') {
-      const want = /^(true|1|yes|on)$/i.test(String(val));
-      if (el.checked !== want) { el.click(); }
-      filledCount++;
-    } else if (el.type === 'radio') {
-      const radios = document.querySelectorAll('input[type="radio"][name="' + el.name + '"]');
-      for (const rd of radios) {
-        if (String(rd.value).toLowerCase() === String(val).toLowerCase()) { rd.click(); filledCount++; break; }
-      }
-    } else {
-      setNativeVal(el, val);
-      filledCount++;
-    }
-  }
-  return filledCount;
+"@
+
+        $expectedEntries = @()
+        $filledN = 0
+        $appliedSimpleList = @()
+
+        foreach ($m in @($tpl.fieldMappings)) {
+          if (-not $m) { continue }
+          $sKey = [string]$m.sourceKey
+          $val = ""
+          if ($sKey -eq "customerName") { $val = [string]($prepMap["customerName"]) }
+          elseif ($sKey -eq "customerPhone") { $val = [string]($prepMap["customerPhone"]) }
+          elseif ($prepMap.ContainsKey($sKey)) { $val = [string]($prepMap[$sKey]) }
+          if ([string]::IsNullOrWhiteSpace($val) -and $m.staticValue) { $val = [string]$m.staticValue }
+          if ([string]::IsNullOrWhiteSpace($val)) { continue }
+
+          $lblText = if ($m.portalLabel) { [string]$m.portalLabel } else { $sKey }
+          $selText = if ($m.portalSelector) { [string]$m.portalSelector } elseif ($m.selector) { [string]$m.selector } else { "" }
+          $expectedEntries += @{ label = $lblText; sourceKey = $sKey; selector = $selText; expected = $val; fieldType = [string]$m.fieldType }
+
+          $jsSel = $selText | ConvertTo-Json -Compress
+          $jsLbl = $lblText | ConvertTo-Json -Compress
+          $jsKey = $sKey | ConvertTo-Json -Compress
+          $jsVal = $val | ConvertTo-Json -Compress
+
+          # For SELECT dropdowns, briefly wait if options are still being populated by an earlier parent dropdown
+          if ($m.fieldType -eq "select") {
+            $optWaitDeadline = (Get-Date).AddSeconds(6)
+            while ((Get-Date) -lt $optWaitDeadline) {
+              $jsOptCnt = @"
+(() => {
+  $jsFieldHelper
+  const el = pick($jsSel) || heuristicPick($jsLbl, $jsKey);
+  if (!el || el.tagName !== 'SELECT') return 99;
+  return (el.options || []).length;
 })()
 "@
-        $fillCountRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsFillAll; returnByValue = $true }
-        $filledN = if ($fillCountRes -and $fillCountRes.result.value) { [int]$fillCountRes.result.value } else { 0 }
+              try {
+                $cntRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsOptCnt; returnByValue = $true }
+                if ($cntRes -and [int]$cntRes.result.value -gt 1) { break }
+              } catch { break }
+              Start-Sleep -Milliseconds 400
+            }
+          }
+
+          $jsFillOne = @"
+(() => {
+  $jsFieldHelper
+  const el = pick($jsSel) || heuristicPick($jsLbl, $jsKey);
+  if (!el) return JSON.stringify({ filled: false, tagName: '', triggeredWait: false });
+  const val = String($jsVal ?? '');
+  const tag = el.tagName.toUpperCase();
+  const hasChangeHook = el.hasAttribute('onchange') || /dopostback/i.test(el.getAttribute('onchange') || '');
+  let ok = false;
+  if (tag === 'SELECT') {
+    const low = val.trim().toLowerCase();
+    const opt = Array.from(el.options || []).find(o => String(o.value).trim().toLowerCase() === low || String(o.text || '').trim().toLowerCase() === low)
+      || Array.from(el.options || []).find(o => String(o.text || '').toLowerCase().includes(low));
+    if (opt) {
+      ok = setNativeVal(el, opt.value);
+    }
+  } else if (el.type === 'checkbox') {
+    const want = /^(true|1|yes|on|checked)$/i.test(val.trim());
+    if (el.checked !== want) el.click();
+    ok = true;
+  } else if (el.type === 'radio') {
+    const low = val.trim().toLowerCase();
+    const radios = el.name ? Array.from(document.querySelectorAll('input[type="radio"][name="' + String(el.name).replace(/"/g, '\\"') + '"]')) : [el];
+    for (const rd of radios) {
+      const rTxt = labelTextFor(rd);
+      if (String(rd.value).trim().toLowerCase() === low || rTxt.includes(low)) {
+        rd.click();
+        ok = true;
+        break;
+      }
+    }
+  } else {
+    ok = setNativeVal(el, val);
+  }
+  if (ok) {
+    try { el.style.outline = '2px solid #10b981'; } catch {}
+  }
+  return JSON.stringify({
+    filled: ok,
+    tagName: tag,
+    inputType: (el.type || '').toLowerCase(),
+    triggeredWait: ok && (tag === 'SELECT' || el.type === 'radio' || el.type === 'checkbox' || hasChangeHook || (window.__pfPendingRequests || 0) > 0)
+  });
+})()
+"@
+          $oneRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsFillOne; returnByValue = $true }
+          $parsedOne = if ($oneRes -and $oneRes.result -and $oneRes.result.value) { $oneRes.result.value | ConvertFrom-Json } else { $null }
+          if ($parsedOne -and $parsedOne.filled) {
+            $filledN++
+            $needsWait = ($m.waitsForLoad -eq $true) -or ($parsedOne.triggeredWait -eq $true)
+            if (-not $needsWait -and $parsedOne.tagName -ne "SELECT") {
+              $appliedSimpleList += @{ selector = $selText; label = $lblText; sourceKey = $sKey; value = $val }
+            }
+            if ($needsWait) {
+              Post-AutomationUpdate $baseServer $hdrs $runId @{
+                status = "waiting_load"
+                statusMessage = "Selected [$lblText] — waiting for website to load dependent data..."
+                logMessage = "Selected [$lblText], waiting for website reload/AJAX..."
+                logLevel = "info"
+              }
+              Start-Sleep -Milliseconds 450
+              $null = Wait-BrowserPageReady ([ref]$ws) $cdpPort ([ref]$curTabId) 18
+              # Restore any earlier simple inputs if an ASP.NET partial/full postback wiped them
+              if ($appliedSimpleList.Count -gt 0) {
+                $reapplyJson = (@($appliedSimpleList) | ConvertTo-Json -Depth 6 -Compress)
+                $jsReapply = @"
+(() => {
+  $jsFieldHelper
+  const items = $reapplyJson || [];
+  let fixed = 0;
+  for (const it of items) {
+    const el = pick(it.selector) || heuristicPick(it.label, it.sourceKey);
+    if (!el || el.tagName === 'SELECT' || el.type === 'radio' || el.type === 'checkbox') continue;
+    if (!String(el.value || '').trim() && it.value) {
+      if (setNativeVal(el, it.value)) fixed++;
+    }
+  }
+  return fixed;
+})()
+"@
+                try { $null = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsReapply; returnByValue = $true } } catch { }
+              }
+              Post-AutomationUpdate $baseServer $hdrs $runId @{
+                status = "filling_fields"
+                statusMessage = "Website ready — continuing remaining form fields..."
+              }
+            }
+          }
+        }
 
         # Stage Self-Made Swaghoshna PDF + Extra Attachments -> Try Auto-Attaching to Portal File Inputs
         $runFolder = Join-Path $AutomationTempDir ([string]$run.runCode)
         New-Item -ItemType Directory -Force -Path $runFolder | Out-Null
-        $stagedMsg = "Filled $filledN field(s)."
+        $stagedMsg = "Filled $filledN/$($expectedEntries.Count) field(s)."
         $stagedFiles = @()
 
         if ($run.generatedDocBase64) {
@@ -2563,7 +2887,7 @@ const setNativeVal = (el, v) => {
           $localPdfPath = Join-Path $runFolder $pdfName
           $b64Clean = ([string]$run.generatedDocBase64) -replace '^data:[^;]+;base64,', ''
           [IO.File]::WriteAllBytes($localPdfPath, [Convert]::FromBase64String($b64Clean))
-          $stagedFiles += @{ Path = $localPdfPath; Selector = $(if ($tpl.selfDeclarationUploadSelector) { [string]$tpl.selfDeclarationUploadSelector } else { "input[type='file']" }) }
+          $stagedFiles += @{ Path = $localPdfPath; Name = $pdfName; Selector = $(if ($tpl.selfDeclarationUploadSelector) { [string]$tpl.selfDeclarationUploadSelector } else { "input[type='file']" }) }
         }
         if ($run.extraAttachments) {
           foreach ($att in @($run.extraAttachments)) {
@@ -2573,15 +2897,19 @@ const setNativeVal = (el, v) => {
             $attPath = Join-Path $runFolder $attName
             $attB64 = ([string]$att.base64) -replace '^data:[^;]+;base64,', ''
             [IO.File]::WriteAllBytes($attPath, [Convert]::FromBase64String($attB64))
-            $stagedFiles += @{ Path = $attPath; Selector = $(if ($att.targetSelector) { [string]$att.targetSelector } else { "" }) }
+            $stagedFiles += @{ Path = $attPath; Name = $attName; Selector = $(if ($att.targetSelector) { [string]$att.targetSelector } else { "" }) }
           }
         }
+        $attachedCount = 0
         if ($stagedFiles.Count -gt 0) {
-          $stagedMsg += " Staged $($stagedFiles.Count) document(s) at $runFolder."
+          Post-AutomationUpdate $baseServer $hdrs $runId @{
+            status = "staging_documents"
+            statusMessage = "Staging & attaching $($stagedFiles.Count) document(s)..."
+          }
+          $stagedMsg += " Staged $($stagedFiles.Count) doc(s)."
           try {
             $docRoot = Invoke-CdpCommand $ws "DOM.getDocument" @{ depth = 2 }
             if ($docRoot -and $docRoot.root) {
-              $attachedCount = 0
               foreach ($sf in $stagedFiles) {
                 $selToUse = if ($sf.Selector) { $sf.Selector } else { "input[type='file']" }
                 $qRes = Invoke-CdpCommand $ws "DOM.querySelector" @{ nodeId = $docRoot.root.nodeId; selector = $selToUse }
@@ -2590,20 +2918,156 @@ const setNativeVal = (el, v) => {
                   $attachedCount++
                 }
               }
-              if ($attachedCount -gt 0) { $stagedMsg += " Auto-attached $attachedCount file(s) to portal inputs." }
+              if ($attachedCount -gt 0) { $stagedMsg += " Attached $attachedCount file(s)." }
             }
           } catch { }
         }
 
-        $state.FilledDone = $true
+        # Live Verification Pass: Read back every expected value from live DOM, retry any missed fields once, build verificationReport
         Post-AutomationUpdate $baseServer $hdrs $runId @{
-          status = "awaiting_admin_submit_permission"
-          statusMessage = "$stagedMsg Pausing for Main Admin final review & submit approval."
-          stagingFolderPath = $runFolder
-          logMessage = "$stagedMsg Pausing cleanly - verify portal browser & click 'Grant Final Permission & Submit' in Admin Panel."
-          logLevel = "ok"
+          status = "verifying_fields"
+          statusMessage = "Verifying filled values on live website before asking for Submit approval..."
+          logMessage = "Running live DOM read-back verification across $($expectedEntries.Count) field(s)..."
+          logLevel = "info"
         }
-        Push-Log "OK" "Automation [$($run.runCode)] filled form & staged docs - awaiting Admin final submit approval."
+        Start-Sleep -Milliseconds 400
+        $expectedJson = (@($expectedEntries) | ConvertTo-Json -Depth 6 -Compress)
+        $jsVerifyScript = @"
+(() => {
+  $jsFieldHelper
+  const expected = $expectedJson || [];
+  const readLiveValue = (item) => {
+    const el = pick(item.selector) || heuristicPick(item.label, item.sourceKey);
+    if (!el) return { found: false, actual: '', matched: false };
+    const tag = el.tagName.toUpperCase();
+    const expStr = String(item.expected ?? '').trim();
+    const expLow = expStr.toLowerCase();
+    if (tag === 'SELECT') {
+      const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+      const optVal = String(el.value || '').trim();
+      const optTxt = selOpt ? String(selOpt.text || '').trim() : '';
+      const matched = Boolean(
+        optVal && (
+          optVal.toLowerCase() === expLow ||
+          optTxt.toLowerCase() === expLow ||
+          optTxt.toLowerCase().includes(expLow)
+        )
+      );
+      return { found: true, actual: optTxt || optVal, matched, el };
+    }
+    if (el.type === 'checkbox') {
+      const want = /^(true|1|yes|on|checked)$/i.test(expLow);
+      const actual = el.checked ? 'Yes' : 'No';
+      return { found: true, actual, matched: el.checked === want, el };
+    }
+    if (el.type === 'radio') {
+      const radios = el.name ? Array.from(document.querySelectorAll('input[type="radio"][name="' + String(el.name).replace(/"/g, '\\"') + '"]')) : [el];
+      const checked = radios.find(r => r.checked);
+      if (!checked) return { found: true, actual: '', matched: false, el };
+      const act = String(checked.value || '').trim();
+      const actTxt = labelTextFor(checked);
+      const matched = act.toLowerCase() === expLow || actTxt.includes(expLow);
+      return { found: true, actual: act, matched, el };
+    }
+    const act = String(el.value || '').trim();
+    const matched = act.toLowerCase() === expLow;
+    return { found: true, actual: act, matched, el };
+  };
+
+  // Pass 1 check + single retry for missed/mismatched fields
+  for (const item of expected) {
+    const r = readLiveValue(item);
+    if (!r.matched && r.el) {
+      const el = r.el;
+      const val = String(item.expected ?? '');
+      if (el.tagName === 'SELECT') {
+        const low = val.trim().toLowerCase();
+        const opt = Array.from(el.options || []).find(o => String(o.value).trim().toLowerCase() === low || String(o.text || '').toLowerCase().includes(low));
+        if (opt) setNativeVal(el, opt.value);
+      } else if (el.type === 'checkbox') {
+        const want = /^(true|1|yes|on|checked)$/i.test(val.trim());
+        if (el.checked !== want) el.click();
+      } else if (el.type === 'radio') {
+        const low = val.trim().toLowerCase();
+        const radios = el.name ? Array.from(document.querySelectorAll('input[type="radio"][name="' + String(el.name).replace(/"/g, '\\"') + '"]')) : [el];
+        for (const rd of radios) {
+          if (String(rd.value).trim().toLowerCase() === low || labelTextFor(rd).includes(low)) { rd.click(); break; }
+        }
+      } else {
+        setNativeVal(el, val);
+      }
+    }
+  }
+
+  // Final read-back report
+  const fields = [];
+  let matchedCount = 0;
+  let mismatchCount = 0;
+  let missingCount = 0;
+  for (const item of expected) {
+    const r = readLiveValue(item);
+    let status = 'matched';
+    if (!r.found || !r.actual) {
+      status = 'missing';
+      missingCount++;
+    } else if (!r.matched) {
+      status = 'mismatch';
+      mismatchCount++;
+    } else {
+      matchedCount++;
+    }
+    if (r.el) {
+      try { r.el.style.outline = status === 'matched' ? '2px solid #10b981' : '2px solid #f59e0b'; } catch {}
+    }
+    fields.push({
+      label: String(item.label || item.sourceKey || 'Field').slice(0, 100),
+      sourceKey: String(item.sourceKey || '').slice(0, 60),
+      expected: String(item.expected || '').slice(0, 200),
+      actual: String(r.actual || '').slice(0, 200),
+      matched: status === 'matched',
+      status
+    });
+  }
+  const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+  const fileCountOnDom = fileInputs.reduce((acc, f) => acc + (f.files ? f.files.length : 0), 0);
+  return JSON.stringify({
+    verifiedAt: new Date().toISOString(),
+    totalChecked: fields.length,
+    matchedCount,
+    mismatchCount,
+    missingCount,
+    allVerified: fields.length > 0 && mismatchCount === 0 && missingCount === 0,
+    fileCountOnDom,
+    fields
+  });
+})()
+"@
+        $verRes = Invoke-CdpCommand $ws "Runtime.evaluate" @{ expression = $jsVerifyScript; returnByValue = $true }
+        $vrObj = if ($verRes -and $verRes.result -and $verRes.result.value) { $verRes.result.value | ConvertFrom-Json } else { $null }
+        $verSummary = if ($vrObj) { "Verified $($vrObj.matchedCount)/$($vrObj.totalChecked) field(s) matched" } else { $stagedMsg }
+
+        $updatePayload = @{
+          status = "awaiting_admin_submit_permission"
+          statusMessage = "$verSummary. Ready for Admin review — grant final approval to Submit."
+          stagingFolderPath = $runFolder
+          logMessage = "$verSummary ($stagedMsg) — awaiting Main Admin 'Approve & Final Submit'."
+          logLevel = $(if ($vrObj -and $vrObj.allVerified) { "ok" } else { "warn" })
+        }
+        if ($vrObj) {
+          $updatePayload.verificationReport = @{
+            verifiedAt = [string]$vrObj.verifiedAt
+            totalChecked = [int]$vrObj.totalChecked
+            matchedCount = [int]$vrObj.matchedCount
+            mismatchCount = [int]$vrObj.mismatchCount
+            missingCount = [int]$vrObj.missingCount
+            allVerified = [bool]$vrObj.allVerified
+            fields = @($vrObj.fields)
+          }
+        }
+
+        $state.FilledDone = $true
+        Post-AutomationUpdate $baseServer $hdrs $runId $updatePayload
+        Push-Log "OK" "Automation [$($run.runCode)] $verSummary — awaiting Admin final submit approval."
         return
       }
 
@@ -2661,51 +3125,56 @@ const setNativeVal = (el, v) => {
     try {
       if ($shared.SyncNow -or ($tick % 20 -eq 0)) {
         $shared.SyncNow = $false
-        $printers = Get-PrintFlowPrinterPayload
-        $readyPrinters = @($printers | Where-Object { $_.isReady -eq $true })
-        $browsersList = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
-        $shared.PrinterCount = $printers.Count
-        $shared.ReadyPrinterCount = $readyPrinters.Count
-        $payload = @{ pcName = $pcName; printers = $printers; browsers = $browsersList } | ConvertTo-Json -Depth 5
-        Invoke-RestMethod -Uri "$activeServer/api/agent/printers" -Headers $headers -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 10 | Out-Null
-        Push-Log "OK" "Synced $($readyPrinters.Count) ready printer(s) & $($browsersList.Count) browser(s)"
+        try {
+          $printers = Get-PrintFlowPrinterPayload
+          $readyPrinters = @($printers | Where-Object { $_.isReady -eq $true })
+          $browsersList = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
+          $shared.PrinterCount = $printers.Count
+          $shared.ReadyPrinterCount = $readyPrinters.Count
+          $payload = @{ pcName = $pcName; printers = $printers; browsers = $browsersList } | ConvertTo-Json -Depth 5
+          $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+          $null = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/printers" -Headers $headers -Method Post -Body $payloadBytes -TimeoutSec 10
+          Push-Log "OK" "Synced $($readyPrinters.Count) ready printer(s) & $($browsersList.Count) browser(s)"
+        } catch {
+          Push-Log "WARN" "Printer/browser sync warning (PC connection continues): $($_.Exception.Message)"
+        }
       }
 
       # Two-Way Outbox Sync & Snapshot Cache Refresh when Connected
       if ($shared.SyncOutboxNow -or ($tick % 10 -eq 0)) {
         $shared.SyncOutboxNow = $false
-        if (Test-Path $OutboxPath) {
-          $rawOb = Get-Content -Path $OutboxPath -Raw -Encoding UTF8
-          $obArr = if ($rawOb) { @($rawOb | ConvertFrom-Json) } else { @() }
-          if ($obArr.Count -gt 0) {
-            $syncBody = @{ pcName = $pcName; mutations = $obArr } | ConvertTo-Json -Depth 12 -Compress
-            $syncRes = Invoke-RestMethod -Uri "$activeServer/api/agent/offline-sync" -Headers $headers -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($syncBody)) -TimeoutSec 15
-            if ($syncRes -and $syncRes.ok) {
-              $appliedSet = @{}
-              foreach ($aid in @($syncRes.appliedIds)) { $appliedSet[[string]$aid] = $true }
-              $rem = @($obArr | Where-Object { -not $appliedSet.ContainsKey([string]$_.mutationId) })
-              if ($rem.Count -eq 0) { Remove-Item $OutboxPath -Force -ErrorAction SilentlyContinue } else { $rem | ConvertTo-Json -Depth 12 | Set-Content -Path $OutboxPath -Encoding UTF8 }
-              $shared.OutboxCount = $rem.Count
-              if ($syncRes.snapshot) {
-                $syncRes.snapshot | ConvertTo-Json -Depth 12 -Compress | Set-Content -Path $SnapshotPath -Encoding UTF8
+        try {
+          if (Test-Path $OutboxPath) {
+            $rawOb = Get-Content -Path $OutboxPath -Raw -Encoding UTF8
+            $obArr = if ($rawOb) { @($rawOb | ConvertFrom-Json) } else { @() }
+            if ($obArr.Count -gt 0) {
+              $syncBody = @{ pcName = $pcName; mutations = $obArr } | ConvertTo-Json -Depth 12 -Compress
+              $syncRes = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/offline-sync" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($syncBody)) -TimeoutSec 15
+              if ($syncRes -and $syncRes.ok) {
+                $appliedSet = @{}
+                foreach ($aid in @($syncRes.appliedIds)) { $appliedSet[[string]$aid] = $true }
+                $rem = @($obArr | Where-Object { -not $appliedSet.ContainsKey([string]$_.mutationId) })
+                if ($rem.Count -eq 0) { Remove-Item $OutboxPath -Force -ErrorAction SilentlyContinue } else { $rem | ConvertTo-Json -Depth 12 | Set-Content -Path $OutboxPath -Encoding UTF8 }
+                $shared.OutboxCount = $rem.Count
+                if ($syncRes.snapshot) {
+                  $syncRes.snapshot | ConvertTo-Json -Depth 12 -Compress | Set-Content -Path $SnapshotPath -Encoding UTF8
+                }
+                Push-Log "OK" "Two-way Sync: pushed $($appliedSet.Count) offline change(s) to live server!"
               }
-              Push-Log "OK" "Two-way Sync: pushed $($appliedSet.Count) offline change(s) to live server!"
             }
           }
-        }
-        if ($tick % 30 -eq 0) {
-          try {
-            $snapResp = Invoke-WebRequest -Uri "$activeServer/api/agent/offline-snapshot?shopId=$([uri]::EscapeDataString($activeShopId))" -Headers $headers -TimeoutSec 15 -UseBasicParsing
-            if ($snapResp.StatusCode -eq 200 -and $snapResp.Content) {
+          if ($tick % 30 -eq 0) {
+            $snapResp = Invoke-WebRequest -Uri "$activeServer/api/agent/offline-snapshot?shopId=$([uri]::EscapeDataString($activeShopId))&agentKey=$([uri]::EscapeDataString($activeKey))" -Headers $headers -TimeoutSec 15 -UseBasicParsing
+            if ($snapResp.StatusCode -eq 200 -and $snapResp.Content -and -not $snapResp.Content.TrimStart().StartsWith('<')) {
               $snapResp.Content | Set-Content -Path $SnapshotPath -Encoding UTF8
             }
-          } catch { }
-        }
+          }
+        } catch { }
       }
 
       if ($shared.AutoPrint) {
-        $pendingUrl = "$activeServer/api/agent/pending?shopId=$([uri]::EscapeDataString($activeShopId))&pcName=$([uri]::EscapeDataString($pcName))"
-        $resp = Invoke-RestMethod -Uri $pendingUrl -Headers $headers -Method Get -TimeoutSec 12
+        $pendingPath = "/api/agent/pending?shopId=$([uri]::EscapeDataString($activeShopId))&pcName=$([uri]::EscapeDataString($pcName))"
+        $resp = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath $pendingPath -Headers $headers -Method Get -TimeoutSec 12
         $shared.Connected = $true
         $shared.LastSync = (Get-Date -Format "HH:mm:ss")
         $shared.LastError = ""
@@ -2745,18 +3214,18 @@ const setNativeVal = (el, v) => {
           Push-Log "INFO" "Dispatching $($job.code) ($($job.originalFilename)) -> $targetPrinter [$jobProfile]"
           try {
             $pBody = @{ status = "printing"; pcName = $pcName; printerName = $targetPrinter; message = "Sent to PC ($pcName) - printing on $targetPrinter ($jobProfile)..." } | ConvertTo-Json
-            Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $pBody -TimeoutSec 10 | Out-Null
+            $null = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($pBody)) -TimeoutSec 10
 
             $safeExt = if ($job.fileExtension) { $job.fileExtension } else { ".pdf" }
             $localFile = Join-Path $TempDir "$($job.id)$safeExt"
             if (Test-Path $localFile) { Remove-Item $localFile -Force -ErrorAction SilentlyContinue }
-            $dlResp = Invoke-WebRequest -Uri "$activeServer/api/agent/jobs/$($job.id)/file" -Headers $headers -OutFile $localFile -PassThru -TimeoutSec 60
+            $dlResp = Invoke-WebRequest -Uri "$activeServer/api/agent/jobs/$($job.id)/file?agentKey=$([uri]::EscapeDataString($activeKey))" -Headers $headers -OutFile $localFile -PassThru -TimeoutSec 60 -UseBasicParsing
             $isSliced = $false
             try { if ($dlResp.Headers["X-PrintFlow-Sliced"] -eq "1") { $isSliced = $true } } catch { }
 
             $outcome = Print-JobFileLocal $job $localFile $targetPrinter $isSliced $pcName
             $doneBody = @{ status = "completed"; pcName = $pcName; printerName = $targetPrinter; message = "$outcome ($pcName)" } | ConvertTo-Json
-            Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $doneBody -TimeoutSec 10 | Out-Null
+            $null = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($doneBody)) -TimeoutSec 10
 
             $shared.JobsPrinted = [int]$shared.JobsPrinted + 1
             Push-JobEvent $job.code $job.originalFilename $targetPrinter "Completed" $outcome
@@ -2768,14 +3237,15 @@ const setNativeVal = (el, v) => {
             Push-Log "ERR" "Failed $($job.code): $errMsg"
             try {
               $eBody = @{ status = "error"; pcName = $pcName; printerName = $targetPrinter; message = $errMsg } | ConvertTo-Json
-              Invoke-RestMethod -Uri "$activeServer/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -ContentType "application/json" -Body $eBody -TimeoutSec 10 | Out-Null
+              $null = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/jobs/$($job.id)/status" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($eBody)) -TimeoutSec 10
             } catch { }
           }
         }
       } else {
         $hbBody = @{ pcName = $pcName } | ConvertTo-Json
-        $hbResp = Invoke-RestMethod -Uri "$activeServer/api/agent/heartbeat" -Headers $headers -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 10
+        $hbResp = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/heartbeat" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($hbBody)) -TimeoutSec 10
         $shared.Connected = $true
+        $shared.LastError = ""
         $shared.LastSync = "$(Get-Date -Format 'HH:mm:ss') (Paused)"
         if ($hbResp -and $hbResp.webBundleVersion) {
           Sync-LocalWebDistBundleIfNeeded ([string]$hbResp.webBundleVersion) $activeServer $headers
@@ -2785,7 +3255,7 @@ const setNativeVal = (el, v) => {
       # Poll Main-Admin Guided Form Automation Queue + Live DOM Inspect + Teach/Learn Mode Recorder + Browser Sync
       if ($tick % 2 -eq 0) {
         try {
-          $autoResp = Invoke-RestMethod -Uri "$activeServer/api/agent/automation/pending" -Headers $headers -Method Get -TimeoutSec 10
+          $autoResp = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/automation/pending" -Headers $headers -Method Get -TimeoutSec 10
           if ($autoResp -and $autoResp.preferredBrowser) {
             $pb = $autoResp.preferredBrowser
             if ($pb.mode -eq "auto") {
@@ -2802,7 +3272,7 @@ const setNativeVal = (el, v) => {
           if ($autoResp -and $autoResp.scanBrowsersNow) {
             $bListNow = @(Get-PrintFlowInstalledBrowsers ([string]$shared.BrowserExePath))
             $bBody = @{ pcName = $pcName; browsers = $bListNow } | ConvertTo-Json -Depth 5 -Compress
-            Invoke-RestMethod -Uri "$activeServer/api/agent/automation/browsers" -Headers $headers -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($bBody)) -TimeoutSec 10 | Out-Null
+            $null = Invoke-PrintFlowApi -BaseServer $activeServer -ApiPath "/api/agent/automation/browsers" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($bBody)) -TimeoutSec 10
             Push-Log "INFO" "Uploaded $($bListNow.Count) installed browser(s) to Admin Dashboard."
           }
           if ($autoResp -and $autoResp.inspectRequest) {
@@ -3228,7 +3698,8 @@ $uiTimer.Add_Tick({
       $lblStatusBadge.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
     }
     $outboxStr = if ([int]$shared.OutboxCount -gt 0) { " | Queued Sync: $($shared.OutboxCount)" } else { "" }
-    $lblSub.Text = "PC: $pcName  |  Portal: $($shared.LocalUrl)/admin  |  Ready Printers: $($shared.ReadyPrinterCount)/$($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)$outboxStr"
+    $errPreview = if (-not $shared.Connected -and $shared.LastError) { "  |  Reason: $([string]$shared.LastError)" } else { "" }
+    $lblSub.Text = "PC: $pcName  |  Portal: $($shared.LocalUrl)/admin  |  Ready Printers: $($shared.ReadyPrinterCount)/$($shared.PrinterCount)  |  Printed: $($shared.JobsPrinted)$outboxStr$errPreview"
 
     $logEntry = $null
     while ($shared.Logs.TryDequeue([ref]$logEntry)) {

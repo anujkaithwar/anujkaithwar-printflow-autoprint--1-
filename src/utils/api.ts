@@ -1,10 +1,119 @@
+const RESERVED_SHARE_SLUGS = new Set([
+  'admin',
+  'support',
+  'api',
+  'uploads',
+  'assets',
+  'src',
+  'dist',
+  'p',
+  'f',
+  'form',
+  'post',
+  'kiosk',
+  'whatsapp',
+  'ads.txt',
+  'manifest.webmanifest',
+  'sw.js',
+  'favicon.ico',
+  'index.html',
+]);
+
+let detectedAppBasePath: string | null = null;
+
+export function setDetectedAppBasePath(basePath: string): void {
+  const clean = basePath.replace(/\/+$/, '');
+  detectedAppBasePath = clean === '/' ? '' : clean;
+}
+
+export function normalizeShareSlug(raw: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+  if (!cleaned) return '';
+  if (RESERVED_SHARE_SLUGS.has(cleaned)) {
+    return `${cleaned}-link`;
+  }
+  return cleaned;
+}
+
+export interface DirectShareRouteMatch {
+  mode: 'auto' | 'form' | 'post';
+  slug: string;
+}
+
+export function getDirectShareRoute(): DirectShareRouteMatch | null {
+  if (typeof window === 'undefined') return null;
+  if (isAdminUrlEntry() || isSupportUrlEntry()) return null;
+
+  const params = new URLSearchParams(window.location.search);
+  const qForm = params.get('form');
+  if (qForm && qForm.trim()) {
+    const norm = normalizeShareSlug(qForm);
+    if (norm) return { mode: 'form', slug: norm };
+  }
+  const qPost = params.get('post');
+  if (qPost && qPost.trim()) {
+    const norm = normalizeShareSlug(qPost);
+    if (norm) return { mode: 'post', slug: norm };
+  }
+  const qShare = params.get('share');
+  if (qShare && qShare.trim()) {
+    const norm = normalizeShareSlug(qShare);
+    if (norm) return { mode: 'auto', slug: norm };
+  }
+
+  let pathname = (window.location.pathname || '/').replace(/\/index\.html$/i, '');
+  if (detectedAppBasePath && pathname.startsWith(detectedAppBasePath)) {
+    pathname = pathname.slice(detectedAppBasePath.length) || '/';
+  }
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath === '/') return null;
+
+  const formMatch = cleanPath.match(/\/(?:f|form)\/([a-z0-9_-]+)$/i);
+  if (formMatch?.[1]) {
+    const norm = normalizeShareSlug(formMatch[1]);
+    if (norm) return { mode: 'form', slug: norm };
+  }
+  const postMatch = cleanPath.match(/\/(?:p|post)\/([a-z0-9_-]+)$/i);
+  if (postMatch?.[1]) {
+    const norm = normalizeShareSlug(postMatch[1]);
+    if (norm) return { mode: 'post', slug: norm };
+  }
+
+  const segments = cleanPath.split('/').filter(Boolean);
+  if (segments.length === 1) {
+    const candidate = segments[0].toLowerCase();
+    if (!candidate.includes('.') && !RESERVED_SHARE_SLUGS.has(candidate)) {
+      const norm = normalizeShareSlug(candidate);
+      if (norm) return { mode: 'auto', slug: norm };
+    }
+  }
+  return null;
+}
+
 export function getAppBasePath(): string {
   if (typeof window === 'undefined') return '';
+  if (detectedAppBasePath !== null) {
+    return detectedAppBasePath;
+  }
   let path = window.location.pathname || '/';
   path = path.replace(/\/index\.html$/i, '');
   path = path.replace(/\/(?:admin|support)\/?$/i, '');
+  path = path.replace(/\/(?:f|p|form|post)\/[^/]+\/?$/i, '');
   if (path === '/' || path === '') return '';
-  return path.endsWith('/') ? path.slice(0, -1) : path;
+  const clean = path.endsWith('/') ? path.slice(0, -1) : path;
+  const segments = clean.split('/').filter(Boolean);
+  // Single root path segment (e.g. /cm-kamal-yojana) defaults to root base '' unless subfolder confirmed
+  if (segments.length === 1 && !window.location.pathname.endsWith('/')) {
+    return '';
+  }
+  return clean;
 }
 
 export function isSupportUrlEntry(): boolean {

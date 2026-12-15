@@ -292,6 +292,8 @@ export interface PortalPostItem {
   id: string;
   shopId: string;
   scope: 'global' | 'shop';
+  slug?: string;
+  unlisted?: boolean;
   title: string;
   titleHi?: string;
   category: string;
@@ -861,6 +863,7 @@ export interface PlatformIntegrationsConfig {
       tallyOrZohoSyncUrl: string;
     };
     system: {
+      websiteBrandName?: string;
       googleSiteVerification: string;
       facebookDomainVerification: string;
       maintenanceMode: boolean;
@@ -881,6 +884,7 @@ export interface PlatformPublicIntegrations {
     provider: 'none' | 'tawk' | 'crisp' | 'freshdesk' | 'whatsapp';
     widgetIdOrLink: string;
   };
+  websiteBrandName?: string;
   maintenanceMode: boolean;
   maintenanceMessage: string;
   googleSiteVerification: string;
@@ -1121,6 +1125,8 @@ export interface DigitalServiceItem {
   id: string;
   shopId: string;
   code: string;
+  slug?: string;
+  unlisted?: boolean;
   title: string;
   titleHi?: string;
   category: string;
@@ -1133,6 +1139,7 @@ export interface DigitalServiceItem {
   allowGuestSubmit?: boolean;
   aiGenerated?: boolean;
   sourceUrl?: string;
+  automationTemplateId?: string;
   integrations?: FormIntegrationConfig;
   active: boolean;
   isDefault?: boolean;
@@ -1313,6 +1320,7 @@ export interface FormAutomationFieldMapping {
   placeholderHint?: string;
   staticValue?: string;
   options?: string[];
+  waitsForLoad?: boolean;
 }
 
 export interface FormAutomationLearnedStep {
@@ -1409,6 +1417,7 @@ export interface FormAutomationTemplate {
   learnedVerified?: boolean;
   lastLearnedAt?: string;
   preferredBrowserId?: string;
+  linkedServiceId?: string;
   active: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1426,7 +1435,9 @@ export type FormAutomationRunStatus =
   | 'selecting_service'
   | 'playing_learned_steps'
   | 'filling_fields'
+  | 'waiting_load'
   | 'staging_documents'
+  | 'verifying_fields'
   | 'awaiting_admin_submit_permission'
   | 'submitted'
   | 'cancelled'
@@ -1456,6 +1467,26 @@ export interface FormAutomationScannedField {
   placeholder?: string;
   options?: string[];
   suggestedSourceKey: string;
+  waitsForLoad?: boolean;
+}
+
+export interface FormAutomationVerificationField {
+  label: string;
+  sourceKey: string;
+  expected: string;
+  actual: string;
+  matched: boolean;
+  status: 'matched' | 'mismatch' | 'missing' | 'skipped';
+}
+
+export interface FormAutomationVerificationReport {
+  verifiedAt: string;
+  totalChecked: number;
+  matchedCount: number;
+  mismatchCount: number;
+  missingCount: number;
+  allVerified: boolean;
+  fields: FormAutomationVerificationField[];
 }
 
 export interface FormAutomationInspectResult {
@@ -1500,6 +1531,7 @@ export interface FormAutomationRun {
   generatedDocBase64?: string;
   extraAttachments?: FormAutomationAttachment[];
   stagingFolderPath?: string;
+  verificationReport?: FormAutomationVerificationReport;
   adminSubmitApproved: boolean;
   createdAt: string;
   updatedAt: string;

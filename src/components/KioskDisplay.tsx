@@ -42,6 +42,42 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
   const [sortBy, setSortBy] = useState<JobSortBy>('newest');
   const dispatchFrameRef = useRef<HTMLIFrameElement | null>(null);
   const autoPrintedSetRef = useRef<Set<string>>(new Set());
+  const seenQueueIdsRef = useRef<Set<string> | null>(null);
+  const [freshJobIds, setFreshJobIds] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (seenQueueIdsRef.current === null) {
+      seenQueueIdsRef.current = new Set(queue.map((j) => j.id));
+      return;
+    }
+    const newlyArrived: string[] = [];
+    for (const j of queue) {
+      if (!seenQueueIdsRef.current.has(j.id)) {
+        seenQueueIdsRef.current.add(j.id);
+        newlyArrived.push(j.id);
+      }
+    }
+    if (newlyArrived.length > 0) {
+      setFreshJobIds((prev) => {
+        const next = new Set(prev);
+        for (const id of newlyArrived) next.add(id);
+        return next;
+      });
+      const timer = window.setTimeout(() => {
+        setFreshJobIds((prev) => {
+          const next = new Set(prev);
+          for (const id of newlyArrived) next.delete(id);
+          return next;
+        });
+      }, 2600);
+      return () => window.clearTimeout(timer);
+    }
+  }, [queue]);
+
+  const printingJobs = useMemo(
+    () => queue.filter((j) => j.printStatus === 'printing'),
+    [queue]
+  );
 
   const statusCounts = useMemo(() => {
     let pending = 0;
@@ -324,6 +360,42 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
           </div>
         </div>
 
+        {/* Active Printing Spotlight */}
+        {printingJobs.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {printingJobs.slice(0, 4).map((pJob, idx) => (
+              <button
+                key={pJob.id}
+                type="button"
+                onClick={() => onOpenJob(pJob.code)}
+                className={`pf-kiosk-row-enter pf-kiosk-spotlight-glow pf-delay-${Math.min(idx, 8)} w-full text-left rounded-xl border border-blue-300 bg-gradient-to-r from-blue-50 via-white to-sky-50 px-4 py-3 flex items-center justify-between gap-3 transition-transform hover:scale-[1.01] cursor-pointer`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                    <Printer className="w-5 h-5 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-mono font-bold text-blue-700 tabular-nums">{pJob.code}</span>
+                      <span className="text-slate-300" aria-hidden="true">·</span>
+                      <span className="font-semibold text-blue-800">
+                        {lang === 'hi' ? 'अभी प्रिंट हो रहा है' : 'Printing Now'}
+                      </span>
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900 truncate mt-0.5">
+                      {pJob.originalFilename}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-500 truncate tabular-nums">
+                      {pJob.assignedPrinter} · {pJob.printablePages}p × {pJob.options.copies}
+                    </p>
+                  </div>
+                </div>
+                <Loader2 className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
+              </button>
+            ))}
+          </div>
+        )}
+
         {queue.length === 0 ? (
           <div className="py-10 text-center text-sm text-slate-500">{t.emptyQueue}</div>
         ) : filteredQueue.length === 0 ? (
@@ -359,7 +431,7 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredQueue.map((job) => {
+                {filteredQueue.map((job, idx) => {
                   const category = getJobFileCategory(job);
                   const categoryText =
                     category === 'pdf'
@@ -369,9 +441,21 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
                       : category === 'word'
                       ? 'Word'
                       : job.fileExtension.replace('.', '').toUpperCase() || 'File';
+                  const isPrinting = job.printStatus === 'printing';
+                  const isFresh = freshJobIds.has(job.id);
+                  const staggerClass = `pf-delay-${Math.min(idx, 8)}`;
                   return (
-                    <tr key={job.id} className="hover:bg-slate-50/80">
-                      <td className="py-3 pr-4 font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                    <tr
+                      key={job.id}
+                      className={`transition-colors ${staggerClass} ${
+                        isPrinting
+                          ? 'pf-kiosk-row-enter pf-kiosk-printing-glow'
+                          : isFresh
+                          ? 'pf-kiosk-row-fresh'
+                          : 'pf-kiosk-row-enter hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <td className="py-3 pr-4 pl-2 font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => onOpenJob(job.code)}
@@ -394,13 +478,13 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
                       <td className="py-3 pr-4 text-right font-mono font-semibold tabular-nums text-slate-900">
                         ₹{job.pricingBreakdown.totalAmount.toFixed(2)}
                       </td>
-                      <td className="py-3 text-right">
+                      <td className="py-3 pr-2 text-right">
                         <div className="inline-flex flex-col items-end gap-0.5">
                           <span
                             className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
                               job.printStatus === 'completed'
                                 ? 'text-emerald-700'
-                                : job.printStatus === 'printing'
+                                : isPrinting
                                 ? 'text-blue-700'
                                 : job.printStatus === 'error' ||
                                   job.printStatus === 'cancelled' ||
@@ -411,7 +495,7 @@ export const KioskDisplay: React.FC<KioskDisplayProps> = ({
                           >
                             {job.printStatus === 'completed' ? (
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                            ) : job.printStatus === 'printing' ? (
+                            ) : isPrinting ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             ) : job.printStatus === 'error' || job.dispatchStage === 'not_sent_pc_offline' ? (
                               <AlertTriangle className="w-3.5 h-3.5" />

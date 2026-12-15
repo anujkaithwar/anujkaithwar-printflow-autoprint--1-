@@ -3,21 +3,26 @@ import {
   ArrowDown,
   ArrowUp,
   BellRing,
+  Bot,
   CheckCircle2,
   Copy,
   Database,
   Download,
   Edit3,
   ExternalLink,
+  FileText,
+  Globe,
   Link2,
   Loader2,
   Plus,
   Printer,
   RefreshCw,
   Save,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { getServiceRequestStatusLabel } from '../i18n';
 import type {
@@ -38,9 +43,15 @@ import type {
 import {
   apiUrl,
   computeServiceAutoQuote,
+  getAppBasePath,
+  normalizeShareSlug,
   resolveSafeAnnouncementHref,
   sanitizeAnnouncementLinkUrl,
 } from '../utils/api';
+import {
+  extractFormSourceFromFile,
+  type ExtractedFormSourcePayload,
+} from '../utils/documentStudioUtils';
 import { AdminPostsPanel } from './AdminPostsPanel';
 import { AdminAdsPanel } from './AdminAdsPanel';
 
@@ -52,6 +63,7 @@ interface AdminServicesAndNoticesProps {
   selectedShopId: string;
   liveEventCounter: number;
   onPublicDataChanged: () => void;
+  onOpenFormAutomation?: (req: ServiceRequestItem) => void;
 }
 
 const REQUEST_STATUSES: ServiceRequestStatus[] = [
@@ -124,6 +136,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   selectedShopId,
   liveEventCounter,
   onPublicDataChanged,
+  onOpenFormAutomation,
 }) => {
   const effectiveShopId =
     selectedShopId === 'all' ? shops[0]?.id || '' : selectedShopId || shops[0]?.id || '';
@@ -198,14 +211,67 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
   const [svcAiGenerated, setSvcAiGenerated] = useState(false);
   const [svcSourceUrl, setSvcSourceUrl] = useState('');
   const [svcActive, setSvcActive] = useState(true);
+  const [svcSlug, setSvcSlug] = useState('');
+  const [svcUnlisted, setSvcUnlisted] = useState(false);
+  const [copiedServiceId, setCopiedServiceId] = useState<string | null>(null);
   const [svcApplyAllShops, setSvcApplyAllShops] = useState(false);
   const [svcIntegrationOpen, setSvcIntegrationOpen] = useState(false);
   const [svcIntegration, setSvcIntegration] = useState<FormIntegrationConfig>(DEFAULT_INTEGRATION);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [aiFormPrompt, setAiFormPrompt] = useState('');
   const [aiFormUrl, setAiFormUrl] = useState('');
-  const [aiFormLang, setAiFormLang] = useState<PortalPostLanguage>('hi');
+  const [aiFormLang, setAiFormLang] = useState<PortalPostLanguage>(() => {
+    try {
+      const saved = window.localStorage.getItem('pf_ai_form_builder_settings_v1');
+      if (saved) {
+        const p = JSON.parse(saved) as { language?: PortalPostLanguage };
+        if (p.language === 'en' || p.language === 'bilingual' || p.language === 'hi') {
+          return p.language;
+        }
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return 'hi';
+  });
+  const [aiBuilderSettingsOpen, setAiBuilderSettingsOpen] = useState(false);
+  const [aiIncludeContact, setAiIncludeContact] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('pf_ai_form_builder_settings_v1');
+      if (saved) return (JSON.parse(saved) as { includeContactFields?: boolean }).includeContactFields !== false;
+    } catch {}
+    return true;
+  });
+  const [aiIncludeDocs, setAiIncludeDocs] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('pf_ai_form_builder_settings_v1');
+      if (saved) return (JSON.parse(saved) as { includeDocumentUploads?: boolean }).includeDocumentUploads !== false;
+    } catch {}
+    return true;
+  });
+  const [aiDetailedSections, setAiDetailedSections] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('pf_ai_form_builder_settings_v1');
+      if (saved) return (JSON.parse(saved) as { detailedSections?: boolean }).detailedSections !== false;
+    } catch {}
+    return true;
+  });
+  const [aiDefaultPricing, setAiDefaultPricing] = useState<'' | 'quote_later' | 'fixed' | 'auto_plus_fee' | 'free'>(() => {
+    try {
+      const saved = window.localStorage.getItem('pf_ai_form_builder_settings_v1');
+      if (saved) {
+        const mode = (JSON.parse(saved) as { defaultPricingMode?: string }).defaultPricingMode;
+        if (mode === 'quote_later' || mode === 'fixed' || mode === 'auto_plus_fee' || mode === 'free') {
+          return mode;
+        }
+      }
+    } catch {}
+    return '';
+  });
+  const [aiRefSource, setAiRefSource] = useState<ExtractedFormSourcePayload | null>(null);
+  const [extractingAiFile, setExtractingAiFile] = useState(false);
   const [generatingAiForm, setGeneratingAiForm] = useState(false);
+  const [cloningUrlToForm, setCloningUrlToForm] = useState(false);
   const [svcFields, setSvcFields] = useState<ServiceFormField[]>([
     {
       id: 'applicant_name',
@@ -229,31 +295,58 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     setLoading(true);
     setErrorMsg('');
     try {
-      const q = selectedShopId && selectedShopId !== 'all' ? `?shopId=${encodeURIComponent(selectedShopId)}` : effectiveShopId ? `?shopId=${encodeURIComponent(effectiveShopId)}` : '';
-      const reqQ = selectedShopId ? `?shopId=${encodeURIComponent(selectedShopId)}` : '';
+      const bust = `_t=${Date.now()}`;
+      const q =
+        selectedShopId && selectedShopId !== 'all'
+          ? `?shopId=${encodeURIComponent(selectedShopId)}&${bust}`
+          : effectiveShopId
+          ? `?shopId=${encodeURIComponent(effectiveShopId)}&${bust}`
+          : `?${bust}`;
+      const reqQ = selectedShopId
+        ? `?shopId=${encodeURIComponent(selectedShopId)}&${bust}`
+        : `?${bust}`;
       const [svcRes, reqRes, annRes] = await Promise.all([
         fetch(apiUrl(`/api/admin/services${q}`), {
           headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
         }),
         fetch(apiUrl(`/api/admin/service-requests${reqQ}`), {
           headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
         }),
         fetch(apiUrl(`/api/admin/announcements${reqQ}`), {
           headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
         }),
       ]);
 
       if (svcRes.ok) {
-        const d = (await svcRes.json()) as {
-          services?: DigitalServiceItem[];
-          serviceAutoFee?: ServiceAutoFeeSettings;
-        };
-        setServices(Array.isArray(d.services) ? d.services : []);
-        if (d.serviceAutoFee) {
-          setAutoFeeEnabled(Boolean(d.serviceAutoFee.enabled));
-          setAutoFeeFlat(String(d.serviceAutoFee.flatFee ?? 30));
-          setAutoFeePercent(String(d.serviceAutoFee.percentFee ?? 0));
-          setAutoFeeApplyNew(d.serviceAutoFee.autoApplyToNewServices !== false);
+        const ct = svcRes.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const d = (await svcRes.json()) as {
+            services?: DigitalServiceItem[];
+            serviceAutoFee?: ServiceAutoFeeSettings;
+          };
+          setServices(Array.isArray(d.services) ? d.services : []);
+          if (d.serviceAutoFee) {
+            setAutoFeeEnabled(Boolean(d.serviceAutoFee.enabled));
+            setAutoFeeFlat(String(d.serviceAutoFee.flatFee ?? 30));
+            setAutoFeePercent(String(d.serviceAutoFee.percentFee ?? 0));
+            setAutoFeeApplyNew(d.serviceAutoFee.autoApplyToNewServices !== false);
+          }
+        } else {
+          setErrorMsg(
+            lang === 'hi'
+              ? 'सर्वर ने वैध JSON डेटा नहीं भेजा (cPanel API रूट जाँचें)।'
+              : 'Server returned non-JSON response for services list.'
+          );
+        }
+      } else {
+        try {
+          const errData = (await svcRes.json()) as { error?: string };
+          if (errData?.error) setErrorMsg(errData.error);
+        } catch {
+          // ignore parse errors
         }
       }
       if (reqRes.ok) {
@@ -703,6 +796,8 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     setSvcIntegration(DEFAULT_INTEGRATION);
     setSvcIntegrationOpen(false);
     setSvcActive(true);
+    setSvcSlug('');
+    setSvcUnlisted(false);
     setSvcApplyAllShops(false);
     setSvcFields([
       {
@@ -750,17 +845,73 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     });
     setSvcIntegrationOpen(Boolean(svc.integrations?.webhookEnabled));
     setSvcActive(svc.active);
+    setSvcSlug(svc.slug || '');
+    setSvcUnlisted(Boolean(svc.unlisted));
     setSvcApplyAllShops(false);
     setSvcFields(svc.fields.map((f) => ({ ...f, options: f.options ? [...f.options] : [] })));
     setBuilderOpen(true);
   }
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'pf_ai_form_builder_settings_v1',
+        JSON.stringify({
+          language: aiFormLang,
+          includeContactFields: aiIncludeContact,
+          includeDocumentUploads: aiIncludeDocs,
+          detailedSections: aiDetailedSections,
+          defaultPricingMode: aiDefaultPricing,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [aiFormLang, aiIncludeContact, aiIncludeDocs, aiDetailedSections, aiDefaultPricing]);
+
+  async function handleAiReferenceFileChange(file: File | null) {
+    if (!file) return;
+    setExtractingAiFile(true);
+    setErrorMsg('');
+    try {
+      const extracted = await extractFormSourceFromFile(file);
+      if (
+        !extracted.extractedText &&
+        extracted.images.length === 0 &&
+        !extracted.documentBase64
+      ) {
+        setErrorMsg(
+          lang === 'hi'
+            ? 'इस फाइल से कोई डेटा पढ़ा नहीं जा सका। कृपया PDF, फोटो, DOCX या TXT फाइल चुनें।'
+            : 'Could not read content from that file. Please upload a PDF, image, DOCX, or TXT file.'
+        );
+        return;
+      }
+      setAiRefSource(extracted);
+      setNoticeMsg(
+        lang === 'hi'
+          ? `रेफरेंस फाइल तैयार है: ${extracted.filename} — अब "AI फॉर्म बनाएं" दबाएं।`
+          : `Reference file ready: ${extracted.filename} — click Generate Form.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : lang === 'hi'
+          ? 'फाइल प्रोसेस करने में समस्या आई।'
+          : 'Failed to process reference file.'
+      );
+    } finally {
+      setExtractingAiFile(false);
+    }
+  }
+
   async function handleAiGenerateForm() {
-    if (!aiFormPrompt.trim() && !aiFormUrl.trim()) {
+    if (!aiFormPrompt.trim() && !aiFormUrl.trim() && !aiRefSource) {
       setErrorMsg(
         lang === 'hi'
-          ? 'AI फॉर्म बनाने के लिए विषय लिखें या वेबसाइट/नोटिस लिंक डालें।'
-          : 'Enter a topic/instructions or a public URL link to generate the form.'
+          ? 'AI फॉर्म बनाने के लिए विषय लिखें, लिंक डालें, या PDF/इमेज/डॉक्यूमेंट अपलोड करें।'
+          : 'Enter a topic, paste a public link, or upload a PDF, image, or document to generate the form.'
       );
       return;
     }
@@ -778,6 +929,16 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
           prompt: aiFormPrompt.trim(),
           sourceUrl: aiFormUrl.trim(),
           language: aiFormLang,
+          documentName: aiRefSource?.filename || undefined,
+          documentText: aiRefSource?.extractedText || undefined,
+          documentBase64: aiRefSource?.documentBase64 || undefined,
+          referenceImages: aiRefSource?.images || [],
+          builderSettings: {
+            includeContactFields: aiIncludeContact,
+            includeDocumentUploads: aiIncludeDocs,
+            detailedSections: aiDetailedSections,
+            defaultPricingMode: aiDefaultPricing || undefined,
+          },
         }),
       });
       const data = (await res.json()) as {
@@ -817,6 +978,9 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
       }
       setSvcAiGenerated(true);
       setSvcSourceUrl(data.draft.sourceUrl || aiFormUrl.trim());
+      if (!svcSlug.trim() && data.draft.title) {
+        setSvcSlug(normalizeShareSlug(data.draft.title));
+      }
       setNoticeMsg(
         lang === 'hi'
           ? 'AI ने पूरा फॉर्म तैयार कर दिया है — जांच कर के "सेवा सेव करें" पर क्लिक करें!'
@@ -824,6 +988,67 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
       );
     } finally {
       setGeneratingAiForm(false);
+    }
+  }
+
+  async function handleCloneUrlAndLinkAutomation() {
+    const cleanUrl = aiFormUrl.trim();
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'कृपया उस वेबसाइट का सही http:// या https:// लिंक डालें जिसका फॉर्म कॉपी करना है।'
+          : 'Enter a valid http:// or https:// website URL to copy its live form.'
+      );
+      return;
+    }
+    setCloningUrlToForm(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await fetch(apiUrl('/api/admin/form-automation/clone-website'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          portalUrl: cleanUrl,
+          name: aiFormPrompt.trim() || undefined,
+          createCustomerForm: true,
+          shopId: effectiveShopId || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        clonedFieldCount?: number;
+        service?: DigitalServiceItem;
+        serviceShareUrl?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not copy form from that website URL.');
+        return;
+      }
+      if (data.serviceShareUrl) {
+        const shareFull = `${window.location.origin}${getAppBasePath()}${data.serviceShareUrl}`;
+        try {
+          await navigator.clipboard.writeText(shareFull);
+        } catch {
+          // ignore clipboard permission failure
+        }
+      }
+      onPublicDataChanged();
+      await loadAll();
+      setNoticeMsg(
+        lang === 'hi'
+          ? `वेबसाइट से ${data.clonedFieldCount ?? 0} फ़ील्ड कॉपी होकर कस्टमर फॉर्म + Auto-Fill टेम्पलेट तैयार हो गया!${
+              data.serviceShareUrl ? ` शेयर लिंक: ${data.serviceShareUrl}` : ''
+            }`
+          : `Copied ${data.clonedFieldCount ?? 0} fields from website! Customer form & Auto-Fill template created.${
+              data.serviceShareUrl ? ` Share link copied: ${data.serviceShareUrl}` : ''
+            }`
+      );
+    } finally {
+      setCloningUrlToForm(false);
     }
   }
 
@@ -921,6 +1146,8 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
         aiGenerated: svcAiGenerated || undefined,
         sourceUrl: svcSourceUrl.trim() || undefined,
         integrations: svcIntegration,
+        slug: normalizeShareSlug(svcSlug) || undefined,
+        unlisted: svcUnlisted,
         active: svcActive,
         applyToAllShops: svcApplyAllShops,
         fields: cleanFields,
@@ -979,6 +1206,201 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
     if (res.ok) {
       onPublicDataChanged();
       await loadAll();
+    }
+  }
+
+  function handleExportServiceJson(svc: DigitalServiceItem) {
+    const exportPayload = {
+      format: 'printflow-service-form-v1',
+      exportedAt: new Date().toISOString(),
+      service: {
+        code: svc.code,
+        title: svc.title,
+        titleHi: svc.titleHi || undefined,
+        category: svc.category,
+        description: svc.description,
+        pricingMode: svc.pricingMode,
+        basePrice: svc.basePrice,
+        serviceFeeFlat: svc.serviceFeeFlat || 0,
+        serviceFeePercent: svc.serviceFeePercent || 0,
+        autoFeeSourceFieldId: svc.autoFeeSourceFieldId || undefined,
+        allowGuestSubmit: svc.allowGuestSubmit !== false,
+        aiGenerated: svc.aiGenerated || undefined,
+        sourceUrl: svc.sourceUrl || undefined,
+        slug: svc.slug || undefined,
+        unlisted: Boolean(svc.unlisted),
+        active: svc.active,
+        fields: svc.fields,
+      },
+    };
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = (svc.code || svc.title || 'form').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    a.href = url;
+    a.download = `${safeName}-form.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setNoticeMsg(
+      lang === 'hi'
+        ? `${svc.title} की JSON फाइल डाउनलोड हो गई — इसे cPanel एडमिन पैनल में "Import Form JSON" से अपलोड करें।`
+        : `${svc.title} exported as JSON — upload it on cPanel Admin Panel using "Import Form JSON".`
+    );
+  }
+
+  async function handleImportServiceJsonFile(file: File | null) {
+    if (!file) return;
+    setSavingService(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      let items: Array<Record<string, unknown>> = [];
+      if (Array.isArray(parsed)) {
+        items = parsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+      } else if (parsed && typeof parsed.service === 'object' && parsed.service) {
+        items = [parsed.service as Record<string, unknown>];
+      } else if (parsed && Array.isArray(parsed.services)) {
+        items = parsed.services.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+      } else if (parsed && typeof parsed.title === 'string' && Array.isArray(parsed.fields)) {
+        items = [parsed];
+      }
+
+      if (items.length === 0) {
+        setErrorMsg(
+          lang === 'hi'
+            ? 'अमान्य JSON फाइल। कृपया PrintFlow फॉर्म Export JSON या Backup फाइल चुनें।'
+            : 'Invalid JSON file. Choose a PrintFlow exported form JSON or backup file.'
+        );
+        return;
+      }
+
+      let importedCount = 0;
+      const createdServices: DigitalServiceItem[] = [];
+      let lastImportError = '';
+      for (const item of items) {
+        if (typeof item.title !== 'string' || !Array.isArray(item.fields) || item.fields.length === 0) {
+          continue;
+        }
+        const res = await fetch(apiUrl('/api/admin/services'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          cache: 'no-store',
+          body: JSON.stringify({
+            shopId: effectiveShopId,
+            code: typeof item.code === 'string' ? item.code : undefined,
+            title: item.title,
+            titleHi: typeof item.titleHi === 'string' ? item.titleHi : undefined,
+            category: typeof item.category === 'string' ? item.category : 'Custom Service',
+            description: typeof item.description === 'string' ? item.description : '',
+            pricingMode: item.pricingMode || 'quote_later',
+            basePrice: Number(item.basePrice || 0),
+            serviceFeeFlat: Number(item.serviceFeeFlat || 0),
+            serviceFeePercent: Number(item.serviceFeePercent || 0),
+            autoFeeSourceFieldId:
+              typeof item.autoFeeSourceFieldId === 'string' ? item.autoFeeSourceFieldId : undefined,
+            allowGuestSubmit: item.allowGuestSubmit !== false,
+            aiGenerated: Boolean(item.aiGenerated),
+            sourceUrl: typeof item.sourceUrl === 'string' ? item.sourceUrl : undefined,
+            slug: typeof item.slug === 'string' ? item.slug : undefined,
+            unlisted: Boolean(item.unlisted),
+            active: item.active !== false,
+            fields: item.fields,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          lastImportError =
+            lang === 'hi'
+              ? 'सर्वर API ने JSON की जगह HTML/अमान्य जवाब दिया — कृपया cPanel पर नया api/index.php व .htaccess अपलोड करें।'
+              : 'Server returned HTML/non-JSON instead of saving the form — ensure latest api/index.php & .htaccess are uploaded on cPanel.';
+          continue;
+        }
+        let parsedResp: { service?: DigitalServiceItem; error?: string } | null = null;
+        try {
+          parsedResp = (await res.json()) as { service?: DigitalServiceItem; error?: string };
+        } catch {
+          parsedResp = null;
+        }
+        if (res.ok && parsedResp?.service?.id) {
+          importedCount++;
+          createdServices.push(parsedResp.service);
+        } else {
+          lastImportError =
+            parsedResp?.error ||
+            (lang === 'hi'
+              ? `सर्वर त्रुटि (HTTP ${res.status}): फॉर्म सेव नहीं हो सका।`
+              : `Server error (HTTP ${res.status}): could not save imported form.`);
+        }
+      }
+
+      if (importedCount === 0) {
+        setErrorMsg(
+          lastImportError ||
+            (lang === 'hi'
+              ? 'JSON से कोई वैध फॉर्म इम्पोर्ट नहीं हो सका।'
+              : 'Could not import any valid service form from the selected JSON.')
+        );
+        return;
+      }
+
+      setServices((prev) => {
+        const existingIds = new Set(prev.map((s) => s.id));
+        const additions = createdServices.filter((s) => !existingIds.has(s.id));
+        return [...prev, ...additions];
+      });
+      const hasUnlisted = createdServices.some((s) => Boolean(s.unlisted));
+      setNoticeMsg(
+        lang === 'hi'
+          ? `${importedCount} फॉर्म सफलतापूर्वक इम्पोर्ट व सेव हो गया!${
+              hasUnlisted ? ' (यह फॉर्म डायरेक्ट शेयर लिंक मोड पर है — मुख्य वेबसाइट पर नहीं दिखेगा)' : ''
+            }`
+          : `Imported & saved ${importedCount} form(s) successfully!${
+              hasUnlisted ? ' (Direct Share Link Only — hidden from main website)' : ''
+            }`
+      );
+      onPublicDataChanged();
+      await loadAll();
+    } catch {
+      setErrorMsg(
+        lang === 'hi'
+          ? 'JSON फाइल पढ़ी नहीं जा सकी।'
+          : 'Failed to read or parse JSON file.'
+      );
+    } finally {
+      setSavingService(false);
+    }
+  }
+
+  function getServiceSharePath(svc: DigitalServiceItem): string {
+    const slug = (svc.slug || svc.code || svc.id).toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    return `${getAppBasePath()}/${slug}`;
+  }
+
+  async function handleCopyServiceLink(svc: DigitalServiceItem) {
+    const fullUrl =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}${getServiceSharePath(svc)}`
+        : getServiceSharePath(svc);
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedServiceId(svc.id);
+      window.setTimeout(() => setCopiedServiceId((prev) => (prev === svc.id ? null : prev)), 2000);
+      setNoticeMsg(
+        lang === 'hi'
+          ? `डायरेक्ट फॉर्म लिंक कॉपी हो गया: ${fullUrl}`
+          : `Direct form link copied: ${fullUrl}`
+      );
+    } catch {
+      setNoticeMsg(fullUrl);
     }
   }
 
@@ -1210,7 +1632,22 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap justify-end">
+                        {onOpenFormAutomation && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenFormAutomation(req)}
+                            className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100 cursor-pointer whitespace-nowrap shrink-0"
+                            title={
+                              lang === 'hi'
+                                ? 'इस ग्राहक के डेटा को उसी वेबसाइट पर ऑटो-फिल करें'
+                                : 'Open website Auto-Fill with this customer submission'
+                            }
+                          >
+                            <Bot className="w-3.5 h-3.5" />
+                            <span>{lang === 'hi' ? 'Auto-Fill Website' : 'Auto-Fill Website'}</span>
+                          </button>
+                        )}
                         {(latestWebhookLog || svcMeta?.integrations?.webhookEnabled) && (
                           <button
                             type="button"
@@ -1740,26 +2177,115 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                 <div>
                   <h2 className="text-sm font-bold text-slate-900">
                     {lang === 'hi'
-                      ? 'AI ऑटो फॉर्म बिल्डर (Topic या Link से फॉर्म बनाएं)'
-                      : 'AI Form Generator (Create Form from Topic or Public Link)'}
+                      ? 'AI ऑटो फॉर्म बिल्डर (Document, Image, PDF या Link से)'
+                      : 'AI Auto Form Builder (From Document, Image, PDF or Link)'}
                   </h2>
                   <p className="text-xs text-slate-500">
                     {lang === 'hi'
-                      ? 'विषय या सरकारी/कोचिंग वेबसाइट लिंक डालें — AI सभी फ़ील्ड अपने आप बना देगा।'
-                      : 'Enter a form description or paste an official link — AI automatically builds all fields.'}
+                      ? 'फॉर्म की फोटो, PDF, Word (.docx), टेक्स्ट फाइल, लिंक या विषय दें — AI सभी फ़ील्ड अपने आप बना देगा।'
+                      : 'Upload any PDF, form photo, Word (.docx), or text file — or enter a link/topic — AI extracts every field automatically.'}
                   </p>
                 </div>
               </div>
-              <select
-                value={aiFormLang}
-                onChange={(e) => setAiFormLang(e.target.value as PortalPostLanguage)}
-                className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800"
-              >
-                <option value="hi">{lang === 'hi' ? 'हिन्दी (Hindi)' : 'Hindi'}</option>
-                <option value="en">English</option>
-                <option value="bilingual">Hindi + English</option>
-              </select>
+              <div className="flex items-center gap-2 shrink-0">
+                <select
+                  value={aiFormLang}
+                  onChange={(e) => setAiFormLang(e.target.value as PortalPostLanguage)}
+                  className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800"
+                >
+                  <option value="hi">{lang === 'hi' ? 'हिन्दी (Hindi)' : 'Hindi'}</option>
+                  <option value="en">English</option>
+                  <option value="bilingual">Hindi + English</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setAiBuilderSettingsOpen((v) => !v)}
+                  className={`min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                    aiBuilderSettingsOpen
+                      ? 'border-blue-600 bg-blue-50 text-blue-800'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>{lang === 'hi' ? 'बिल्डर सेटिंग' : 'Builder Settings'}</span>
+                </button>
+              </div>
             </div>
+
+            {aiBuilderSettingsOpen && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <label className="inline-flex items-center gap-2 font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiIncludeContact}
+                      onChange={(e) => setAiIncludeContact(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                    <span>
+                      {lang === 'hi'
+                        ? 'नाम व मोबाइल फ़ील्ड ऑटो जोड़ें'
+                        : 'Auto-include Name & Mobile'}
+                    </span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiIncludeDocs}
+                      onChange={(e) => setAiIncludeDocs(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                    <span>
+                      {lang === 'hi'
+                        ? 'फोटो / ID अपलोड फ़ील्ड जोड़ें'
+                        : 'Auto-include Document Uploads'}
+                    </span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiDetailedSections}
+                      onChange={(e) => setAiDetailedSections(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                    <span>
+                      {lang === 'hi'
+                        ? 'सेक्शन हेडिंग्स के साथ बनाएं'
+                        : 'Group with Section Headers'}
+                    </span>
+                  </label>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      {lang === 'hi' ? 'डिफ़ॉल्ट शुल्क नियम' : 'Default Pricing Mode'}
+                    </label>
+                    <select
+                      value={aiDefaultPricing}
+                      onChange={(e) =>
+                        setAiDefaultPricing(
+                          e.target.value as '' | 'quote_later' | 'fixed' | 'auto_plus_fee' | 'free'
+                        )
+                      }
+                      className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800"
+                    >
+                      <option value="">{lang === 'hi' ? 'AI खुद चुने' : 'AI Decides'}</option>
+                      <option value="quote_later">
+                        {lang === 'hi' ? 'सबमिट के बाद एडमिन तय करे' : 'Admin Quotes Later'}
+                      </option>
+                      <option value="fixed">{lang === 'hi' ? 'फिक्स शुल्क' : 'Fixed Fee'}</option>
+                      <option value="auto_plus_fee">
+                        {lang === 'hi' ? 'ऑटो सरकारी शुल्क + सर्विस चार्ज' : 'Auto Cost + Service Fee'}
+                      </option>
+                      <option value="free">{lang === 'hi' ? 'निःशुल्क (Free)' : 'Free'}</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'hi'
+                    ? 'नोट: सर्वर की Gemini AI Key सुरक्षा कारणों से AI Studio के Settings > Secrets (या सर्वर .env) में ही सेव होती है।'
+                    : 'Server AI credentials are managed securely via AI Studio Settings > Secrets (or your hosting .env).'}
+                </p>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
               <input
@@ -1768,21 +2294,41 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                 onChange={(e) => setAiFormPrompt(e.target.value)}
                 placeholder={
                   lang === 'hi'
-                    ? 'जैसे: स्कॉलरशिप आवेदन फॉर्म, कोचिंग एडमिशन, या आधार अपडेट...'
-                    : 'e.g. Coaching Admission Form with photo, address, course choice & fee...'
+                    ? 'विषय लिखें: जैसे स्कॉलरशिप फॉर्म, कोचिंग एडमिशन, या आधार अपडेट...'
+                    : 'Topic / instructions (or upload PDF/photo below)...'
                 }
-                className="sm:col-span-6 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+                className="sm:col-span-5 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
               />
               <input
                 type="url"
                 value={aiFormUrl}
                 onChange={(e) => setAiFormUrl(e.target.value)}
-                placeholder="https://... (Optional public link)"
-                className="sm:col-span-4 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+                placeholder="https://... (Optional link)"
+                className="sm:col-span-3 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
               />
+              <label className="sm:col-span-2 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-400 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer whitespace-nowrap">
+                {extractingAiFile ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5 text-blue-600" />
+                )}
+                <span>
+                  {lang === 'hi' ? 'PDF / फोटो / डॉक' : 'PDF / Img / Doc'}
+                </span>
+                <input
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.docx,.doc,.txt,.csv,.html,.htm,.md"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    void handleAiReferenceFileChange(f);
+                    e.currentTarget.value = '';
+                  }}
+                />
+              </label>
               <button
                 type="button"
-                disabled={generatingAiForm}
+                disabled={generatingAiForm || extractingAiFile || cloningUrlToForm}
                 onClick={() => void handleAiGenerateForm()}
                 className="sm:col-span-2 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >
@@ -1794,6 +2340,55 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                 <span>{lang === 'hi' ? 'AI फॉर्म बनाएं' : 'Generate Form'}</span>
               </button>
             </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2">
+              <p className="text-[11px] text-indigo-950">
+                {lang === 'hi'
+                  ? 'बिना AI के भी ऊपर वेबसाइट URL डालकर सीधे उसके सारे फॉर्म फ़ील्ड कॉपी करें — कस्टमर फॉर्म + Auto-Fill टेम्पलेट दोनों एक क्लिक में बन जाएंगे।'
+                  : 'Or paste any website URL above to directly copy its HTML form fields into both a Customer Form and an Auto-Fill Website template.'}
+              </p>
+              <button
+                type="button"
+                disabled={cloningUrlToForm || generatingAiForm}
+                onClick={() => void handleCloneUrlAndLinkAutomation()}
+                className="min-h-[32px] inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 text-xs font-bold text-white hover:bg-indigo-800 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {cloningUrlToForm ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {lang === 'hi'
+                    ? 'वेबसाइट फॉर्म कॉपी + Auto-Fill बनाएं'
+                    : 'Copy Website Form + Auto-Fill'}
+                </span>
+              </button>
+            </div>
+
+            {aiRefSource && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileText className="w-4 h-4 text-blue-700 shrink-0" />
+                  <span className="font-semibold truncate">{aiRefSource.filename}</span>
+                  <span className="text-[11px] text-blue-700">
+                    {aiRefSource.kind === 'pdf' && aiRefSource.pageCount
+                      ? `PDF · ${aiRefSource.pageCount} page(s)`
+                      : aiRefSource.kind === 'image'
+                      ? 'Image ready for AI Vision'
+                      : 'Document ready'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAiRefSource(null)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>{lang === 'hi' ? 'हटाएं' : 'Remove'}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
@@ -1810,14 +2405,30 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                     : 'Build forms manually or with AI, configure all field types, guest submission, pricing, and DB webhooks.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={startNewServiceForm}
-                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{lang === 'hi' ? 'नया फॉर्म / सेवा जोड़ें' : 'Add New Form / Service'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0">
+                  <Upload className="w-4 h-4 text-blue-600" />
+                  <span>{lang === 'hi' ? 'फॉर्म JSON इम्पोर्ट करें' : 'Import Form JSON'}</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      void handleImportServiceJsonFile(f);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={startNewServiceForm}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{lang === 'hi' ? 'नया फॉर्म / सेवा जोड़ें' : 'Add New Form / Service'}</span>
+                </button>
+              </div>
             </div>
 
             {builderOpen && (
@@ -2021,19 +2632,64 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                         <span>{lang === 'hi' ? 'सभी शॉप्स में जोड़ें' : 'Add to All Shops'}</span>
                       </label>
                     )}
+                    <label className="inline-flex items-center gap-1.5 text-amber-900 font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={svcUnlisted}
+                        onChange={(e) => setSvcUnlisted(e.target.checked)}
+                      />
+                      <span>
+                        {lang === 'hi'
+                          ? 'पूरी वेबसाइट पर न दिखाएं (केवल डायरेक्ट लिंक से खुले)'
+                          : 'Hide from Main Website (Direct Share Link Only)'}
+                      </span>
+                    </label>
                   </div>
 
-                  <div className="sm:col-span-2 lg:col-span-3">
-                    <label className="block font-medium text-slate-700 mb-1">
-                      {lang === 'hi' ? 'विवरण / निर्देश' : 'Description / Required Docs Summary'}
-                    </label>
-                    <input
-                      type="text"
-                      value={svcDescription}
-                      onChange={(e) => setSvcDescription(e.target.value)}
-                      placeholder="Short note shown to customer on service card..."
-                      className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-slate-900"
-                    />
+                  <div className="sm:col-span-2 lg:col-span-3 grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-5">
+                      <label className="block font-medium text-slate-700 mb-1">
+                        {lang === 'hi' ? 'कस्टम शेयर लिंक (URL Slug)' : 'Custom Share URL Slug'}
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={svcSlug}
+                          onChange={(e) => setSvcSlug(e.target.value)}
+                          onBlur={() => setSvcSlug((v) => normalizeShareSlug(v))}
+                          placeholder="e.g. cm-kamal-yojana or formlink"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSvcSlug(normalizeShareSlug(svcTitle || 'form-link'))
+                          }
+                          className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                        >
+                          Auto
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[11px] font-mono text-slate-500 truncate">
+                        {typeof window !== 'undefined' ? window.location.origin : 'https://yourdomain.com'}
+                        {getAppBasePath()}/
+                        <strong className="text-blue-700">
+                          {normalizeShareSlug(svcSlug) || normalizeShareSlug(svcTitle) || 'formlink'}
+                        </strong>
+                      </p>
+                    </div>
+                    <div className="sm:col-span-7">
+                      <label className="block font-medium text-slate-700 mb-1">
+                        {lang === 'hi' ? 'विवरण / निर्देश' : 'Description / Required Docs Summary'}
+                      </label>
+                      <input
+                        type="text"
+                        value={svcDescription}
+                        onChange={(e) => setSvcDescription(e.target.value)}
+                        placeholder="Short note shown to customer on service card..."
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-slate-900"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -2435,6 +3091,7 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                         : 'Shop Quote Decision'}
                       {svc.allowGuestSubmit !== false ? ' · Guest OK' : ' · Login Req'}
                       {svc.integrations?.webhookEnabled ? ' · DB/Webhook On' : ''}
+                      {svc.unlisted ? ' · Direct Link Only (Hidden from Website)' : ''}
                     </p>
                     <h4 className="text-sm font-bold text-slate-900">
                       {svc.title} {svc.titleHi ? `(${svc.titleHi})` : ''}
@@ -2442,9 +3099,39 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                     {svc.description && (
                       <p className="text-xs text-slate-500 truncate max-w-xl">{svc.description}</p>
                     )}
+                    <p className="text-[11px] font-mono text-blue-700 truncate max-w-xl mt-0.5">
+                      {typeof window !== 'undefined' ? window.location.origin : ''}
+                      {getServiceSharePath(svc)}
+                    </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyServiceLink(svc)}
+                      className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                      title={lang === 'hi' ? 'डायरेक्ट फॉर्म लिंक कॉपी करें' : 'Copy direct shareable form link'}
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>
+                        {copiedServiceId === svc.id
+                          ? lang === 'hi'
+                            ? 'कॉपी हुआ'
+                            : 'Copied'
+                          : lang === 'hi'
+                          ? 'लिंक कॉपी'
+                          : 'Share Link'}
+                      </span>
+                    </button>
+                    <a
+                      href={getServiceSharePath(svc)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      title={lang === 'hi' ? 'डायरेक्ट लिंक खोलें' : 'Open direct form page'}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
                     <button
                       type="button"
                       onClick={() => void handleToggleServiceActive(svc)}
@@ -2455,6 +3142,15 @@ export const AdminServicesAndNotices: React.FC<AdminServicesAndNoticesProps> = (
                       }`}
                     >
                       {svc.active ? (lang === 'hi' ? 'सक्रिय' : 'Active') : (lang === 'hi' ? 'निष्क्रिय' : 'Paused')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportServiceJson(svc)}
+                      className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title={lang === 'hi' ? 'cPanel या दूसरी साइट पर भेजने के लिए JSON डाउनलोड करें' : 'Export form JSON for cPanel / backup'}
+                    >
+                      <Download className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>{lang === 'hi' ? 'JSON' : 'Export'}</span>
                     </button>
                     <button
                       type="button"

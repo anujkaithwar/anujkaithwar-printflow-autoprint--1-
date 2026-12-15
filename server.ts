@@ -1,3 +1,4 @@
+import dotenv from 'dotenv';
 import 'dotenv/config';
 import { execFile, execSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -11,6 +12,7 @@ import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import multer from 'multer';
+import mysql from 'mysql2/promise';
 import { PDFDocument } from 'pdf-lib';
 import QRCode from 'qrcode';
 import type {
@@ -105,13 +107,10 @@ import type {
   WebsiteTemplateId,
   WhatsAppMessageLog,
 } from './src/types.ts';
-import {
-  buildBuiltinFormAutomationPresets,
-  LATEST_PRESET_PACK_VERSION,
-} from './src/data/formAutomationPresets.ts';
 
 const execFileAsync = promisify(execFile);
 const SECRET_MASK = '••••••••';
+const LATEST_PRESET_PACK_VERSION = 3;
 
 const RAW_PORT = process.env.PORT?.trim();
 const PORT: number | string = RAW_PORT ? (/^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT) : 3000;
@@ -127,6 +126,16 @@ const STORE_BACKUP_PATH = path.resolve(DATA_DIR, 'store.backup.json');
 const SECRET_FILE_PATH = path.resolve(DATA_DIR, '.session-secret');
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+try {
+  for (const envCandidate of [path.resolve(ROOT_DIR, '.env'), path.resolve(DATA_DIR, '.env')]) {
+    if (fs.existsSync(envCandidate)) {
+      dotenv.config({ path: envCandidate, override: false });
+    }
+  }
+} catch {
+  // Ignore optional .env file read error
+}
 
 function resolvePersistentSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim() || '';
@@ -336,8 +345,24 @@ function resolveRunBrowserChoice(
   return { browserId: 'auto', browserName: 'Auto-Detect Chromium Browser' };
 }
 
+function getServerGeminiApiKey(): string {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_GENAI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.API_KEY,
+  ];
+  for (const raw of candidates) {
+    const k = String(raw || '').trim();
+    if (k && k !== 'MY_GEMINI_API_KEY') {
+      return k;
+    }
+  }
+  return '';
+}
+
 function getServerGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getServerGeminiApiKey();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -347,6 +372,33 @@ function getServerGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+function formatGeminiApiError(err: unknown, featureName: string): { status: number; message: string } {
+  const rawMsg = err instanceof Error ? err.message : String(err || '');
+  const upper = rawMsg.toUpperCase();
+  if (upper.includes('API_KEY_INVALID') || upper.includes('INVALID_ARGUMENT') && upper.includes('API KEY')) {
+    return {
+      status: 400,
+      message: `The Gemini API key is invalid for ${featureName}. Please check GEMINI_API_KEY in the Settings > Secrets panel (or your server .env file).`,
+    };
+  }
+  if (upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
+    return {
+      status: 403,
+      message: `Permission denied by Gemini API for ${featureName}. Please check your API key in the Settings > Secrets panel.`,
+    };
+  }
+  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429')) {
+    return {
+      status: 429,
+      message: `Gemini API rate limit or quota reached for ${featureName}. Please wait a moment or check your billing/quota in the Settings > Secrets panel.`,
+    };
+  }
+  return {
+    status: 502,
+    message: rawMsg || `${featureName} request failed.`,
+  };
 }
 
 function createDefaultDigitalServicesForShop(shopId: string): DigitalServiceItem[] {
@@ -1034,7 +1086,7 @@ function isShopPcAgentOnline(shop: ShopConfig): boolean {
   if (!shop.agentLastSeenAt) return false;
   const ts = Date.parse(shop.agentLastSeenAt);
   if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < 25000;
+  return Date.now() - ts <= 45000;
 }
 
 function maskShopForAdmin(shop: InternalShopConfig): ShopConfig {
@@ -1173,6 +1225,7 @@ function createDefaultPlatformIntegrations(): PlatformIntegrationsConfig {
         tallyOrZohoSyncUrl: '',
       },
       system: {
+        websiteBrandName: 'PrintFlow',
         googleSiteVerification: '',
         facebookDomainVerification: '',
         maintenanceMode: false,
@@ -1375,6 +1428,9 @@ function mergePlatformIntegrations(
         tallyOrZohoSyncUrl: cleanStr(rex.accountingGst?.tallyOrZohoSyncUrl, 300, prev.extras.accountingGst.tallyOrZohoSyncUrl),
       },
       system: {
+        websiteBrandName:
+          cleanStr(rex.system?.websiteBrandName, 80, prev.extras.system.websiteBrandName || 'PrintFlow') ||
+          'PrintFlow',
         googleSiteVerification: cleanStr(rex.system?.googleSiteVerification, 140, prev.extras.system.googleSiteVerification),
         facebookDomainVerification: cleanStr(rex.system?.facebookDomainVerification, 140, prev.extras.system.facebookDomainVerification),
         maintenanceMode: cleanBool(rex.system?.maintenanceMode, prev.extras.system.maintenanceMode),
@@ -1507,6 +1563,7 @@ function buildPublicPlatformIntegrations(cfg: PlatformIntegrationsConfig): Platf
       provider: cfg.crm.supportWidget.provider,
       widgetIdOrLink: cfg.crm.supportWidget.widgetIdOrLink,
     },
+    websiteBrandName: cfg.extras.system.websiteBrandName || 'PrintFlow',
     maintenanceMode: Boolean(cfg.extras.system.maintenanceMode),
     maintenanceMessage: cfg.extras.system.maintenanceMessage || '',
     googleSiteVerification: cfg.extras.system.googleSiteVerification || '',
@@ -1766,6 +1823,165 @@ function slugify(input: string): string {
   return cleaned || `shop-${crypto.randomInt(100, 999)}`;
 }
 
+function normalizeParsedStore(
+  parsed: (Partial<StoreSchema> & { settings?: Partial<BusinessSettings> }) | null
+): StoreSchema | null {
+  if (!parsed) return null;
+  try {
+    let shops: ShopConfig[] = [];
+    if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
+      shops = (parsed.shops as InternalShopConfig[]).map((s) => ({
+        id: s.id || crypto.randomUUID(),
+        slug: s.slug || slugify(s.settings?.shopName || 'branch'),
+        active: s.active !== false,
+        createdAt: s.createdAt || new Date().toISOString(),
+        agentKey: s.agentKey || crypto.randomBytes(24).toString('hex'),
+        ownerAuth: s.ownerAuth && s.ownerAuth.hash ? s.ownerAuth : null,
+        accessPermissions: sanitizeShopAccessPermissions(s.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS),
+        settings: mergeSettings(s.settings),
+        reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : undefined,
+        registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : undefined,
+        printersSyncedAt: typeof s.printersSyncedAt === 'string' ? s.printersSyncedAt : undefined,
+        agentLastSeenAt: typeof s.agentLastSeenAt === 'string' ? s.agentLastSeenAt : undefined,
+        agentDeviceName: typeof s.agentDeviceName === 'string' ? s.agentDeviceName : undefined,
+      }));
+    } else {
+      shops = [createDefaultShop(parsed.settings)];
+    }
+
+    const defaultShop = shops[0];
+    const jobs: PrintJob[] = Array.isArray(parsed.jobs)
+      ? parsed.jobs.map((j) => ({
+          ...j,
+          shopId: j.shopId || defaultShop.id,
+          shopName: j.shopName || defaultShop.settings.shopName,
+        }))
+      : [];
+
+    const whatsappLogs: WhatsAppMessageLog[] = Array.isArray(parsed.whatsappLogs)
+      ? parsed.whatsappLogs.map((l) => ({
+          ...l,
+          shopId: l.shopId || defaultShop.id,
+          shopName: l.shopName || defaultShop.settings.shopName,
+        }))
+      : [];
+
+    const loyaltyAccounts: Record<string, LoyaltyAccount> =
+      parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === 'object'
+        ? parsed.loyaltyAccounts
+        : {};
+
+    const customerAccounts: Record<string, CustomerAccountRecord> =
+      (parsed as Partial<StoreSchema>).customerAccounts &&
+      typeof (parsed as Partial<StoreSchema>).customerAccounts === 'object'
+        ? ((parsed as Partial<StoreSchema>).customerAccounts as Record<string, CustomerAccountRecord>)
+        : {};
+
+    const rawPlat = (parsed as Partial<StoreSchema>).platformSettings;
+    const platformSettings: PlatformCommissionSettings = {
+      adminCommissionUpiId: String(rawPlat?.adminCommissionUpiId || '').trim().slice(0, 80),
+      adminCommissionPayeeName:
+        String(rawPlat?.adminCommissionPayeeName || 'PrintFlow Main Admin').trim().slice(0, 80) ||
+        'PrintFlow Main Admin',
+      commissionNote: String(
+        rawPlat?.commissionNote ||
+          'Pay pending admin commission via UPI QR & submit UTR for verification.'
+      )
+        .trim()
+        .slice(0, 240),
+    };
+
+    const commissionPayouts: CommissionPayoutRecord[] = Array.isArray(
+      (parsed as Partial<StoreSchema>).commissionPayouts
+    )
+      ? ((parsed as Partial<StoreSchema>).commissionPayouts as CommissionPayoutRecord[])
+      : [];
+
+    const rawExtended = parsed as Partial<StoreSchema>;
+    const batches: PrintBatch[] = Array.isArray(rawExtended.batches) ? rawExtended.batches : [];
+    const services: DigitalServiceItem[] = Array.isArray(rawExtended.services)
+      ? rawExtended.services
+      : shops.flatMap((s) => createDefaultDigitalServicesForShop(s.id));
+    const posts: PortalPostItem[] = Array.isArray(rawExtended.posts) ? rawExtended.posts : [];
+    const serviceRequests: ServiceRequestItem[] = Array.isArray(rawExtended.serviceRequests)
+      ? rawExtended.serviceRequests
+      : [];
+    const announcements: AnnouncementItem[] = Array.isArray(rawExtended.announcements)
+      ? rawExtended.announcements
+      : [];
+    const platformIntegrations = mergePlatformIntegrations(rawExtended.platformIntegrations || null);
+    const crashLogs: CrashTelemetryEvent[] = Array.isArray(rawExtended.crashLogs)
+      ? rawExtended.crashLogs.slice(0, 50)
+      : [];
+    const webhookLogs: WebhookDeliveryLog[] = Array.isArray(rawExtended.webhookLogs)
+      ? rawExtended.webhookLogs.slice(0, 50)
+      : [];
+    const rawAutoTemplates: FormAutomationTemplate[] = Array.isArray(
+      rawExtended.formAutomationTemplates
+    )
+      ? rawExtended.formAutomationTemplates
+      : createDefaultFormAutomationTemplates();
+    const formAutomationTemplates: FormAutomationTemplate[] = upgradeFormAutomationTemplatesList(
+      rawAutoTemplates,
+      true
+    ).templates;
+    const formAutomationRuns: FormAutomationRun[] = Array.isArray(rawExtended.formAutomationRuns)
+      ? rawExtended.formAutomationRuns.slice(0, 40)
+      : [];
+    const installedAutomationBrowsers: InstalledBrowserInfo[] = sanitizeInstalledBrowsers(
+      rawExtended.installedAutomationBrowsers
+    );
+    const automationBrowserPreference: AutomationBrowserPreference = sanitizeBrowserPreference(
+      rawExtended.automationBrowserPreference
+    );
+    const chatMessages: ChatMessageItem[] = Array.isArray(rawExtended.chatMessages)
+      ? rawExtended.chatMessages.slice(-1000)
+      : [];
+    const callSignals: CallSignalEvent[] = Array.isArray(rawExtended.callSignals)
+      ? rawExtended.callSignals.slice(-200)
+      : [];
+    const voiceCallSettings: VoiceCallSettings = {
+      enabled: rawExtended.voiceCallSettings?.enabled !== false,
+      ...(typeof rawExtended.voiceCallSettings?.updatedAt === 'string'
+        ? { updatedAt: rawExtended.voiceCallSettings.updatedAt }
+        : {}),
+    };
+    const processedMutationIds: string[] = Array.isArray(rawExtended.processedMutationIds)
+      ? rawExtended.processedMutationIds.slice(-300)
+      : [];
+
+    return {
+      shops,
+      jobs,
+      batches,
+      services,
+      posts,
+      serviceRequests,
+      announcements,
+      whatsappLogs,
+      loyaltyAccounts,
+      customerAccounts,
+      adminAuth: parsed.adminAuth || null,
+      platformSettings,
+      commissionPayouts,
+      platformIntegrations,
+      crashLogs,
+      webhookLogs,
+      formAutomationTemplates,
+      formAutomationRuns,
+      installedAutomationBrowsers,
+      automationBrowserPreference,
+      chatMessages,
+      callSignals,
+      voiceCallSettings,
+      processedMutationIds,
+    };
+  } catch (err) {
+    console.error('Failed to normalize loaded store:', err);
+    return null;
+  }
+}
+
 function loadStore(): StoreSchema {
   const tryParseStoreFile = (filePath: string): (Partial<StoreSchema> & { settings?: Partial<BusinessSettings> }) | null => {
     if (!fs.existsSync(filePath)) return null;
@@ -1789,161 +2005,10 @@ function loadStore(): StoreSchema {
     }
   }
 
-  if (parsed) {
-    try {
-      let shops: ShopConfig[] = [];
-      if (Array.isArray(parsed.shops) && parsed.shops.length > 0) {
-        shops = (parsed.shops as InternalShopConfig[]).map((s) => ({
-          id: s.id || crypto.randomUUID(),
-          slug: s.slug || slugify(s.settings?.shopName || 'branch'),
-          active: s.active !== false,
-          createdAt: s.createdAt || new Date().toISOString(),
-          agentKey: s.agentKey || crypto.randomBytes(24).toString('hex'),
-          ownerAuth: s.ownerAuth && s.ownerAuth.hash ? s.ownerAuth : null,
-          accessPermissions: sanitizeShopAccessPermissions(s.accessPermissions, DEFAULT_SHOP_ACCESS_PERMISSIONS),
-          settings: mergeSettings(s.settings),
-          reportedPrinters: Array.isArray(s.reportedPrinters) ? s.reportedPrinters : undefined,
-          registeredPrinters: Array.isArray(s.registeredPrinters) ? s.registeredPrinters : undefined,
-          printersSyncedAt: typeof s.printersSyncedAt === 'string' ? s.printersSyncedAt : undefined,
-          agentLastSeenAt: typeof s.agentLastSeenAt === 'string' ? s.agentLastSeenAt : undefined,
-          agentDeviceName: typeof s.agentDeviceName === 'string' ? s.agentDeviceName : undefined,
-        }));
-      } else {
-        shops = [createDefaultShop(parsed.settings)];
-      }
-
-      const defaultShop = shops[0];
-      const jobs: PrintJob[] = Array.isArray(parsed.jobs)
-        ? parsed.jobs.map((j) => ({
-            ...j,
-            shopId: j.shopId || defaultShop.id,
-            shopName: j.shopName || defaultShop.settings.shopName,
-          }))
-        : [];
-
-      const whatsappLogs: WhatsAppMessageLog[] = Array.isArray(parsed.whatsappLogs)
-        ? parsed.whatsappLogs.map((l) => ({
-            ...l,
-            shopId: l.shopId || defaultShop.id,
-            shopName: l.shopName || defaultShop.settings.shopName,
-          }))
-        : [];
-
-      const loyaltyAccounts: Record<string, LoyaltyAccount> =
-        parsed.loyaltyAccounts && typeof parsed.loyaltyAccounts === 'object'
-          ? parsed.loyaltyAccounts
-          : {};
-
-      const customerAccounts: Record<string, CustomerAccountRecord> =
-        (parsed as Partial<StoreSchema>).customerAccounts &&
-        typeof (parsed as Partial<StoreSchema>).customerAccounts === 'object'
-          ? ((parsed as Partial<StoreSchema>).customerAccounts as Record<string, CustomerAccountRecord>)
-          : {};
-
-      const rawPlat = (parsed as Partial<StoreSchema>).platformSettings;
-      const platformSettings: PlatformCommissionSettings = {
-        adminCommissionUpiId: String(rawPlat?.adminCommissionUpiId || '').trim().slice(0, 80),
-        adminCommissionPayeeName:
-          String(rawPlat?.adminCommissionPayeeName || 'PrintFlow Main Admin').trim().slice(0, 80) ||
-          'PrintFlow Main Admin',
-        commissionNote: String(
-          rawPlat?.commissionNote ||
-            'Pay pending admin commission via UPI QR & submit UTR for verification.'
-        )
-          .trim()
-          .slice(0, 240),
-      };
-
-      const commissionPayouts: CommissionPayoutRecord[] = Array.isArray(
-        (parsed as Partial<StoreSchema>).commissionPayouts
-      )
-        ? ((parsed as Partial<StoreSchema>).commissionPayouts as CommissionPayoutRecord[])
-        : [];
-
-      const rawExtended = parsed as Partial<StoreSchema>;
-      const batches: PrintBatch[] = Array.isArray(rawExtended.batches) ? rawExtended.batches : [];
-      const services: DigitalServiceItem[] = Array.isArray(rawExtended.services)
-        ? rawExtended.services
-        : shops.flatMap((s) => createDefaultDigitalServicesForShop(s.id));
-      const posts: PortalPostItem[] = Array.isArray(rawExtended.posts) ? rawExtended.posts : [];
-      const serviceRequests: ServiceRequestItem[] = Array.isArray(rawExtended.serviceRequests)
-        ? rawExtended.serviceRequests
-        : [];
-      const announcements: AnnouncementItem[] = Array.isArray(rawExtended.announcements)
-        ? rawExtended.announcements
-        : [];
-      const platformIntegrations = mergePlatformIntegrations(rawExtended.platformIntegrations || null);
-      const crashLogs: CrashTelemetryEvent[] = Array.isArray(rawExtended.crashLogs)
-        ? rawExtended.crashLogs.slice(0, 50)
-        : [];
-      const webhookLogs: WebhookDeliveryLog[] = Array.isArray(rawExtended.webhookLogs)
-        ? rawExtended.webhookLogs.slice(0, 50)
-        : [];
-      const rawAutoTemplates: FormAutomationTemplate[] = Array.isArray(
-        rawExtended.formAutomationTemplates
-      )
-        ? rawExtended.formAutomationTemplates
-        : createDefaultFormAutomationTemplates();
-      const formAutomationTemplates: FormAutomationTemplate[] = upgradeFormAutomationTemplatesList(
-        rawAutoTemplates,
-        true
-      ).templates;
-      const formAutomationRuns: FormAutomationRun[] = Array.isArray(rawExtended.formAutomationRuns)
-        ? rawExtended.formAutomationRuns.slice(0, 40)
-        : [];
-      const installedAutomationBrowsers: InstalledBrowserInfo[] = sanitizeInstalledBrowsers(
-        rawExtended.installedAutomationBrowsers
-      );
-      const automationBrowserPreference: AutomationBrowserPreference = sanitizeBrowserPreference(
-        rawExtended.automationBrowserPreference
-      );
-      const chatMessages: ChatMessageItem[] = Array.isArray(rawExtended.chatMessages)
-        ? rawExtended.chatMessages.slice(-1000)
-        : [];
-      const callSignals: CallSignalEvent[] = Array.isArray(rawExtended.callSignals)
-        ? rawExtended.callSignals.slice(-200)
-        : [];
-      const voiceCallSettings: VoiceCallSettings = {
-        enabled: rawExtended.voiceCallSettings?.enabled !== false,
-        ...(typeof rawExtended.voiceCallSettings?.updatedAt === 'string'
-          ? { updatedAt: rawExtended.voiceCallSettings.updatedAt }
-          : {}),
-      };
-      const processedMutationIds: string[] = Array.isArray(rawExtended.processedMutationIds)
-        ? rawExtended.processedMutationIds.slice(-300)
-        : [];
-
-      const migrated: StoreSchema = {
-        shops,
-        jobs,
-        batches,
-        services,
-        posts,
-        serviceRequests,
-        announcements,
-        whatsappLogs,
-        loyaltyAccounts,
-        customerAccounts,
-        adminAuth: parsed.adminAuth || null,
-        platformSettings,
-        commissionPayouts,
-        platformIntegrations,
-        crashLogs,
-        webhookLogs,
-        formAutomationTemplates,
-        formAutomationRuns,
-        installedAutomationBrowsers,
-        automationBrowserPreference,
-        chatMessages,
-        callSignals,
-        voiceCallSettings,
-        processedMutationIds,
-      };
-      saveStore(migrated);
-      return migrated;
-    } catch (err) {
-      console.error('Failed to normalize loaded store:', err);
-    }
+  const migrated = normalizeParsedStore(parsed);
+  if (migrated) {
+    saveStore(migrated);
+    return migrated;
   }
 
   const defaultShop = createDefaultShop();
@@ -1981,6 +2046,331 @@ function loadStore(): StoreSchema {
   return initial;
 }
 
+interface NodeDbConfig {
+  driver: 'mysql' | 'local';
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+  source: string;
+  parentPersistentSupported: boolean;
+}
+
+function isWritableDir(dirPath: string): boolean {
+  try {
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parsePhpArrayConfigBasic(phpCode: string): Record<string, string | number> | null {
+  try {
+    const out: Record<string, string | number> = {};
+    const strMatches = phpCode.matchAll(/'([a-zA-Z0-9_]+)'\s*=>\s*'((?:\\'|[^'])*)'/g);
+    for (const m of strMatches) {
+      out[m[1]] = m[2].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+    }
+    const numMatches = phpCode.matchAll(/'([a-zA-Z0-9_]+)'\s*=>\s*(\d+)/g);
+    for (const m of numMatches) {
+      out[m[1]] = Number(m[2]);
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadDatabaseConfigNode(): NodeDbConfig {
+  const parentDir = path.resolve(ROOT_DIR, '..');
+  const cfg: NodeDbConfig = {
+    driver: 'local',
+    host: '127.0.0.1',
+    port: 3306,
+    database: '',
+    username: '',
+    password: '',
+    source: 'default_local',
+    parentPersistentSupported: isWritableDir(parentDir),
+  };
+
+  const candidates: Array<{ type: 'json' | 'php'; filePath: string; source: string }> = [
+    { type: 'json', filePath: path.join(parentDir, '.printflow-db-config.json'), source: 'parent_external' },
+    { type: 'php', filePath: path.join(parentDir, '.printflow-db-config.php'), source: 'parent_external' },
+    { type: 'json', filePath: path.join(DATA_DIR, '.db-config.json'), source: 'data_dir' },
+    { type: 'php', filePath: path.join(ROOT_DIR, 'config', 'app.php'), source: 'local_config' },
+  ];
+
+  for (const cand of candidates) {
+    try {
+      if (!fs.existsSync(cand.filePath)) continue;
+      const raw = fs.readFileSync(cand.filePath, 'utf8');
+      const parsed = cand.type === 'json' ? (JSON.parse(raw) as Record<string, unknown>) : parsePhpArrayConfigBasic(raw);
+      if (!parsed || typeof parsed !== 'object') continue;
+      const drv = String(parsed.db_driver ?? parsed.driver ?? '').trim().toLowerCase();
+      if (drv === 'mysql') {
+        cfg.driver = 'mysql';
+        cfg.host = String(parsed.db_host ?? parsed.host ?? '127.0.0.1').trim() || '127.0.0.1';
+        cfg.port = Math.max(1, Math.min(65535, Number(parsed.db_port ?? parsed.port ?? 3306) || 3306));
+        cfg.database = String(parsed.db_name ?? parsed.database ?? '').trim();
+        cfg.username = String(parsed.db_user ?? parsed.username ?? '').trim();
+        cfg.password = String(parsed.db_pass ?? parsed.password ?? '');
+        cfg.source = cand.source;
+        break;
+      }
+      if (drv === 'local' || drv === 'sqlite') {
+        cfg.driver = 'local';
+        cfg.source = cand.source;
+        break;
+      }
+    } catch {
+      // Ignore malformed candidate config
+    }
+  }
+
+  const envHost = String(process.env.MYSQL_HOST || process.env.DB_HOST || '').trim();
+  const envDb = String(process.env.MYSQL_DATABASE || process.env.DB_DATABASE || process.env.DB_NAME || '').trim();
+  const envUser = String(process.env.MYSQL_USER || process.env.DB_USERNAME || process.env.DB_USER || '').trim();
+  const envPass = process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? '';
+  const envPort = Number(process.env.MYSQL_PORT || process.env.DB_PORT || 3306) || 3306;
+  const envDriver = String(process.env.PRINTFLOW_DB_DRIVER || process.env.DB_DRIVER || '').trim().toLowerCase();
+  if (envHost && envDb && envUser && envDriver !== 'local') {
+    cfg.driver = 'mysql';
+    cfg.host = envHost;
+    cfg.port = envPort;
+    cfg.database = envDb;
+    cfg.username = envUser;
+    cfg.password = envPass;
+    cfg.source = 'env';
+  }
+
+  return cfg;
+}
+
+function escapePhpSingleQuote(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function saveDatabaseConfigFilesNode(cfg: Omit<NodeDbConfig, 'source' | 'parentPersistentSupported'>): string[] {
+  const savedLocations: string[] = [];
+  const payload = {
+    db_driver: cfg.driver === 'mysql' ? 'mysql' : 'local',
+    db_host: cfg.host || '127.0.0.1',
+    db_port: Number(cfg.port) || 3306,
+    db_name: cfg.database || '',
+    db_user: cfg.username || '',
+    db_pass: cfg.password || '',
+    updated_at: new Date().toISOString(),
+  };
+  const jsonText = JSON.stringify(payload, null, 2);
+  const phpText =
+    `<?php\nreturn array (\n` +
+    `  'db_driver' => '${escapePhpSingleQuote(payload.db_driver)}',\n` +
+    `  'db_host' => '${escapePhpSingleQuote(payload.db_host)}',\n` +
+    `  'db_port' => ${payload.db_port},\n` +
+    `  'db_name' => '${escapePhpSingleQuote(payload.db_name)}',\n` +
+    `  'db_user' => '${escapePhpSingleQuote(payload.db_user)}',\n` +
+    `  'db_pass' => '${escapePhpSingleQuote(payload.db_pass)}',\n` +
+    `  'updated_at' => '${escapePhpSingleQuote(payload.updated_at)}',\n` +
+    `);\n`;
+
+  try {
+    const cfgDir = path.resolve(ROOT_DIR, 'config');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgHt = path.join(cfgDir, '.htaccess');
+    if (!fs.existsSync(cfgHt)) {
+      fs.writeFileSync(
+        cfgHt,
+        "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n",
+        'utf8'
+      );
+    }
+    fs.writeFileSync(path.join(cfgDir, 'app.php'), phpText, { encoding: 'utf8', mode: 0o600 });
+    savedLocations.push('config/app.php');
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    fs.writeFileSync(path.join(DATA_DIR, '.db-config.json'), jsonText, { encoding: 'utf8', mode: 0o600 });
+    savedLocations.push('data/.db-config.json');
+  } catch {
+    // Non-fatal
+  }
+
+  const parentDir = path.resolve(ROOT_DIR, '..');
+  if (isWritableDir(parentDir)) {
+    try {
+      fs.writeFileSync(path.join(parentDir, '.printflow-db-config.json'), jsonText, { encoding: 'utf8', mode: 0o600 });
+      savedLocations.push('../.printflow-db-config.json');
+    } catch {
+      // Non-fatal
+    }
+    try {
+      fs.writeFileSync(path.join(parentDir, '.printflow-db-config.php'), phpText, { encoding: 'utf8', mode: 0o600 });
+      savedLocations.push('../.printflow-db-config.php');
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return savedLocations;
+}
+
+async function ensureMysqlSchemaNode(conn: mysql.Pool | mysql.Connection): Promise<void> {
+  await conn.query(
+    'CREATE TABLE IF NOT EXISTS printflow_state (state_key VARCHAR(64) PRIMARY KEY, state_json LONGTEXT NOT NULL, updated_at VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+  );
+  await conn.query(
+    'CREATE TABLE IF NOT EXISTS printflow_services (id VARCHAR(80) PRIMARY KEY, shop_id VARCHAR(80) NOT NULL, code VARCHAR(48) NOT NULL, slug VARCHAR(96) NOT NULL, title VARCHAR(255) NOT NULL, category VARCHAR(80) NOT NULL, fee_mode VARCHAR(32) NOT NULL, base_fee DECIMAL(10,2) NOT NULL DEFAULT 0, fields_count INT NOT NULL DEFAULT 0, active TINYINT(1) NOT NULL DEFAULT 1, unlisted TINYINT(1) NOT NULL DEFAULT 0, service_json LONGTEXT NOT NULL, updated_at VARCHAR(40) NOT NULL, INDEX idx_pf_svc_shop (shop_id), INDEX idx_pf_svc_slug (slug)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+  );
+  await conn.query(
+    'CREATE TABLE IF NOT EXISTS printflow_form_submissions (id VARCHAR(80) PRIMARY KEY, request_code VARCHAR(64) NOT NULL, shop_id VARCHAR(80) NOT NULL, service_id VARCHAR(80) NOT NULL, service_title VARCHAR(255) NOT NULL, customer_name VARCHAR(160) NOT NULL, customer_phone VARCHAR(40) NOT NULL, quoted_amount DECIMAL(10,2) NOT NULL DEFAULT 0, payment_status VARCHAR(32) NOT NULL, status VARCHAR(40) NOT NULL, form_values_json LONGTEXT NOT NULL, attachments_json LONGTEXT NOT NULL, created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL, INDEX idx_pf_sub_shop (shop_id), INDEX idx_pf_sub_svc (service_id), INDEX idx_pf_sub_code (request_code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+  );
+}
+
+async function createMysqlPoolNode(cfg: { host: string; port: number; database: string; username: string; password: string }): Promise<mysql.Pool> {
+  const pool = mysql.createPool({
+    host: cfg.host || '127.0.0.1',
+    port: Number(cfg.port) || 3306,
+    database: cfg.database,
+    user: cfg.username,
+    password: cfg.password,
+    charset: 'utf8mb4',
+    waitForConnections: true,
+    connectionLimit: 5,
+    connectTimeout: 8000,
+  });
+  await pool.query('SELECT 1');
+  await ensureMysqlSchemaNode(pool);
+  return pool;
+}
+
+async function syncStoreToMysqlNode(pool: mysql.Pool, data: StoreSchema): Promise<void> {
+  const now = new Date().toISOString();
+  const serialized = JSON.stringify(data);
+  await pool.execute(
+    'INSERT INTO printflow_state (state_key, state_json, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE state_json = VALUES(state_json), updated_at = VALUES(updated_at)',
+    ['main', serialized, now]
+  );
+
+  const svcIds = new Set<string>();
+  for (const sv of data.services || []) {
+    if (!sv?.id) continue;
+    const id = String(sv.id).slice(0, 80);
+    svcIds.add(id);
+    await pool.execute(
+      'INSERT INTO printflow_services (id, shop_id, code, slug, title, category, fee_mode, base_fee, fields_count, active, unlisted, service_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE shop_id=VALUES(shop_id), code=VALUES(code), slug=VALUES(slug), title=VALUES(title), category=VALUES(category), fee_mode=VALUES(fee_mode), base_fee=VALUES(base_fee), fields_count=VALUES(fields_count), active=VALUES(active), unlisted=VALUES(unlisted), service_json=VALUES(service_json), updated_at=VALUES(updated_at)',
+      [
+        id,
+        String(sv.shopId || '').slice(0, 80),
+        String(sv.code || '').slice(0, 48),
+        String(sv.slug || '').slice(0, 96),
+        String(sv.title || '').slice(0, 250),
+        String(sv.category || 'General').slice(0, 80),
+        String(sv.pricingMode || 'fixed').slice(0, 32),
+        Number(sv.basePrice || 0),
+        Array.isArray(sv.fields) ? sv.fields.length : 0,
+        sv.active !== false ? 1 : 0,
+        sv.unlisted ? 1 : 0,
+        JSON.stringify(sv),
+        String(sv.updatedAt || now).slice(0, 40),
+      ]
+    );
+  }
+  const [svcRows] = await pool.query<mysql.RowDataPacket[]>('SELECT id FROM printflow_services');
+  for (const r of svcRows) {
+    const rid = String(r.id || '');
+    if (rid && !svcIds.has(rid)) {
+      await pool.execute('DELETE FROM printflow_services WHERE id = ?', [rid]);
+    }
+  }
+
+  const reqIds = new Set<string>();
+  for (const sr of data.serviceRequests || []) {
+    if (!sr?.id) continue;
+    const id = String(sr.id).slice(0, 80);
+    reqIds.add(id);
+    await pool.execute(
+      'INSERT INTO printflow_form_submissions (id, request_code, shop_id, service_id, service_title, customer_name, customer_phone, quoted_amount, payment_status, status, form_values_json, attachments_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE request_code=VALUES(request_code), shop_id=VALUES(shop_id), service_id=VALUES(service_id), service_title=VALUES(service_title), customer_name=VALUES(customer_name), customer_phone=VALUES(customer_phone), quoted_amount=VALUES(quoted_amount), payment_status=VALUES(payment_status), status=VALUES(status), form_values_json=VALUES(form_values_json), attachments_json=VALUES(attachments_json), created_at=VALUES(created_at), updated_at=VALUES(updated_at)',
+      [
+        id,
+        String(sr.requestCode || '').slice(0, 64),
+        String(sr.shopId || '').slice(0, 80),
+        String(sr.serviceId || '').slice(0, 80),
+        String(sr.serviceTitle || '').slice(0, 250),
+        String(sr.customerName || '').slice(0, 160),
+        String(sr.customerPhone || '').slice(0, 40),
+        Number(sr.quotedAmount || 0),
+        String(sr.paymentStatus || 'unpaid').slice(0, 32),
+        String(sr.status || 'submitted').slice(0, 40),
+        JSON.stringify(sr.formValues || {}),
+        JSON.stringify(sr.attachments || []),
+        String(sr.createdAt || now).slice(0, 40),
+        String(sr.updatedAt || now).slice(0, 40),
+      ]
+    );
+  }
+  const [reqRows] = await pool.query<mysql.RowDataPacket[]>('SELECT id FROM printflow_form_submissions');
+  for (const r of reqRows) {
+    const rid = String(r.id || '');
+    if (rid && !reqIds.has(rid)) {
+      await pool.execute('DELETE FROM printflow_form_submissions WHERE id = ?', [rid]);
+    }
+  }
+}
+
+let activeDbConfig: NodeDbConfig = loadDatabaseConfigNode();
+let mysqlPool: mysql.Pool | null = null;
+let mysqlLastError = '';
+let mysqlSyncChain: Promise<void> = Promise.resolve();
+
+function queueMysqlSyncNode(data: StoreSchema): Promise<void> {
+  if (!mysqlPool) return Promise.resolve();
+  const poolRef = mysqlPool;
+  const snapshot = structuredClone(data);
+  mysqlSyncChain = mysqlSyncChain
+    .then(() => syncStoreToMysqlNode(poolRef, snapshot))
+    .catch((err) => {
+      mysqlLastError = err instanceof Error ? err.message : 'MySQL sync error';
+      console.error('MySQL background sync error:', mysqlLastError);
+    });
+  return mysqlSyncChain;
+}
+
+async function initMysqlAtStartupNode(): Promise<void> {
+  activeDbConfig = loadDatabaseConfigNode();
+  if (activeDbConfig.driver !== 'mysql' || !activeDbConfig.database || !activeDbConfig.username) {
+    return;
+  }
+  try {
+    const pool = await createMysqlPoolNode(activeDbConfig);
+    mysqlPool = pool;
+    mysqlLastError = '';
+    const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+      'SELECT state_json FROM printflow_state WHERE state_key = ? LIMIT 1',
+      ['main']
+    );
+    const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : '';
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson) as Partial<StoreSchema> & { settings?: Partial<BusinessSettings> };
+      const hydrated = normalizeParsedStore(parsed);
+      if (hydrated) {
+        Object.assign(store, hydrated);
+        saveStore(store);
+        return;
+      }
+    }
+    await syncStoreToMysqlNode(pool, store);
+  } catch (err) {
+    mysqlLastError = err instanceof Error ? err.message : 'MySQL connection error';
+    console.error('MySQL startup connection failed (falling back to local store.json):', mysqlLastError);
+    mysqlPool = null;
+  }
+}
+
 function saveStore(data: StoreSchema): void {
   const serialized = JSON.stringify(data, null, 2);
   const tmpPath = `${STORE_PATH}.tmp`;
@@ -1992,6 +2382,9 @@ function saveStore(data: StoreSchema): void {
     fs.renameSync(backupTmp, STORE_BACKUP_PATH);
   } catch {
     // Non-fatal backup write failure
+  }
+  if (mysqlPool) {
+    void queueMysqlSyncNode(data);
   }
 }
 
@@ -2670,7 +3063,7 @@ function buildCustomerAuthPayload(phoneKey: string): {
 }
 
 function verifyShopAgentKey(req: Request): ShopConfig | null {
-  const providedKey = String(req.headers['x-agent-key'] || '').trim();
+  const providedKey = String(req.headers['x-agent-key'] || req.query.agentKey || '').trim();
   if (!providedKey) return null;
   const a = Buffer.from(providedKey);
   for (const shop of store.shops) {
@@ -3655,6 +4048,1115 @@ function evaluatePrinterReadiness(
   };
 }
 
+function buildBuiltinFormAutomationPresets(): FormAutomationTemplate[] {
+  const now = new Date().toISOString();
+  const ver = LATEST_PRESET_PACK_VERSION;
+  return [
+    {
+      id: 'auto-edistrict-income',
+      presetKey: 'edistrict_income_up',
+      version: ver,
+      name: 'UP e-District — Income Certificate (आय प्रमाण पत्र)',
+      nameHi: 'UP e-District — आय प्रमाण पत्र (Income Certificate)',
+      category: 'e-District / CSC',
+      portalType: 'govt_csc',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginGatewaySelector: 'a[href*="login" i], a:has-text("e-District Login"), a:has-text("Citizen Login")',
+      loginGatewayKeywords: ['e-District Login', 'CSC / e-District', 'Citizen Login', 'लॉगिन', 'Login'],
+      usernameSelector: 'input[name*="user" i], input[id*="user" i], input[name*="login" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i], img[alt*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"], button[id*="login" i]',
+      otpPromptKeywords: ['otp', 'one time password', 'verification code', 'ओटीपी'],
+      serviceSelectKeywords: ['आय प्रमाण पत्र', 'Income Certificate', 'Aay Praman Patra'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"], button[id*="submit" i]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'आय प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि मेरे परिवार की कुल वार्षिक आय ₹{{incomeAmount}} है एवं समस्त विवरण सत्य है।',
+      fieldMappings: [
+        {
+          id: 'inc-1',
+          portalLabel: 'Applicant Name / प्रार्थी का नाम',
+          portalSelector: 'input[name*="name" i], input[id*="applicant" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'inc-2',
+          portalLabel: 'Father / Husband Name (पिता/पति का नाम)',
+          portalSelector: 'input[name*="father" i], input[id*="father" i], input[name*="husband" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'inc-3',
+          portalLabel: 'Mother Name (माता का नाम)',
+          portalSelector: 'input[name*="mother" i], input[id*="mother" i]',
+          sourceType: 'service_field',
+          sourceKey: 'mother_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'inc-4',
+          portalLabel: 'Mobile Number / मोबाइल नंबर',
+          portalSelector: 'input[name*="mobile" i], input[id*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'inc-5',
+          portalLabel: 'Annual Income (वार्षिक आय ₹)',
+          portalSelector: 'input[name*="income" i], input[id*="income" i], input[name*="aay" i]',
+          sourceType: 'service_field',
+          sourceKey: 'annual_income',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'inc-6',
+          portalLabel: 'Permanent Address / स्थाई पता',
+          portalSelector: 'textarea[name*="addr" i], textarea[id*="addr" i], input[name*="mohalla" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+        {
+          id: 'inc-7',
+          portalLabel: 'Reason (आवेदन का कारण)',
+          portalSelector: 'input[name*="reason" i], textarea[name*="reason" i]',
+          sourceType: 'service_field',
+          sourceKey: 'reason',
+          language: 'both',
+          fieldType: 'text',
+          placeholderHint: 'छात्रवृत्ति / आवश्यक कार्य हेतु',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-edistrict-caste',
+      presetKey: 'edistrict_caste_up',
+      version: ver,
+      name: 'UP e-District — Caste Certificate (जाति प्रमाण पत्र)',
+      nameHi: 'UP e-District — जाति प्रमाण पत्र (Caste Certificate)',
+      category: 'e-District / CSC',
+      portalType: 'govt_csc',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginGatewaySelector: 'a[href*="login" i], a:has-text("e-District Login")',
+      loginGatewayKeywords: ['e-District Login', 'CSC / e-District', 'Citizen Login', 'Login'],
+      usernameSelector: 'input[name*="user" i], input[id*="user" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['otp', 'verification code', 'ओटीपी'],
+      serviceSelectKeywords: ['जाति प्रमाण पत्र', 'Caste Certificate', 'Jati Praman Patra'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'जाति प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरी जाति {{casteName}} है एवं समस्त विवरण सत्य है।',
+      fieldMappings: [
+        {
+          id: 'cas-1',
+          portalLabel: 'Applicant Name / प्रार्थी का नाम',
+          portalSelector: 'input[name*="name" i], input[id*="applicant" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'cas-2',
+          portalLabel: 'Father / Husband Name (पिता/पति)',
+          portalSelector: 'input[name*="father" i], input[id*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'cas-3',
+          portalLabel: 'Mother Name (माता का नाम)',
+          portalSelector: 'input[name*="mother" i]',
+          sourceType: 'service_field',
+          sourceKey: 'mother_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'cas-4',
+          portalLabel: 'Caste / Sub-Caste (जाति / उपजाति)',
+          portalSelector: 'select[name*="caste" i], input[name*="caste" i], input[name*="jati" i]',
+          sourceType: 'service_field',
+          sourceKey: 'casteName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'cas-5',
+          portalLabel: 'Mobile Number / मोबाइल',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'cas-6',
+          portalLabel: 'Full Address / पता',
+          portalSelector: 'textarea[name*="addr" i], textarea[id*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-edistrict-domicile',
+      presetKey: 'edistrict_domicile_up',
+      version: ver,
+      name: 'UP e-District — Domicile / Residence (निवास प्रमाण पत्र)',
+      nameHi: 'UP e-District — निवास प्रमाण पत्र (Domicile)',
+      category: 'e-District / CSC',
+      portalType: 'govt_csc',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginUrl: 'https://edistrict.up.gov.in/edistrictup/',
+      loginGatewaySelector: 'a[href*="login" i], a:has-text("e-District Login")',
+      loginGatewayKeywords: ['e-District Login', 'CSC / e-District', 'Citizen Login', 'Login'],
+      usernameSelector: 'input[name*="user" i], input[id*="user" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['otp', 'verification code', 'ओटीपी'],
+      serviceSelectKeywords: ['निवास प्रमाण पत्र', 'Domicile Certificate', 'Niwas Praman Patra'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'निवास प्रमाण पत्र हेतु स्वप्रमाणित घोषणा पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, स्थाई निवासी {{address}} यह घोषणा करता/करती हूँ कि मैं उत्तर प्रदेश का/की मूल निवासी हूँ।',
+      fieldMappings: [
+        {
+          id: 'dom-1',
+          portalLabel: 'Applicant Name / प्रार्थी का नाम',
+          portalSelector: 'input[name*="name" i], input[id*="applicant" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'dom-2',
+          portalLabel: 'Father / Husband Name (पिता/पति)',
+          portalSelector: 'input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'dom-3',
+          portalLabel: 'Date of Birth / जन्म तिथि',
+          portalSelector: 'input[name*="dob" i], input[id*="dob" i]',
+          sourceType: 'service_field',
+          sourceKey: 'dob',
+          language: 'en',
+          fieldType: 'date',
+        },
+        {
+          id: 'dom-4',
+          portalLabel: 'Birth Place (जन्म स्थान)',
+          portalSelector: 'input[name*="birth" i]',
+          sourceType: 'service_field',
+          sourceKey: 'birthPlace',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'dom-5',
+          portalLabel: 'Mobile Number / मोबाइल',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'dom-6',
+          portalLabel: 'Permanent Address / स्थाई पता',
+          portalSelector: 'textarea[name*="addr" i], textarea[id*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-ration-nfsa',
+      presetKey: 'ration_card_nfsa',
+      version: ver,
+      name: 'Ration Card — UP FCS / NFSA Portal (राशन कार्ड)',
+      nameHi: 'राशन कार्ड — UP FCS / NFSA आवेदन व संशोधन',
+      category: 'e-District / CSC',
+      portalType: 'govt_csc',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://fcs.up.gov.in/',
+      loginUrl: 'https://fcs.up.gov.in/',
+      loginGatewaySelector: 'a:has-text("NFSA"), a[href*="login" i], a:has-text("Login")',
+      loginGatewayKeywords: ['NFSA Login', 'e-District', 'Official Login', 'Login'],
+      usernameSelector: 'input[name*="user" i], input[id*="user" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['otp', 'ओटीपी'],
+      serviceSelectKeywords: ['NFSA', 'राशन कार्ड', 'Ration Card', 'नई प्रविष्टि'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'button[type="submit"], input[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'राशन कार्ड स्वप्रमाणित घोषणा पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} (मुखिया), पिता/पति {{fatherName}}, निवासी {{address}} यह घोषणा करती/करता हूँ कि मेरा परिवार राशन कार्ड पात्रता मानदंड पूर्ण करता है।',
+      fieldMappings: [
+        {
+          id: 'rat-1',
+          portalLabel: 'Head of Family (मुखिया का नाम)',
+          portalSelector: 'input[name*="head" i], input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'rat-2',
+          portalLabel: 'Father / Husband Name (पिता/पति)',
+          portalSelector: 'input[name*="father" i], input[name*="husband" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'rat-3',
+          portalLabel: 'Aadhaar Number (आधार नंबर)',
+          portalSelector: 'input[name*="aadhar" i], input[name*="aadhaar" i], input[name*="uid" i]',
+          sourceType: 'service_field',
+          sourceKey: 'aadhaar_number',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'rat-4',
+          portalLabel: 'Bank Account No (खाता संख्या)',
+          portalSelector: 'input[name*="account" i], input[name*="bank" i]',
+          sourceType: 'service_field',
+          sourceKey: 'bank_account',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'rat-5',
+          portalLabel: 'IFSC Code (बैंक IFSC)',
+          portalSelector: 'input[name*="ifsc" i]',
+          sourceType: 'service_field',
+          sourceKey: 'ifsc_code',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'rat-6',
+          portalLabel: 'Full Address / पता',
+          portalSelector: 'textarea[name*="addr" i], input[name*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-ayushman-pmjay',
+      presetKey: 'ayushman_pmjay',
+      version: ver,
+      name: 'Ayushman Bharat — PMJAY Card (आयुष्मान कार्ड)',
+      nameHi: 'आयुष्मान भारत कार्ड — PMJAY (Beneficiary / Operator)',
+      category: 'Central Schemes (केंद्रीय योजना)',
+      portalType: 'govt_central',
+      authMode: 'otp_only',
+      portalUrl: 'https://beneficiary.nha.gov.in/',
+      loginUrl: 'https://beneficiary.nha.gov.in/',
+      loginGatewaySelector: 'button:has-text("Operator"), button:has-text("Beneficiary"), input[value*="Operator"]',
+      loginGatewayKeywords: ['Operator', 'Beneficiary', 'Login'],
+      usernameSelector: 'input[name*="mobile" i], input[id*="mobile" i], input[placeholder*="Mobile" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button:has-text("Verify"), button[type="submit"]',
+      otpPromptKeywords: ['otp', 'aadhaar otp', 'mobile otp', 'verify otp'],
+      serviceSelectKeywords: ['e-KYC', 'Search', 'Ayushman', 'PMJAY'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'button[type="submit"], button:has-text("Submit")',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'Ayushman PMJAY e-KYC Consent',
+      selfDocBodyTemplate:
+        'I {{customerName}}, S/o W/o D/o {{fatherName}}, R/o {{address}} hereby provide consent for Ayushman Bharat PMJAY card verification.',
+      fieldMappings: [
+        {
+          id: 'ayu-1',
+          portalLabel: 'Beneficiary Name / लाभार्थी नाम',
+          portalSelector: 'input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'ayu-2',
+          portalLabel: 'Mobile Number / मोबाइल',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'ayu-3',
+          portalLabel: 'Aadhaar / Family ID (राशन / आधार)',
+          portalSelector: 'input[name*="aadhaar" i], input[name*="family" i], input[id*="search" i]',
+          sourceType: 'service_field',
+          sourceKey: 'aadhaar_number',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'ayu-4',
+          portalLabel: 'District (जिला)',
+          portalSelector: 'select[name*="district" i], input[name*="district" i]',
+          sourceType: 'service_field',
+          sourceKey: 'district',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'ayu-5',
+          portalLabel: 'PIN Code (पिन कोड)',
+          portalSelector: 'input[name*="pin" i]',
+          sourceType: 'service_field',
+          sourceKey: 'pincode',
+          language: 'en',
+          fieldType: 'number',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-pm-kisan',
+      presetKey: 'pm_kisan_central',
+      version: ver,
+      name: 'PM-KISAN — New Farmer Registration / e-KYC',
+      nameHi: 'पीएम किसान सम्मान निधि — नया किसान पंजीकरण',
+      category: 'Central Schemes (केंद्रीय योजना)',
+      portalType: 'govt_central',
+      authMode: 'direct_form',
+      portalUrl: 'https://pmkisan.gov.in/RegistrationFormupdated.aspx',
+      loginUrl: 'https://pmkisan.gov.in/RegistrationFormupdated.aspx',
+      loginGatewaySelector: 'a:has-text("New Farmer Registration"), a[href*="Registration" i]',
+      loginGatewayKeywords: ['New Farmer Registration', 'CSC Login', 'Farmer Corner'],
+      usernameSelector: 'input[id*="Aadhar" i], input[name*="Aadhaar" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="Captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'input[type="submit"], button[type="submit"]',
+      otpPromptKeywords: ['otp', 'get otp'],
+      serviceSelectKeywords: ['New Farmer Registration'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[id*="Submit" i]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'PM-KISAN Farmer Self Declaration',
+      selfDocBodyTemplate:
+        'I {{customerName}} S/o {{fatherName}}, Resident of {{address}}, declare that I own cultivable agricultural land and am eligible under PM-KISAN.',
+      fieldMappings: [
+        {
+          id: 'pmk-1',
+          portalLabel: 'Farmer Name / किसान नाम',
+          portalSelector: 'input[id*="Farmer" i], input[name*="Farmer" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pmk-2',
+          portalLabel: 'Father / Husband Name',
+          portalSelector: 'input[id*="Father" i], input[name*="Father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pmk-3',
+          portalLabel: 'Aadhaar Number (आधार)',
+          portalSelector: 'input[id*="Aadhar" i], input[name*="Aadhar" i]',
+          sourceType: 'service_field',
+          sourceKey: 'aadhaar_number',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'pmk-4',
+          portalLabel: 'Mobile Number (मोबाइल)',
+          portalSelector: 'input[id*="Mobile" i], input[name*="Mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'pmk-5',
+          portalLabel: 'Khata / Khasra No (खतौनी नं.)',
+          portalSelector: 'input[id*="Khata" i], input[name*="Khasra" i]',
+          sourceType: 'service_field',
+          sourceKey: 'khasra_number',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pmk-6',
+          portalLabel: 'Address / Village (पता / ग्राम)',
+          portalSelector: 'input[id*="Address" i], textarea[id*="Address" i], input[id*="Village" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'en',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-eshram',
+      presetKey: 'eshram_uan',
+      version: ver,
+      name: 'e-Shram Card Registration (ई-श्रम कार्ड)',
+      nameHi: 'ई-श्रम कार्ड पंजीकरण (Unorganised Worker UAN)',
+      category: 'Central Schemes (केंद्रीय योजना)',
+      portalType: 'govt_central',
+      authMode: 'otp_only',
+      portalUrl: 'https://register.eshram.gov.in/',
+      loginUrl: 'https://register.eshram.gov.in/',
+      loginGatewaySelector: 'a:has-text("Register on eShram"), a[href*="register" i]',
+      loginGatewayKeywords: ['Register on eShram', 'Self Registration', 'Login'],
+      usernameSelector: 'input[id*="mobile" i], input[name*="mobile" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button:has-text("Send OTP"), button[type="submit"]',
+      otpPromptKeywords: ['enter otp', 'aadhaar otp'],
+      serviceSelectKeywords: ['Register', 'Self Registration'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'button[type="submit"], button:has-text("Save & Continue")',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'e-Shram Worker Self Declaration',
+      selfDocBodyTemplate:
+        'I {{customerName}}, S/o {{fatherName}}, R/o {{address}}, declare that I am an unorganised sector worker.',
+      fieldMappings: [
+        {
+          id: 'esh-1',
+          portalLabel: 'Worker Name / श्रमिक का नाम',
+          portalSelector: 'input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'esh-2',
+          portalLabel: 'Father / Husband Name',
+          portalSelector: 'input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'esh-3',
+          portalLabel: 'Mobile Number (Aadhaar Linked)',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'esh-4',
+          portalLabel: 'Bank Account No',
+          portalSelector: 'input[name*="account" i]',
+          sourceType: 'service_field',
+          sourceKey: 'bank_account',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'esh-5',
+          portalLabel: 'IFSC Code',
+          portalSelector: 'input[name*="ifsc" i]',
+          sourceType: 'service_field',
+          sourceKey: 'ifsc_code',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'esh-6',
+          portalLabel: 'Occupation / Work (व्यवसाय)',
+          portalSelector: 'input[name*="occupation" i], input[id*="occupation" i]',
+          sourceType: 'service_field',
+          sourceKey: 'occupation',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'esh-7',
+          portalLabel: 'Current Address / पता',
+          portalSelector: 'textarea[name*="addr" i], input[name*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'en',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-pan-nsdl',
+      presetKey: 'pan_nsdl_protean',
+      version: ver,
+      name: 'PAN Card — New / Correction (Protean / NSDL)',
+      nameHi: 'पैन कार्ड — नया / सुधार आवेदन (Form 49A)',
+      category: 'Banking & Tax (पैन / टैक्स)',
+      portalType: 'banking_tax',
+      authMode: 'direct_form',
+      portalUrl: 'https://www.onlineservices.nsdl.com/paam/endUserRegisterContact.html',
+      loginUrl: 'https://www.onlineservices.nsdl.com/paam/endUserRegisterContact.html',
+      loginGatewaySelector: 'a:has-text("Apply Online"), button:has-text("Continue")',
+      loginGatewayKeywords: ['Apply Online', 'Registered User', 'Continue'],
+      usernameSelector: 'input[name*="email" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['token', 'otp'],
+      serviceSelectKeywords: ['New PAN', '49A'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'PAN Form 49A Declaration (Annexure)',
+      selfDocBodyTemplate:
+        'I {{customerName}}, S/o D/o W/o {{fatherName}}, DOB {{dob}}, resident of {{address}}, declare that the details given for PAN Application Form 49A are true.',
+      fieldMappings: [
+        {
+          id: 'pan-1',
+          portalLabel: 'First / Given Name',
+          portalSelector: 'input[name*="firstName" i], input[id*="first" i]',
+          sourceType: 'service_field',
+          sourceKey: 'first_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pan-2',
+          portalLabel: 'Last Name / Surname',
+          portalSelector: 'input[name*="lastName" i], input[id*="last" i], input[name*="surname" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pan-3',
+          portalLabel: 'Date of Birth (DD/MM/YYYY)',
+          portalSelector: 'input[name*="dob" i], input[id*="dob" i]',
+          sourceType: 'service_field',
+          sourceKey: 'dob',
+          language: 'en',
+          fieldType: 'date',
+        },
+        {
+          id: 'pan-4',
+          portalLabel: 'Email ID (ईमेल)',
+          portalSelector: 'input[name*="email" i], input[id*="email" i]',
+          sourceType: 'service_field',
+          sourceKey: 'email',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'pan-5',
+          portalLabel: 'Mobile Number',
+          portalSelector: 'input[name*="mobile" i], input[id*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'pan-6',
+          portalLabel: 'Father Name (पिता का नाम)',
+          portalSelector: 'input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-sarathi-dl',
+      presetKey: 'parivahan_sarathi_dl',
+      version: ver,
+      name: 'Parivahan Sarathi — Learner / Driving Licence',
+      nameHi: 'परिवहन सारथी — लर्निंग व ड्राइविंग लाइसेंस',
+      category: 'Transport & Identity (परिवहन / पहचान)',
+      portalType: 'transport_id',
+      authMode: 'otp_only',
+      portalUrl: 'https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do',
+      loginUrl: 'https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do',
+      loginGatewaySelector: 'a:has-text("Apply for Learner"), a:has-text("Apply for Driving")',
+      loginGatewayKeywords: ['Apply for Learner Licence', 'Apply for Driving Licence', 'Select State'],
+      usernameSelector: 'input[name*="mobile" i], input[id*="mobile" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'input[type="submit"], button[type="submit"]',
+      otpPromptKeywords: ['otp', 'generate otp'],
+      serviceSelectKeywords: ['Apply for Learner Licence', 'Apply for Driving Licence'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'Form 1 — Physical Fitness Self Declaration (Sarathi)',
+      selfDocBodyTemplate:
+        'I {{customerName}}, S/o W/o D/o {{fatherName}}, DOB {{dob}}, R/o {{address}}, declare my physical fitness for Driving Licence under Motor Vehicles Act.',
+      fieldMappings: [
+        {
+          id: 'dl-1',
+          portalLabel: 'Applicant Full Name',
+          portalSelector: 'input[name*="fname" i], input[id*="applicantName" i], input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'dl-2',
+          portalLabel: 'Father / Guardian Name',
+          portalSelector: 'input[name*="swdfname" i], input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'dl-3',
+          portalLabel: 'Date of Birth',
+          portalSelector: 'input[name*="dob" i], input[id*="dob" i]',
+          sourceType: 'service_field',
+          sourceKey: 'dob',
+          language: 'en',
+          fieldType: 'date',
+        },
+        {
+          id: 'dl-4',
+          portalLabel: 'Blood Group',
+          portalSelector: 'select[name*="blood" i], input[name*="blood" i]',
+          sourceType: 'service_field',
+          sourceKey: 'blood_group',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'dl-5',
+          portalLabel: 'Mobile Number',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'dl-6',
+          portalLabel: 'Present Address',
+          portalSelector: 'textarea[name*="pres" i], textarea[name*="addr" i], input[name*="vill" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'en',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-crs-birth-death',
+      presetKey: 'crs_birth_death',
+      version: ver,
+      name: 'CRS Civil Registration — Birth / Death Form',
+      nameHi: 'जन्म / मृत्यु प्रमाण पत्र (CRS Portal)',
+      category: 'e-District / CSC',
+      portalType: 'govt_csc',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://dc.crsorgi.gov.in/crs/',
+      loginUrl: 'https://dc.crsorgi.gov.in/crs/',
+      loginGatewaySelector: 'a:has-text("General Public"), a:has-text("Login"), button:has-text("Login")',
+      loginGatewayKeywords: ['General Public', 'Registrar Login', 'Sign In', 'Login'],
+      usernameSelector: 'input[name*="user" i], input[id*="login" i], input[name*="email" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['otp'],
+      serviceSelectKeywords: ['Birth', 'Death', 'Add Birth', 'जन्म'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'button[type="submit"], input[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'जन्म / मृत्यु पंजीकरण स्वप्रमाणित शपथ पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} पुत्र/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि जन्म/मृत्यु पंजीकरण हेतु प्रस्तुत विवरण एवं तिथि {{dob}} पूर्णतः सत्य है।',
+      fieldMappings: [
+        {
+          id: 'crs-1',
+          portalLabel: 'Child / Person Name (नाम)',
+          portalSelector: 'input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'crs-2',
+          portalLabel: 'Father Name (पिता का नाम)',
+          portalSelector: 'input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'crs-3',
+          portalLabel: 'Mother Name (माता का नाम)',
+          portalSelector: 'input[name*="mother" i]',
+          sourceType: 'service_field',
+          sourceKey: 'mother_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'crs-4',
+          portalLabel: 'Date of Birth / Event Date',
+          portalSelector: 'input[name*="dob" i], input[name*="date" i]',
+          sourceType: 'service_field',
+          sourceKey: 'dob',
+          language: 'en',
+          fieldType: 'date',
+        },
+        {
+          id: 'crs-5',
+          portalLabel: 'Hospital / Place of Event',
+          portalSelector: 'input[name*="place" i], input[name*="hospital" i]',
+          sourceType: 'service_field',
+          sourceKey: 'birthPlace',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'crs-6',
+          portalLabel: 'Address / पता',
+          portalSelector: 'textarea[name*="addr" i], input[name*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-scholarship-up',
+      presetKey: 'scholarship_up_nsp',
+      version: ver,
+      name: 'UP / NSP Scholarship — Student Form',
+      nameHi: 'छात्रवृत्ति आवेदन (UP Scholarship / NSP)',
+      category: 'Education & Jobs (शिक्षा / भर्ती)',
+      portalType: 'education_job',
+      authMode: 'login_captcha_otp',
+      portalUrl: 'https://scholarship.up.gov.in/',
+      loginUrl: 'https://scholarship.up.gov.in/',
+      loginGatewaySelector: 'a:has-text("Student"), a:has-text("Fresh Login"), a:has-text("Renewal Login")',
+      loginGatewayKeywords: ['Student', 'Fresh Login', 'Renewal Login', 'Login'],
+      usernameSelector: 'input[name*="reg" i], input[id*="txtReg" i], input[name*="user" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[id*="captcha" i], img[src*="Captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'input[type="submit"], button[type="submit"]',
+      otpPromptKeywords: ['otp'],
+      serviceSelectKeywords: ['Scholarship', 'Student', 'Postmatric', 'Prematric'],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'input[type="submit"], button[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'छात्रवृत्ति स्वप्रमाणित घोषणा पत्र',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} (संस्थान: {{instituteName}}), पिता {{fatherName}}, निवासी {{address}} यह प्रमाणित करता/करती हूँ कि मेरे परिवार की वार्षिक आय ₹{{incomeAmount}} है।',
+      fieldMappings: [
+        {
+          id: 'sch-1',
+          portalLabel: 'Student Name / छात्र का नाम',
+          portalSelector: 'input[name*="name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'sch-2',
+          portalLabel: 'Father Name (पिता का नाम)',
+          portalSelector: 'input[name*="father" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'sch-3',
+          portalLabel: 'School / College Name',
+          portalSelector: 'input[name*="school" i], input[name*="inst" i], select[name*="inst" i]',
+          sourceType: 'service_field',
+          sourceKey: 'instituteName',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'sch-4',
+          portalLabel: 'Enrollment / Roll Number',
+          portalSelector: 'input[name*="roll" i], input[name*="enroll" i]',
+          sourceType: 'service_field',
+          sourceKey: 'roll_number',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'sch-5',
+          portalLabel: 'Annual Income (वार्षिक आय)',
+          portalSelector: 'input[name*="income" i]',
+          sourceType: 'service_field',
+          sourceKey: 'annual_income',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'sch-6',
+          portalLabel: 'Bank Account No',
+          portalSelector: 'input[name*="account" i]',
+          sourceType: 'service_field',
+          sourceKey: 'bank_account',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'sch-7',
+          portalLabel: 'IFSC Code',
+          portalSelector: 'input[name*="ifsc" i]',
+          sourceType: 'service_field',
+          sourceKey: 'ifsc_code',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'sch-8',
+          portalLabel: 'Mobile Number',
+          portalSelector: 'input[name*="mobile" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'auto-universal-direct',
+      presetKey: 'universal_direct_form',
+      version: ver,
+      name: 'Universal Direct Form (Any Website — Auto Smart Match)',
+      nameHi: 'यूनिवर्सल डायरेक्ट फॉर्म (कोई भी वेबसाइट खुद भरें)',
+      category: 'Universal / Custom',
+      portalType: 'custom',
+      authMode: 'direct_form',
+      portalUrl: 'https://www.google.com',
+      loginUrl: 'https://www.google.com',
+      loginGatewaySelector: 'a[href*="login" i], button:has-text("Login"), button:has-text("Sign In")',
+      loginGatewayKeywords: ['Login', 'Sign In', 'लॉगिन', 'Candidate Login'],
+      usernameSelector: 'input[name*="user" i]',
+      passwordSelector: 'input[type="password"]',
+      captchaSelector: 'img[src*="captcha" i], img[id*="captcha" i]',
+      autoSolveCaptcha: true,
+      loginSubmitSelector: 'button[type="submit"], input[type="submit"]',
+      otpPromptKeywords: ['otp'],
+      serviceSelectKeywords: [],
+      selfDeclarationUploadSelector: 'input[type="file"]',
+      submitButtonSelector: 'button[type="submit"], input[type="submit"]',
+      portalUsername: '',
+      portalPassword: '',
+      portalPasswordConfigured: false,
+      selfDocTitle: 'स्वप्रमाणित घोषणा पत्र / Self Declaration',
+      selfDocBodyTemplate:
+        'मैं {{customerName}} पुत्र/पुत्री/पत्नी {{fatherName}}, निवासी {{address}} यह घोषणा करता/करती हूँ कि फॉर्म में दी गई सभी जानकारी मेरी जानकारी के अनुसार सत्य है।',
+      fieldMappings: [
+        {
+          id: 'uni-1',
+          portalLabel: 'Full Name / पूरा नाम',
+          portalSelector: 'input[name*="name" i], input[id*="name" i], input[placeholder*="Name" i]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerName',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'uni-2',
+          portalLabel: 'Father / Guardian Name',
+          portalSelector: 'input[name*="father" i], input[id*="father" i], input[name*="guardian" i]',
+          sourceType: 'service_field',
+          sourceKey: 'father_name',
+          language: 'both',
+          fieldType: 'text',
+        },
+        {
+          id: 'uni-3',
+          portalLabel: 'Mobile Number',
+          portalSelector: 'input[name*="mobile" i], input[name*="phone" i], input[type="tel"]',
+          sourceType: 'customer_profile',
+          sourceKey: 'customerPhone',
+          language: 'en',
+          fieldType: 'number',
+        },
+        {
+          id: 'uni-4',
+          portalLabel: 'Email Address',
+          portalSelector: 'input[type="email"], input[name*="email" i]',
+          sourceType: 'service_field',
+          sourceKey: 'email',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'uni-5',
+          portalLabel: 'Date of Birth',
+          portalSelector: 'input[type="date"], input[name*="dob" i], input[name*="birth" i]',
+          sourceType: 'service_field',
+          sourceKey: 'dob',
+          language: 'en',
+          fieldType: 'date',
+        },
+        {
+          id: 'uni-6',
+          portalLabel: 'Aadhaar / ID Number',
+          portalSelector: 'input[name*="aadhar" i], input[name*="aadhaar" i], input[name*="id_no" i]',
+          sourceType: 'service_field',
+          sourceKey: 'aadhaar_number',
+          language: 'en',
+          fieldType: 'text',
+        },
+        {
+          id: 'uni-7',
+          portalLabel: 'Full Address / पता',
+          portalSelector: 'textarea[name*="addr" i], input[name*="addr" i]',
+          sourceType: 'service_field',
+          sourceKey: 'address',
+          language: 'both',
+          fieldType: 'textarea',
+        },
+        {
+          id: 'uni-8',
+          portalLabel: 'PIN Code',
+          portalSelector: 'input[name*="pin" i], input[name*="zip" i]',
+          sourceType: 'service_field',
+          sourceKey: 'pincode',
+          language: 'en',
+          fieldType: 'number',
+        },
+      ],
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
 function createDefaultFormAutomationTemplates(): FormAutomationTemplate[] {
   return buildBuiltinFormAutomationPresets();
 }
@@ -3995,6 +5497,7 @@ const upload = multer({
 });
 
 async function startServer() {
+  await initMysqlAtStartupNode();
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '6mb' }));
@@ -4074,11 +5577,11 @@ async function startServer() {
         .filter((a) => a.active && (a.scope === 'global' || a.shopId === shop.id))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
       services: store.services
-        .filter((sv) => sv.active && sv.shopId === shop.id)
+        .filter((sv) => sv.active && !sv.unlisted && sv.shopId === shop.id)
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
         .map((sv) => maskServiceForPublic(sv)),
       posts: store.posts
-        .filter((p) => p.published && (p.scope === 'global' || p.shopId === shop.id))
+        .filter((p) => p.published && !p.unlisted && (p.scope === 'global' || p.shopId === shop.id))
         .sort((a, b) => {
           if (Boolean(b.featured) !== Boolean(a.featured)) return b.featured ? 1 : -1;
           return (b.createdAt || '').localeCompare(a.createdAt || '');
@@ -7290,6 +8793,7 @@ async function startServer() {
     const pcName = String(req.query.pcName || req.headers['x-pc-name'] || '').trim().slice(0, 80);
     const now = new Date().toISOString();
     const wasOnline = isShopPcAgentOnline(shop);
+    const prevSeenTs = shop.agentLastSeenAt ? Date.parse(shop.agentLastSeenAt) : NaN;
     shop.agentLastSeenAt = now;
     if (pcName) shop.agentDeviceName = pcName;
 
@@ -7304,7 +8808,7 @@ async function startServer() {
         pj.dispatchMessage = `Shop PC (${shop.agentDeviceName || 'PC'}) connected — picking up job...`;
       }
     }
-    if (!wasOnline || pendingJobs.length > 0) {
+    if (!wasOnline || pendingJobs.length > 0 || !Number.isFinite(prevSeenTs) || Date.now() - prevSeenTs >= 8000) {
       saveStore(store);
     }
     const recentPaidJobs = store.jobs
@@ -7555,6 +9059,11 @@ async function startServer() {
     if (!shop || shop.id !== store.shops[0]?.id) {
       res.status(403).json({ error: 'Form automation agent access is restricted to the Main Admin primary PC only.' });
       return;
+    }
+    const prevSeenTs = shop.agentLastSeenAt ? Date.parse(shop.agentLastSeenAt) : NaN;
+    shop.agentLastSeenAt = new Date().toISOString();
+    if (!Number.isFinite(prevSeenTs) || Date.now() - prevSeenTs >= 8000) {
+      saveStore(store);
     }
     const activeRuns = store.formAutomationRuns
       .filter((r) => !['submitted', 'cancelled', 'error', 'idle'].includes(r.status))
@@ -7878,6 +9387,7 @@ async function startServer() {
         ? { options: f.options.map((o: unknown) => String(o || '').trim().slice(0, 80)).filter(Boolean).slice(0, 60) }
         : {}),
       suggestedSourceKey: String(f?.suggestedSourceKey || 'custom_field').slice(0, 60),
+      ...(f?.waitsForLoad ? { waitsForLoad: true } : {}),
     }));
     latestAutomationInspectResult = {
       requestId: reqId,
@@ -7885,15 +9395,30 @@ async function startServer() {
       pageUrl: String(req.body?.pageUrl || '').slice(0, 300),
       scannedAt: new Date().toISOString(),
       fields: fields.filter((f) => Boolean(f.selector)),
-      detectedGatewaySelector: String(req.body?.detectedGatewaySelector || '').slice(0, 160) || undefined,
-      detectedGatewayLabel: String(req.body?.detectedGatewayLabel || '').slice(0, 90) || undefined,
-      detectedLoginPage: Boolean(req.body?.detectedLoginPage),
-      detectedCaptchaSelector: String(req.body?.detectedCaptchaSelector || '').slice(0, 160) || undefined,
-      detectedSubmitSelector: String(req.body?.detectedSubmitSelector || '').slice(0, 160) || undefined,
-      detectedFileSelectors: Array.isArray(req.body?.detectedFileSelectors)
-        ? req.body.detectedFileSelectors.map((s: unknown) => String(s).slice(0, 160)).slice(0, 10)
-        : [],
-      aiSummary: String(req.body?.aiSummary || '').slice(0, 240) || undefined,
+      ...(typeof req.body?.detectedGatewaySelector === 'string' && req.body.detectedGatewaySelector.trim()
+        ? { detectedGatewaySelector: req.body.detectedGatewaySelector.trim().slice(0, 180) }
+        : {}),
+      ...(typeof req.body?.detectedGatewayLabel === 'string' && req.body.detectedGatewayLabel.trim()
+        ? { detectedGatewayLabel: req.body.detectedGatewayLabel.trim().slice(0, 80) }
+        : {}),
+      ...(typeof req.body?.detectedLoginPage === 'boolean' ? { detectedLoginPage: req.body.detectedLoginPage } : {}),
+      ...(typeof req.body?.detectedCaptchaSelector === 'string' && req.body.detectedCaptchaSelector.trim()
+        ? { detectedCaptchaSelector: req.body.detectedCaptchaSelector.trim().slice(0, 160) }
+        : {}),
+      ...(typeof req.body?.detectedSubmitSelector === 'string' && req.body.detectedSubmitSelector.trim()
+        ? { detectedSubmitSelector: req.body.detectedSubmitSelector.trim().slice(0, 160) }
+        : {}),
+      ...(Array.isArray(req.body?.detectedFileSelectors) && req.body.detectedFileSelectors.length > 0
+        ? {
+            detectedFileSelectors: req.body.detectedFileSelectors
+              .map((s: unknown) => String(s || '').trim().slice(0, 160))
+              .filter(Boolean)
+              .slice(0, 10),
+          }
+        : {}),
+      ...(typeof req.body?.aiSummary === 'string' && req.body.aiSummary.trim()
+        ? { aiSummary: req.body.aiSummary.trim().slice(0, 240) }
+        : {}),
     };
     pendingAutomationInspectRequest = null;
     res.json({ ok: true, count: latestAutomationInspectResult.fields.length });
@@ -7920,7 +9445,9 @@ async function startServer() {
       'selecting_service',
       'playing_learned_steps',
       'filling_fields',
+      'waiting_load',
       'staging_documents',
+      'verifying_fields',
       'awaiting_admin_submit_permission',
       'submitted',
       'error',
@@ -7944,6 +9471,33 @@ async function startServer() {
     }
     if (typeof req.body?.stagingFolderPath === 'string' && req.body.stagingFolderPath.trim()) {
       run.stagingFolderPath = req.body.stagingFolderPath.trim().slice(0, 220);
+    }
+    if (req.body?.verificationReport && typeof req.body.verificationReport === 'object') {
+      const vr = req.body.verificationReport as Record<string, unknown>;
+      const rawFields = Array.isArray(vr.fields) ? vr.fields.slice(0, 60) : [];
+      const sanitizedFields = rawFields
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .map((f) => ({
+          label: String(f.label || 'Field').trim().slice(0, 100),
+          sourceKey: String(f.sourceKey || '').trim().slice(0, 60),
+          expected: String(f.expected ?? '').slice(0, 240),
+          actual: String(f.actual ?? '').slice(0, 240),
+          matched: Boolean(f.matched),
+          status: (
+            f.status === 'matched' || f.status === 'mismatch' || f.status === 'missing'
+              ? f.status
+              : 'skipped'
+          ) as 'matched' | 'mismatch' | 'missing' | 'skipped',
+        }));
+      run.verificationReport = {
+        verifiedAt: typeof vr.verifiedAt === 'string' ? vr.verifiedAt.slice(0, 40) : new Date().toISOString(),
+        totalChecked: Math.max(0, Number(vr.totalChecked || sanitizedFields.length) || 0),
+        matchedCount: Math.max(0, Number(vr.matchedCount || 0) || 0),
+        mismatchCount: Math.max(0, Number(vr.mismatchCount || 0) || 0),
+        missingCount: Math.max(0, Number(vr.missingCount || 0) || 0),
+        allVerified: Boolean(vr.allVerified),
+        fields: sanitizedFields,
+      };
     }
     const logMsg = String(req.body?.logMessage || '').trim().slice(0, 240);
     const logLevelRaw = String(req.body?.logLevel || 'info');
@@ -8137,6 +9691,7 @@ async function startServer() {
         totalPagesPrinted: totalPages,
       },
       settings: maskSettingsForAdmin(activeShop.settings),
+      mainWebsiteName: store.platformIntegrations.extras.system.websiteBrandName || 'PrintFlow',
     });
   });
 
@@ -9458,7 +11013,7 @@ async function startServer() {
 
   app.put('/api/admin/settings', requireAdmin, (req, res) => {
     const session = getAdminSession(req);
-    const body = req.body as Partial<BusinessSettings> & { shopId?: string };
+    const body = req.body as Partial<BusinessSettings> & { shopId?: string; mainWebsiteName?: string };
     const effectiveScope = resolveAuthorizedShopScope(session, body.shopId, res);
     if (!effectiveScope) return;
     const shop = resolveShop(effectiveScope === 'all' ? '' : effectiveScope);
@@ -9730,9 +11285,25 @@ async function startServer() {
     }
 
     shop.settings = updated;
+    if (isSuper && typeof body.mainWebsiteName === 'string') {
+      const nextBrand = body.mainWebsiteName.trim().slice(0, 80) || 'PrintFlow';
+      store.platformIntegrations = mergePlatformIntegrations(
+        {
+          extras: {
+            ...store.platformIntegrations.extras,
+            system: {
+              ...store.platformIntegrations.extras.system,
+              websiteBrandName: nextBrand,
+            },
+          },
+        },
+        store.platformIntegrations
+      );
+    }
     saveStore(store);
-    broadcastEvent('settings_updated', { shopId: shop.id, shopName: updated.shopName });
-    res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop) });
+    const activeBrand = store.platformIntegrations.extras.system.websiteBrandName || 'PrintFlow';
+    broadcastEvent('settings_updated', { shopId: shop.id, shopName: updated.shopName, mainWebsiteName: activeBrand });
+    res.json({ settings: maskSettingsForAdmin(updated), shop: maskShopForAdmin(shop), mainWebsiteName: activeBrand });
   });
 
   // Admin-Only: Detect Ready & Active Printers Only by Default (Server OS + Admin PC + Live Windows Agent)
@@ -10277,6 +11848,242 @@ async function startServer() {
     res.send(JSON.stringify(snapshot, null, 2));
   });
 
+  // Persistent Database Configuration (MySQL + Local JSON) & Backup Restore (Main Admin Only)
+  app.get('/api/admin/database/config', requireSuperAdmin, (_req, res) => {
+    res.json({
+      activeDriver: mysqlPool ? 'mysql' : 'json',
+      configuredDriver: activeDbConfig.driver,
+      source: activeDbConfig.source,
+      mysqlExtensionAvailable: true,
+      sqliteExtensionAvailable: false,
+      parentPersistentSupported: activeDbConfig.parentPersistentSupported,
+      host: activeDbConfig.host || '127.0.0.1',
+      port: activeDbConfig.port || 3306,
+      database: activeDbConfig.database || '',
+      username: activeDbConfig.username || '',
+      passwordConfigured: Boolean(activeDbConfig.password),
+      password: activeDbConfig.password ? SECRET_MASK : '',
+      lastError: mysqlLastError,
+      counts: {
+        shops: store.shops.length,
+        services: store.services.length,
+        serviceRequests: store.serviceRequests.length,
+        posts: store.posts.length,
+        jobs: store.jobs.length,
+      },
+    });
+  });
+
+  app.post('/api/admin/database/test', requireSuperAdmin, async (req, res) => {
+    const host = String(req.body?.host || '127.0.0.1').trim().slice(0, 120) || '127.0.0.1';
+    const port = Math.max(1, Math.min(65535, Number(req.body?.port || 3306) || 3306));
+    const database = String(req.body?.database || '').trim().slice(0, 80);
+    const username = String(req.body?.username || '').trim().slice(0, 80);
+    const rawPass = req.body?.password !== undefined ? String(req.body.password) : '';
+    const password = rawPass === SECRET_MASK ? activeDbConfig.password : rawPass;
+
+    if (!database || !username) {
+      res.status(400).json({ ok: false, error: 'Database name and username are required.' });
+      return;
+    }
+
+    const t0 = Date.now();
+    let testPool: mysql.Pool | null = null;
+    try {
+      testPool = await createMysqlPoolNode({ host, port, database, username, password });
+      const [rows] = await testPool.execute<mysql.RowDataPacket[]>(
+        'SELECT state_json, updated_at FROM printflow_state WHERE state_key = ? LIMIT 1',
+        ['main']
+      );
+      let hasExistingData = false;
+      let existingUpdatedAt: string | null = null;
+      let existingCounts = { shops: 0, services: 0, serviceRequests: 0, posts: 0, jobs: 0 };
+      const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : '';
+      if (rawJson) {
+        existingUpdatedAt = rows[0]?.updated_at ? String(rows[0].updated_at) : null;
+        const dec = JSON.parse(rawJson) as Partial<StoreSchema>;
+        if (dec && typeof dec === 'object') {
+          hasExistingData = true;
+          existingCounts = {
+            shops: Array.isArray(dec.shops) ? dec.shops.length : 0,
+            services: Array.isArray(dec.services) ? dec.services.length : 0,
+            serviceRequests: Array.isArray(dec.serviceRequests) ? dec.serviceRequests.length : 0,
+            posts: Array.isArray(dec.posts) ? dec.posts.length : 0,
+            jobs: Array.isArray(dec.jobs) ? dec.jobs.length : 0,
+          };
+        }
+      }
+      res.json({
+        ok: true,
+        latencyMs: Date.now() - t0,
+        hasExistingData,
+        existingUpdatedAt,
+        existingCounts,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: `MySQL connection failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      });
+    } finally {
+      if (testPool) {
+        await testPool.end().catch(() => {});
+      }
+    }
+  });
+
+  app.put('/api/admin/database/config', requireSuperAdmin, async (req, res) => {
+    const driver = String(req.body?.driver || 'local').trim().toLowerCase();
+    const syncMode = String(req.body?.syncMode || 'auto').trim().toLowerCase();
+
+    if (driver === 'local' || driver === 'sqlite') {
+      if (mysqlPool) {
+        const oldPool = mysqlPool;
+        mysqlPool = null;
+        await oldPool.end().catch(() => {});
+      }
+      mysqlLastError = '';
+      const savedFiles = saveDatabaseConfigFilesNode({
+        driver: 'local',
+        host: activeDbConfig.host,
+        port: activeDbConfig.port,
+        database: activeDbConfig.database,
+        username: activeDbConfig.username,
+        password: activeDbConfig.password,
+      });
+      activeDbConfig = loadDatabaseConfigNode();
+      saveStore(store);
+      res.json({
+        ok: true,
+        activeDriver: 'json',
+        configuredDriver: 'local',
+        savedFiles,
+        message: 'Switched storage back to local JSON and saved current data.',
+      });
+      return;
+    }
+
+    const host = String(req.body?.host || '127.0.0.1').trim().slice(0, 120) || '127.0.0.1';
+    const port = Math.max(1, Math.min(65535, Number(req.body?.port || 3306) || 3306));
+    const database = String(req.body?.database || '').trim().slice(0, 80);
+    const username = String(req.body?.username || '').trim().slice(0, 80);
+    const rawPass = req.body?.password !== undefined ? String(req.body.password) : '';
+    const password = rawPass === SECRET_MASK ? activeDbConfig.password : rawPass;
+
+    if (!database || !username) {
+      res.status(400).json({ ok: false, error: 'MySQL database name and username are required.' });
+      return;
+    }
+
+    try {
+      const nextPool = await createMysqlPoolNode({ host, port, database, username, password });
+      const [rows] = await nextPool.execute<mysql.RowDataPacket[]>(
+        'SELECT state_json FROM printflow_state WHERE state_key = ? LIMIT 1',
+        ['main']
+      );
+      const rawJson = rows?.[0]?.state_json ? String(rows[0].state_json) : '';
+      let existingMysqlStore: StoreSchema | null = null;
+      if (rawJson) {
+        const dec = JSON.parse(rawJson) as Partial<StoreSchema> & { settings?: Partial<BusinessSettings> };
+        existingMysqlStore = normalizeParsedStore(dec);
+      }
+
+      if (mysqlPool) {
+        const oldPool = mysqlPool;
+        mysqlPool = null;
+        await oldPool.end().catch(() => {});
+      }
+      mysqlPool = nextPool;
+      mysqlLastError = '';
+
+      let actionTaken: 'connected_existing_mysql' | 'pushed_local_to_mysql' = 'pushed_local_to_mysql';
+      if (existingMysqlStore && syncMode !== 'push_local_to_mysql') {
+        Object.assign(store, existingMysqlStore);
+        actionTaken = 'connected_existing_mysql';
+      }
+      saveStore(store);
+      await mysqlSyncChain;
+
+      const savedFiles = saveDatabaseConfigFilesNode({
+        driver: 'mysql',
+        host,
+        port,
+        database,
+        username,
+        password,
+      });
+      activeDbConfig = loadDatabaseConfigNode();
+      broadcastEvent('settings_updated', { scope: 'database' });
+
+      res.json({
+        ok: true,
+        activeDriver: 'mysql',
+        configuredDriver: 'mysql',
+        actionTaken,
+        savedFiles,
+        counts: {
+          shops: store.shops.length,
+          services: store.services.length,
+          serviceRequests: store.serviceRequests.length,
+          posts: store.posts.length,
+          jobs: store.jobs.length,
+        },
+        message:
+          actionTaken === 'connected_existing_mysql'
+            ? 'Connected to existing MySQL database and loaded saved forms & submissions without overwriting.'
+            : 'Connected to MySQL and saved all forms, submissions, and settings to MySQL tables.',
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: `Failed to connect/save MySQL configuration: ${err instanceof Error ? err.message : 'Error'}`,
+      });
+    }
+  });
+
+  app.post('/api/admin/database/restore-backup', requireSuperAdmin, async (req, res) => {
+    const snap = (req.body?.backup && typeof req.body.backup === 'object' ? req.body.backup : req.body) as Partial<StoreSchema> | undefined;
+    if (!snap || typeof snap !== 'object' || (!Array.isArray(snap.services) && !Array.isArray(snap.shops) && !Array.isArray(snap.serviceRequests))) {
+      res.status(400).json({ error: 'Invalid PrintFlow backup JSON file.' });
+      return;
+    }
+    const restoredCounts: Record<string, number> = {};
+    if (Array.isArray(snap.services)) {
+      store.services = snap.services;
+      restoredCounts.services = store.services.length;
+    }
+    if (Array.isArray(snap.posts)) {
+      store.posts = snap.posts;
+      restoredCounts.posts = store.posts.length;
+    }
+    if (Array.isArray(snap.serviceRequests)) {
+      store.serviceRequests = snap.serviceRequests;
+      restoredCounts.serviceRequests = store.serviceRequests.length;
+    }
+    if (Array.isArray(snap.jobs)) {
+      store.jobs = snap.jobs.slice(0, 250);
+      restoredCounts.jobs = store.jobs.length;
+    }
+    if (Array.isArray(snap.announcements)) {
+      store.announcements = snap.announcements;
+      restoredCounts.announcements = store.announcements.length;
+    }
+    if (snap.loyaltyAccounts && typeof snap.loyaltyAccounts === 'object') {
+      store.loyaltyAccounts = snap.loyaltyAccounts;
+    }
+    if (snap.platformSettings && typeof snap.platformSettings === 'object') {
+      store.platformSettings = { ...store.platformSettings, ...snap.platformSettings };
+    }
+    saveStore(store);
+    await mysqlSyncChain;
+    broadcastEvent('settings_updated', { scope: 'backup_restored' });
+    res.json({
+      ok: true,
+      restored: restoredCounts,
+      message: 'Backup JSON restored and saved to active database.',
+    });
+  });
+
   // Zero-dependency PKZIP archive builder for one-click cPanel public_html deployment bundle
   const buildZipArchive = (entries: Array<{ name: string; data: Buffer }>): Buffer => {
     const crcTable = new Uint32Array(256);
@@ -10425,6 +12232,11 @@ async function startServer() {
           item.name === 'dev-dist' ||
           item.name === 'aistudio' ||
           item.name === '.gmp_cache' ||
+          item.name === 'data' ||
+          item.name === 'config' ||
+          item.name === 'tmp' ||
+          item.name.startsWith('.env') ||
+          item.name.startsWith('.printflow-db-config') ||
           skipNames.includes(item.name)
         ) {
           continue;
@@ -10462,13 +12274,15 @@ async function startServer() {
         '  RewriteEngine On',
         '  RewriteCond %{HTTP:Authorization} .',
         '  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+        '  RewriteCond %{HTTP:X-Agent-Key} .',
+        '  RewriteRule .* - [E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]',
         '  RewriteRule ^api/index\\.php$ - [L]',
         '  RewriteRule ^(config|storage|data|windows-client|android-client)/ - [F,L]',
-        '  RewriteRule ^(\\.env|\\.npmrc|store\\.json|printflow\\.sqlite) - [F,L]',
-        '  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
-        '  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+        '  RewriteRule ^(\\.env|\\.npmrc|\\.printflow-db-config|store\\.json|printflow\\.sqlite) - [F,L]',
+        '  RewriteRule ^api/?$ api/index.php?_route=/api/health [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization},E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]',
+        '  RewriteRule ^api/(.*)$ api/index.php?_route=/api/$1 [QSA,L,E=HTTP_AUTHORIZATION:%{HTTP:Authorization},E=HTTP_X_AGENT_KEY:%{HTTP:X-Agent-Key}]',
         '  RewriteRule ^ads\\.txt$ api/index.php?_route=/api/ads.txt [QSA,L]',
-        '  RewriteRule ^(?:admin|support)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]',
+        '  RewriteRule ^(?:admin|support|(?:f|p|form|post)/[^/]+|[^/]+)/(assets/.*|src/assets/.*|manifest\\.webmanifest|sw\\.js|registerSW\\.js|workbox-[^/]+\\.js|[^/]+\\.(?:png|svg|ico|webp|jpg))$ $1 [L]',
         '  RewriteRule ^admin/?$ index.html [L]',
         '  RewriteRule ^support/?$ index.html [L]',
         '  RewriteRule ^$ index.html [L]',
@@ -10848,6 +12662,53 @@ async function startServer() {
     return safeSvc;
   }
 
+  const RESERVED_SHARE_SLUGS = new Set([
+    'admin',
+    'support',
+    'api',
+    'uploads',
+    'assets',
+    'src',
+    'dist',
+    'p',
+    'f',
+    'form',
+    'post',
+    'kiosk',
+    'whatsapp',
+    'ads.txt',
+    'manifest.webmanifest',
+    'sw.js',
+    'favicon.ico',
+    'index.html',
+  ]);
+
+  function sanitizeShareSlug(raw: unknown): string | undefined {
+    const cleaned = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80);
+    if (!cleaned) return undefined;
+    return RESERVED_SHARE_SLUGS.has(cleaned) ? `${cleaned}-link` : cleaned;
+  }
+
+  function isShareSlugTaken(slug: string, excludeType: 'service' | 'post', excludeId?: string): boolean {
+    const target = slug.toLowerCase();
+    for (const sv of store.services) {
+      if (excludeType === 'service' && sv.id === excludeId) continue;
+      if (sv.slug && sv.slug.toLowerCase() === target) return true;
+    }
+    for (const p of store.posts) {
+      if (excludeType === 'post' && p.id === excludeId) continue;
+      if (p.slug && p.slug.toLowerCase() === target) return true;
+    }
+    return false;
+  }
+
   function sanitizeAdImageUrl(raw: unknown): string {
     const val = String(raw || '').trim();
     if (!val) return '';
@@ -11154,7 +13015,7 @@ async function startServer() {
     for (let i = 0; i < Math.min(40, rawFields.length); i++) {
       const f = rawFields[i] as Partial<ServiceFormField> | null;
       if (!f || typeof f !== 'object') continue;
-      const label = String(f.label || '').trim().slice(0, 100);
+      const label = String(f.label || '').trim().slice(0, 120);
       if (!label) continue;
       const type: ServiceFieldType = allowedTypes.includes(f.type as ServiceFieldType)
         ? (f.type as ServiceFieldType)
@@ -11168,22 +13029,22 @@ async function startServer() {
       const needsOptions = type === 'select' || type === 'radio' || type === 'checkbox';
       const options =
         needsOptions && Array.isArray(f.options)
-          ? f.options.map((o) => String(o).trim().slice(0, 80)).filter(Boolean).slice(0, 30)
+          ? f.options.map((o) => String(o).trim().slice(0, 100)).filter(Boolean).slice(0, 30)
           : undefined;
       out.push({
         id,
         label,
-        ...(typeof f.labelHi === 'string' && f.labelHi.trim() ? { labelHi: f.labelHi.trim().slice(0, 100) } : {}),
+        ...(typeof f.labelHi === 'string' && f.labelHi.trim() ? { labelHi: f.labelHi.trim().slice(0, 120) } : {}),
         type,
         required: type === 'section' ? false : Boolean(f.required),
         ...(typeof f.placeholder === 'string' && f.placeholder.trim()
-          ? { placeholder: f.placeholder.trim().slice(0, 100) }
+          ? { placeholder: f.placeholder.trim().slice(0, 140) }
           : {}),
         ...(typeof f.helpText === 'string' && f.helpText.trim()
-          ? { helpText: f.helpText.trim().slice(0, 160) }
+          ? { helpText: f.helpText.trim().slice(0, 220) }
           : {}),
         ...(typeof f.defaultValue === 'string' && f.defaultValue.trim()
-          ? { defaultValue: f.defaultValue.trim().slice(0, 100) }
+          ? { defaultValue: f.defaultValue.trim().slice(0, 120) }
           : {}),
         ...(options && options.length > 0 ? { options } : {}),
       });
@@ -11226,10 +13087,100 @@ async function startServer() {
   app.get('/api/services', (req, res) => {
     const shop = resolveShop(String(req.query.shop || ''));
     const services = store.services
-      .filter((sv) => sv.active && sv.shopId === shop.id)
+      .filter((sv) => sv.active && !sv.unlisted && sv.shopId === shop.id)
       .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
       .map((sv) => maskServiceForPublic(sv));
     res.json({ shopId: shop.id, shopName: shop.settings.shopName, services });
+  });
+
+  app.get('/api/public/share', (req, res) => {
+    const rawSlug = String(req.query.slug || '');
+    const slug = sanitizeShareSlug(rawSlug) || rawSlug.trim().toLowerCase();
+    const mode = String(req.query.type || 'auto').toLowerCase();
+    const preferredShop = resolveShop(String(req.query.shop || ''));
+    if (!slug) {
+      res.status(400).json({ found: false, error: 'Share slug is required.' });
+      return;
+    }
+
+    const activeServices = store.services.filter((sv) => sv.active);
+    const publishedPosts = store.posts.filter((p) => p.published);
+
+    const findService = (): DigitalServiceItem | undefined =>
+      activeServices.find((sv) => sv.slug?.toLowerCase() === slug && sv.shopId === preferredShop.id) ||
+      activeServices.find((sv) => sv.slug?.toLowerCase() === slug) ||
+      activeServices.find(
+        (sv) =>
+          sv.shopId === preferredShop.id &&
+          (sv.code.toLowerCase() === slug || sv.id.toLowerCase() === slug)
+      ) ||
+      activeServices.find((sv) => sv.code.toLowerCase() === slug || sv.id.toLowerCase() === slug);
+
+    const findPost = (): PortalPostItem | undefined =>
+      publishedPosts.find(
+        (p) => p.slug?.toLowerCase() === slug && (p.scope === 'global' || p.shopId === preferredShop.id)
+      ) ||
+      publishedPosts.find((p) => p.slug?.toLowerCase() === slug) ||
+      publishedPosts.find((p) => p.id.toLowerCase() === slug);
+
+    let matchedService: DigitalServiceItem | undefined;
+    let matchedPost: PortalPostItem | undefined;
+
+    if (mode === 'form') {
+      matchedService = findService();
+    } else if (mode === 'post') {
+      matchedPost = findPost();
+    } else {
+      // Exact explicit slug wins across forms and posts; then fallback to code/id
+      matchedService =
+        activeServices.find((sv) => sv.slug?.toLowerCase() === slug && sv.shopId === preferredShop.id) ||
+        activeServices.find((sv) => sv.slug?.toLowerCase() === slug);
+      if (!matchedService) {
+        matchedPost =
+          publishedPosts.find(
+            (p) => p.slug?.toLowerCase() === slug && (p.scope === 'global' || p.shopId === preferredShop.id)
+          ) || publishedPosts.find((p) => p.slug?.toLowerCase() === slug);
+      }
+      if (!matchedService && !matchedPost) {
+        matchedService = findService();
+      }
+      if (!matchedService && !matchedPost) {
+        matchedPost = findPost();
+      }
+    }
+
+    if (matchedService) {
+      const targetShop = resolveShop(matchedService.shopId);
+      res.json({
+        found: true,
+        type: 'form',
+        slug: matchedService.slug || matchedService.code.toLowerCase(),
+        shopId: targetShop.id,
+        shopSlug: targetShop.slug,
+        service: maskServiceForPublic(matchedService),
+      });
+      return;
+    }
+
+    if (matchedPost) {
+      const targetShop =
+        matchedPost.scope === 'global' ? preferredShop : resolveShop(matchedPost.shopId);
+      const linked = matchedPost.linkedServiceId
+        ? activeServices.find((sv) => sv.id === matchedPost!.linkedServiceId)
+        : undefined;
+      res.json({
+        found: true,
+        type: 'post',
+        slug: matchedPost.slug || matchedPost.id,
+        shopId: targetShop.id,
+        shopSlug: targetShop.slug,
+        post: matchedPost,
+        ...(linked ? { linkedService: maskServiceForPublic(linked) } : {}),
+      });
+      return;
+    }
+
+    res.status(404).json({ found: false, error: 'Shared form or post was not found.' });
   });
 
   app.get('/api/customer/service-requests', (req, res) => {
@@ -11773,23 +13724,106 @@ async function startServer() {
     });
   });
 
+  const extractDocxPlainTextFromBase64 = (b64: string): string => {
+    try {
+      const buf = Buffer.from(b64, 'base64');
+      let offset = 0;
+      const chunks: string[] = [];
+      while (offset + 30 <= buf.length) {
+        if (buf.readUInt32LE(offset) !== 0x04034b50) break;
+        const compression = buf.readUInt16LE(offset + 8);
+        const compressedSize = buf.readUInt32LE(offset + 18);
+        const nameLen = buf.readUInt16LE(offset + 26);
+        const extraLen = buf.readUInt16LE(offset + 28);
+        const nameStart = offset + 30;
+        const dataStart = nameStart + nameLen + extraLen;
+        if (dataStart + compressedSize > buf.length) break;
+        const entryName = buf.subarray(nameStart, nameStart + nameLen).toString('utf8');
+        const compressedData = buf.subarray(dataStart, dataStart + compressedSize);
+        if (/^word\/(document|header\d+|footer\d+)\.xml$/i.test(entryName)) {
+          const xmlBuf =
+            compression === 0
+              ? compressedData
+              : compression === 8
+              ? zlib.inflateRawSync(compressedData)
+              : Buffer.alloc(0);
+          if (xmlBuf.length > 0) {
+            const text = xmlBuf
+              .toString('utf8')
+              .replace(/<\/w:p>/gi, '\n')
+              .replace(/<w:tab\/>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/[ \t]+/g, ' ')
+              .replace(/\n{2,}/g, '\n')
+              .trim();
+            if (text) chunks.push(text);
+          }
+        }
+        offset = dataStart + compressedSize;
+      }
+      return chunks.join('\n').slice(0, 18000);
+    } catch {
+      return '';
+    }
+  };
+
   app.post('/api/admin/services/ai-generate-form', requireAdmin, async (req, res) => {
     const session = getAdminSession(req);
     if (!assertShopOwnerPermission(session, 'digitalServices', res)) return;
     const prompt = String(req.body?.prompt || '').trim().slice(0, 2000);
     const sourceUrl = String(req.body?.sourceUrl || '').trim().slice(0, 600);
     const postContent = String(req.body?.postContent || '').trim().slice(0, 6000);
+    const documentName = String(req.body?.documentName || '').trim().slice(0, 140);
+    const documentBase64 = String(req.body?.documentBase64 || '').trim().slice(0, 4_500_000);
+    let documentText = String(req.body?.documentText || '').trim().slice(0, 18000);
+    if (!documentText && documentBase64 && /\.docx?$/i.test(documentName)) {
+      documentText = extractDocxPlainTextFromBase64(documentBase64);
+    }
+
+    const rawImages = Array.isArray(req.body?.referenceImages) ? req.body.referenceImages : [];
+    const referenceImages = rawImages
+      .slice(0, 4)
+      .map((item: unknown) => {
+        const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+        const rawData = String(rec.data || '').trim().replace(/^data:image\/[^;]+;base64,/i, '');
+        const mime = /^image\/(png|jpeg|jpg|webp)$/i.test(String(rec.mimeType || ''))
+          ? String(rec.mimeType).toLowerCase() === 'image/jpg'
+            ? 'image/jpeg'
+            : String(rec.mimeType).toLowerCase()
+          : 'image/jpeg';
+        return rawData.length >= 40 ? { mimeType: mime, data: rawData.slice(0, 1_500_000) } : null;
+      })
+      .filter((x: { mimeType: string; data: string } | null): x is { mimeType: string; data: string } => Boolean(x));
+
     const language: PortalPostLanguage =
       req.body?.language === 'en' || req.body?.language === 'bilingual' ? req.body.language : 'hi';
-    if (!prompt && !sourceUrl && !postContent) {
-      res.status(400).json({ error: 'Provide a topic/prompt, URL link, or post text to build the form.' });
+
+    const bs = (req.body?.builderSettings && typeof req.body.builderSettings === 'object'
+      ? req.body.builderSettings
+      : {}) as Record<string, unknown>;
+    const includeContactFields = bs.includeContactFields !== false;
+    const includeDocumentUploads = bs.includeDocumentUploads !== false;
+    const detailedSections = bs.detailedSections !== false;
+    const preferredPricingMode: DigitalServiceItem['pricingMode'] | '' =
+      bs.defaultPricingMode === 'fixed' ||
+      bs.defaultPricingMode === 'auto_plus_fee' ||
+      bs.defaultPricingMode === 'free' ||
+      bs.defaultPricingMode === 'quote_later'
+        ? (bs.defaultPricingMode as DigitalServiceItem['pricingMode'])
+        : '';
+
+    if (!prompt && !sourceUrl && !postContent && !documentText && referenceImages.length === 0) {
+      res.status(400).json({
+        error: 'Provide a topic/prompt, URL link, PDF, document, or image to build the form.',
+      });
       return;
     }
 
     const ai = getServerGeminiClient();
     if (!ai) {
       res.status(400).json({
-        error: 'Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Form Builder.',
+        error:
+          'Server GEMINI_API_KEY is not configured. Open Settings > Secrets in AI Studio (or configure GEMINI_API_KEY in your server .env) to use AI Form Builder.',
       });
       return;
     }
@@ -11802,18 +13836,38 @@ async function startServer() {
       }
     }
 
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    for (const img of referenceImages) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data,
+        },
+      });
+    }
+
+    parts.push({
+      text: `You are designing a complete, clean digital application form for an Indian cyber-cafe / print shop portal.
+Language Preference: ${language === 'hi' ? 'Hindi labels prioritized (with clear English id/title)' : language === 'en' ? 'English' : 'Bilingual Hindi + English'}
+Topic / Instructions: ${prompt || (documentName ? `Extract every form field accurately from uploaded reference file "${documentName}"` : 'Create application form from reference material')}
+${documentName ? `\nUploaded Reference File Name: ${documentName}` : ''}
+${documentText ? `\nExtracted Document / PDF Text:\n${documentText}` : ''}
+${postContent ? `\nPost Content:\n${postContent}` : ''}
+${fetchedLinkContext}
+${referenceImages.length > 0 ? '\nReference page/form image(s) are attached above. Inspect every blank line, table column, checkbox, radio group, signature box, and required attachment shown in the image(s) and convert them into structured fields.' : ''}
+
+Form Builder Rules:
+- Use only valid field types from: text, number, tel, email, url, date, time, textarea, select, radio, checkbox, file, section.
+- ${includeContactFields ? 'Ensure Applicant Name and Mobile Number fields are included (unless already extracted).' : 'Only include contact fields if explicitly present in the source document/instructions.'}
+- ${includeDocumentUploads ? 'Include appropriate file upload fields (Photo / Signature / Aadhaar / Supporting Document) relevant to this form.' : 'Only include file upload fields if explicitly requested.'}
+- ${detailedSections ? 'Use "section" divider headers cleanly when the form has logical sections (e.g., Personal Details, Address, Academic/Document Upload).' : 'Keep field list flat and compact without extra section headers unless needed.'}
+- ${preferredPricingMode ? `Prefer pricingMode "${preferredPricingMode}" unless the reference material clearly specifies another.` : 'Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, auto_plus_fee, free.'}`,
+    });
+
     try {
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: `You are designing a complete, clean digital application form for an Indian cyber-cafe / print shop portal.
-Language Preference: ${language === 'hi' ? 'Hindi labels prioritized (with clear English id/title)' : language === 'en' ? 'English' : 'Bilingual Hindi + English'}
-Topic / Instructions: ${prompt || 'Create application form from reference material'}
-${postContent ? `\nPost Content:\n${postContent}` : ''}
-${fetchedLinkContext}
-
-Use only valid field types from: text, number, tel, email, url, date, time, textarea, select, radio, checkbox, file, section.
-Always include Applicant Name and Mobile Number unless already covered, plus relevant documents (file) and section dividers if the form has multiple parts.
-Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, auto_plus_fee, free.`,
+        contents: { parts },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
@@ -11854,10 +13908,11 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
         res.status(422).json({ error: 'AI did not produce any usable form fields. Try adding more detail.' });
         return;
       }
-      const pMode: DigitalServiceItem['pricingMode'] =
+      const rawMode: DigitalServiceItem['pricingMode'] =
         raw.pricingMode === 'fixed' || raw.pricingMode === 'auto_plus_fee' || raw.pricingMode === 'free'
           ? raw.pricingMode
           : 'quote_later';
+      const pMode: DigitalServiceItem['pricingMode'] = preferredPricingMode || rawMode;
       res.json({
         ok: true,
         draft: {
@@ -11873,9 +13928,8 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       });
     } catch (err) {
       console.error('AI Form Builder error:', err);
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'AI Form Builder request failed.',
-      });
+      const formatted = formatGeminiApiError(err, 'AI Form Builder');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -11883,7 +13937,7 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     const session = getAdminSession(req);
     if (!assertShopOwnerPermission(session, 'digitalServices', res)) return;
     const body = req.body as Partial<DigitalServiceItem> & { applyToAllShops?: boolean };
-    const title = String(body.title || '').trim().slice(0, 80);
+    const title = String(body.title || '').trim().slice(0, 120);
     if (!title) {
       res.status(400).json({ error: 'Service title is required.' });
       return;
@@ -11893,8 +13947,8 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       res.status(400).json({ error: 'Add at least one application form field.' });
       return;
     }
-    const category = String(body.category || 'Custom Service').trim().slice(0, 40) || 'Custom Service';
-    const description = String(body.description || '').trim().slice(0, 240);
+    const category = String(body.category || 'Custom Service').trim().slice(0, 60) || 'Custom Service';
+    const description = String(body.description || '').trim().slice(0, 500);
     const pricingMode: DigitalServiceItem['pricingMode'] =
       body.pricingMode === 'fixed' ||
       body.pricingMode === 'auto_plus_fee' ||
@@ -11915,6 +13969,14 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
         .toUpperCase()
         .replace(/[^A-Z0-9]/g, '')
         .slice(0, 10) || `SVC${crypto.randomInt(100, 999)}`;
+    const slug = sanitizeShareSlug(body.slug);
+    if (slug && isShareSlugTaken(slug, 'service')) {
+      res.status(409).json({
+        error: `Share link "/${slug}" is already used by another form or post. Choose a different custom URL.`,
+      });
+      return;
+    }
+    const unlisted = Boolean(body.unlisted);
     const now = new Date().toISOString();
 
     let targetShopIds: string[] = [];
@@ -11929,18 +13991,22 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     }
 
     const created: DigitalServiceItem[] = [];
-    for (const sid of targetShopIds) {
+    for (let idx = 0; idx < targetShopIds.length; idx++) {
+      const sid = targetShopIds[idx];
       const targetShop = store.shops.find((s) => s.id === sid);
       const shopAutoFee = targetShop?.settings.serviceAutoFee;
       const shouldInheritShopFee =
         !hasExplicitFee && shopAutoFee?.enabled && shopAutoFee?.autoApplyToNewServices;
+      const perShopSlug = slug ? (idx === 0 ? slug : `${slug}-${sid}`.slice(0, 80)) : undefined;
       const item: DigitalServiceItem = {
         id: `svc-${sid}-${crypto.randomUUID().slice(0, 8)}`,
         shopId: sid,
         code,
+        ...(perShopSlug ? { slug: perShopSlug } : {}),
+        ...(unlisted ? { unlisted: true } : {}),
         title,
         ...(typeof body.titleHi === 'string' && body.titleHi.trim()
-          ? { titleHi: body.titleHi.trim().slice(0, 80) }
+          ? { titleHi: body.titleHi.trim().slice(0, 120) }
           : {}),
         category,
         description,
@@ -11953,6 +14019,9 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
         ...(body.aiGenerated ? { aiGenerated: true } : {}),
         ...(typeof body.sourceUrl === 'string' && body.sourceUrl.trim()
           ? { sourceUrl: body.sourceUrl.trim().slice(0, 500) }
+          : {}),
+        ...(typeof body.automationTemplateId === 'string' && body.automationTemplateId.trim()
+          ? { automationTemplateId: body.automationTemplateId.trim().slice(0, 80) }
           : {}),
         ...(integrations ? { integrations } : {}),
         active: body.active !== false,
@@ -11981,10 +14050,10 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
       return;
     }
     const body = req.body as Partial<DigitalServiceItem>;
-    if (typeof body.title === 'string' && body.title.trim()) svc.title = body.title.trim().slice(0, 80);
-    if (typeof body.titleHi === 'string') svc.titleHi = body.titleHi.trim().slice(0, 80) || undefined;
-    if (typeof body.category === 'string' && body.category.trim()) svc.category = body.category.trim().slice(0, 40);
-    if (typeof body.description === 'string') svc.description = body.description.trim().slice(0, 240);
+    if (typeof body.title === 'string' && body.title.trim()) svc.title = body.title.trim().slice(0, 120);
+    if (typeof body.titleHi === 'string') svc.titleHi = body.titleHi.trim().slice(0, 120) || undefined;
+    if (typeof body.category === 'string' && body.category.trim()) svc.category = body.category.trim().slice(0, 60);
+    if (typeof body.description === 'string') svc.description = body.description.trim().slice(0, 500);
     if (
       body.pricingMode === 'fixed' ||
       body.pricingMode === 'auto_plus_fee' ||
@@ -12012,7 +14081,23 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     if (body.integrations !== undefined) {
       svc.integrations = sanitizeFormIntegrations(body.integrations, svc.integrations);
     }
+    if (body.slug !== undefined) {
+      const nextSlug = sanitizeShareSlug(body.slug);
+      if (nextSlug && isShareSlugTaken(nextSlug, 'service', svc.id)) {
+        res.status(409).json({
+          error: `Share link "/${nextSlug}" is already used by another form or post. Choose a different custom URL.`,
+        });
+        return;
+      }
+      svc.slug = nextSlug;
+    }
+    if (body.unlisted !== undefined) {
+      svc.unlisted = Boolean(body.unlisted);
+    }
     if (body.active !== undefined) svc.active = Boolean(body.active);
+    if (typeof body.automationTemplateId === 'string') {
+      svc.automationTemplateId = body.automationTemplateId.trim().slice(0, 80) || undefined;
+    }
     if (Array.isArray(body.fields)) {
       const sanitized = sanitizeServiceFields(body.fields);
       if (sanitized.length === 0) {
@@ -12320,7 +14405,7 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
   app.get('/api/public/posts', (req, res) => {
     const shop = resolveShop(String(req.query.shop || ''));
     const posts = store.posts
-      .filter((p) => p.published && (p.scope === 'global' || p.shopId === shop.id))
+      .filter((p) => p.published && !p.unlisted && (p.scope === 'global' || p.shopId === shop.id))
       .sort((a, b) => {
         if (Boolean(b.featured) !== Boolean(a.featured)) return b.featured ? 1 : -1;
         return (b.createdAt || '').localeCompare(a.createdAt || '');
@@ -12362,7 +14447,8 @@ Suggest pricingMode from: quote_later (Admin decides fee after submit), fixed, a
     const ai = getServerGeminiClient();
     if (!ai) {
       res.status(400).json({
-        error: 'Server GEMINI_API_KEY is not configured. Configure GEMINI_API_KEY to use AI Post Generator.',
+        error:
+          'Server GEMINI_API_KEY is not configured. Open Settings > Secrets in AI Studio (or configure GEMINI_API_KEY in your server .env) to use AI Post Generator.',
       });
       return;
     }
@@ -12479,9 +14565,8 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
       });
     } catch (err) {
       console.error('AI Post Generator error:', err);
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'AI Post Generator request failed.',
-      });
+      const formatted = formatGeminiApiError(err, 'AI Post Generator');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -12506,12 +14591,21 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
       body.language === 'en' || body.language === 'bilingual' ? body.language : 'hi';
     const ctaCheck = normalizeAnnouncementLinkUrl(body.ctaUrl || '');
     const coverImg = sanitizeAdImageUrl(body.coverImageUrl);
+    const slug = sanitizeShareSlug(body.slug);
+    if (slug && isShareSlugTaken(slug, 'post')) {
+      res.status(409).json({
+        error: `Share link "/${slug}" is already used by another form or post. Choose a different custom URL.`,
+      });
+      return;
+    }
     const now = new Date().toISOString();
 
     const post: PortalPostItem = {
       id: `post-${crypto.randomUUID().slice(0, 8)}`,
       shopId,
       scope,
+      ...(slug ? { slug } : {}),
+      ...(body.unlisted ? { unlisted: true } : {}),
       title,
       ...(typeof body.titleHi === 'string' && body.titleHi.trim()
         ? { titleHi: body.titleHi.trim().slice(0, 160) }
@@ -12597,6 +14691,17 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
     if (body.coverImageUrl !== undefined) {
       post.coverImageUrl = sanitizeAdImageUrl(body.coverImageUrl) || undefined;
     }
+    if (body.slug !== undefined) {
+      const nextSlug = sanitizeShareSlug(body.slug);
+      if (nextSlug && isShareSlugTaken(nextSlug, 'post', post.id)) {
+        res.status(409).json({
+          error: `Share link "/${nextSlug}" is already used by another form or post. Choose a different custom URL.`,
+        });
+        return;
+      }
+      post.slug = nextSlug;
+    }
+    if (body.unlisted !== undefined) post.unlisted = Boolean(body.unlisted);
     if (body.featured !== undefined) post.featured = Boolean(body.featured);
     if (body.published !== undefined) post.published = Boolean(body.published);
     post.updatedAt = new Date().toISOString();
@@ -13368,7 +15473,7 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
       learnSession: activeLearnSession,
       installedBrowsers: store.installedAutomationBrowsers || [],
       browserPreference: store.automationBrowserPreference || { mode: 'auto' },
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      geminiConfigured: Boolean(getServerGeminiApiKey()),
     });
   });
 
@@ -13660,6 +15765,10 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
               ...(m?.fieldType ? { fieldType: m.fieldType } : {}),
               ...(m?.placeholderHint ? { placeholderHint: String(m.placeholderHint).slice(0, 80) } : {}),
               ...(m?.staticValue ? { staticValue: String(m.staticValue).slice(0, 140) } : {}),
+              ...(m?.waitsForLoad ? { waitsForLoad: true } : {}),
+              ...(Array.isArray(m?.options) && m.options.length > 0
+                ? { options: m.options.map((o: unknown) => String(o || '').trim().slice(0, 80)).filter(Boolean).slice(0, 60) }
+                : {}),
             }))
             .filter((m) => m.portalLabel && m.portalSelector)
         : match?.fieldMappings || [];
@@ -13690,6 +15799,11 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
         selfDocTitle: String(b.selfDocTitle || match?.selfDocTitle || 'स्वप्रमाणित घोषणा पत्र').trim().slice(0, 140),
         selfDocBodyTemplate: String(b.selfDocBodyTemplate || match?.selfDocBodyTemplate || '').trim().slice(0, 1200),
         fieldMappings: mappings,
+        ...(typeof b.linkedServiceId === 'string' && b.linkedServiceId.trim()
+          ? { linkedServiceId: b.linkedServiceId.trim().slice(0, 80) }
+          : match?.linkedServiceId
+          ? { linkedServiceId: match.linkedServiceId }
+          : {}),
         ...(Array.isArray(b.learnedSteps) ? { learnedSteps: b.learnedSteps.slice(0, 40) } : match?.learnedSteps ? { learnedSteps: match.learnedSteps } : {}),
         learnedVerified: Boolean(b.learnedVerified ?? match?.learnedVerified),
         lastLearnedAt: b.lastLearnedAt || match?.lastLearnedAt,
@@ -13763,6 +15877,7 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
             ...(Array.isArray(m?.options) && m.options.length > 0
               ? { options: m.options.map((o: unknown) => String(o || '').trim().slice(0, 80)).filter(Boolean).slice(0, 60) }
               : {}),
+            ...(m?.waitsForLoad ? { waitsForLoad: true } : {}),
           }))
           .filter((m) => m.portalLabel && m.portalSelector)
       : existing?.fieldMappings || [];
@@ -13835,6 +15950,11 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
         : existing?.learnedSteps || [],
       learnedVerified: Boolean(b.learnedVerified ?? existing?.learnedVerified),
       ...(b.lastLearnedAt || existing?.lastLearnedAt ? { lastLearnedAt: b.lastLearnedAt || existing?.lastLearnedAt } : {}),
+      ...(typeof b.linkedServiceId === 'string' && b.linkedServiceId.trim()
+        ? { linkedServiceId: b.linkedServiceId.trim().slice(0, 80) }
+        : existing?.linkedServiceId
+        ? { linkedServiceId: existing.linkedServiceId }
+        : {}),
       ...(typeof b.preferredBrowserId === 'string'
         ? { preferredBrowserId: b.preferredBrowserId.trim().toLowerCase().slice(0, 40) || undefined }
         : existing?.preferredBrowserId
@@ -13853,6 +15973,679 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
     }
     saveStore(store);
     res.json({ template: maskAutomationTemplateForAdmin(entry) });
+  });
+
+  function decodeHtmlEntitiesBasic(str: string): string {
+    return str
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_m, code) => {
+        const n = Number(code);
+        return Number.isFinite(n) && n > 0 && n < 65535 ? String.fromCharCode(n) : ' ';
+      })
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function parseHtmlAttr(tag: string, attrName: string): string {
+    const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+    const m = tag.match(re);
+    return decodeHtmlEntitiesBasic(String(m?.[1] ?? m?.[2] ?? m?.[3] ?? ''));
+  }
+
+  function guessAutomationSourceKeyFromLabel(label: string, nameAttr: string, idAttr: string, inputType: string): {
+    sourceKey: string;
+    sourceType: FormAutomationFieldMapping['sourceType'];
+  } {
+    const hay = `${label} ${nameAttr} ${idAttr}`.toLowerCase();
+    if (/father|husband|guardian|पिता|पति/.test(hay)) return { sourceKey: 'fatherName', sourceType: 'service_field' };
+    if (/mother|माता/.test(hay)) return { sourceKey: 'motherName', sourceType: 'service_field' };
+    if (/applicant|full.?name|beneficiary|candidate|student|customer.?name|आवेदक|नाम/.test(hay) || (/^name$/i.test(nameAttr.trim()) && !/user|father|mother/i.test(hay))) {
+      return { sourceKey: 'customerName', sourceType: 'customer_profile' };
+    }
+    if (/mobile|phone|contact|whatsapp|मोबाइल|फोन/.test(hay) || inputType === 'tel') {
+      return { sourceKey: 'customerPhone', sourceType: 'customer_profile' };
+    }
+    if (/email|e-mail|ईमेल/.test(hay) || inputType === 'email') return { sourceKey: 'email', sourceType: 'service_field' };
+    if (/aadhaar|aadhar|uidai|आधार/.test(hay)) return { sourceKey: 'aadhaarNumber', sourceType: 'service_field' };
+    if (/pan.?no|pancard|pan_number|पैन/.test(hay)) return { sourceKey: 'panNumber', sourceType: 'service_field' };
+    if (/dob|birth|जन्म/.test(hay) || inputType === 'date') return { sourceKey: 'dob', sourceType: 'service_field' };
+    if (/gender|sex|लिंग/.test(hay)) return { sourceKey: 'gender', sourceType: 'service_field' };
+    if (/caste|category|जाति|वर्ग/.test(hay)) return { sourceKey: 'category', sourceType: 'service_field' };
+    if (/income|आय/.test(hay)) return { sourceKey: 'annualIncome', sourceType: 'service_field' };
+    if (/district|जिला|janpad/.test(hay)) return { sourceKey: 'district', sourceType: 'service_field' };
+    if (/state|राज्य|pradesh/.test(hay)) return { sourceKey: 'state', sourceType: 'service_field' };
+    if (/tehsil|taluka|block|तहसील|ब्लॉक/.test(hay)) return { sourceKey: 'tehsil', sourceType: 'service_field' };
+    if (/village|gram|ward|town|गांव|ग्राम/.test(hay)) return { sourceKey: 'village', sourceType: 'service_field' };
+    if (/pin.?code|postal|zip|पिन/.test(hay)) return { sourceKey: 'pincode', sourceType: 'service_field' };
+    if (/address|residence|पता|निवास/.test(hay)) return { sourceKey: 'address', sourceType: 'service_field' };
+    if (/ifsc/.test(hay)) return { sourceKey: 'ifscCode', sourceType: 'service_field' };
+    if (/account|खाता/.test(hay)) return { sourceKey: 'bankAccount', sourceType: 'service_field' };
+    if (/bank|बैंक/.test(hay)) return { sourceKey: 'bankName', sourceType: 'service_field' };
+    const cleanKey = (nameAttr || idAttr || label)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40);
+    return { sourceKey: cleanKey || 'custom_field', sourceType: 'service_field' };
+  }
+
+  function buildSafeCssSelector(tagName: string, idAttr: string, nameAttr: string, inputType?: string): string {
+    const cleanId = idAttr.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleanId && !/^\d/.test(cleanId)) {
+      return `#${cleanId}`.slice(0, 140);
+    }
+    const cleanName = nameAttr.replace(/["\\]/g, '').trim();
+    if (cleanName) {
+      if (tagName === 'input' && inputType) {
+        return `input[name="${cleanName}"][type="${inputType}"]`.slice(0, 140);
+      }
+      return `${tagName}[name="${cleanName}"]`.slice(0, 140);
+    }
+    return '';
+  }
+
+  function extractFormStructureFromHtmlNode(html: string, sourceUrl: string) {
+    const cleanedHtml = html
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ');
+
+    const titleMatch = cleanedHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const pageTitle = titleMatch ? decodeHtmlEntitiesBasic(titleMatch[1].replace(/<[^>]+>/g, ' ')).slice(0, 140) : '';
+
+    const labelByFor = new Map<string, string>();
+    const labelRegex = /<label\b([^>]*)>([\s\S]*?)<\/label>/gi;
+    let lm: RegExpExecArray | null;
+    while ((lm = labelRegex.exec(cleanedHtml)) !== null) {
+      const forAttr = parseHtmlAttr(lm[1], 'for').trim();
+      const text = decodeHtmlEntitiesBasic(lm[2].replace(/<[^>]+>/g, ' ')).replace(/\*+$/g, '').trim();
+      if (forAttr && text) {
+        labelByFor.set(forAttr, text.slice(0, 90));
+      }
+    }
+
+    let hasPassword = false;
+    let usernameSelector = '';
+    let passwordSelector = '';
+    let captchaSelector = '';
+    let submitButtonSelector = '';
+    const fileSelectors: string[] = [];
+    const fieldMappings: FormAutomationFieldMapping[] = [];
+    const serviceFields: ServiceFormField[] = [];
+    const usedKeys = new Set<string>();
+    const usedRadioNames = new Set<string>();
+
+    const controlRegex = /<select\b([^>]*)>([\s\S]*?)<\/select>|<textarea\b([^>]*)>[\s\S]*?<\/textarea>|<input\b([^>]*)\/?>|<button\b([^>]*)>([\s\S]*?)<\/button>|<img\b([^>]*)\/?>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = controlRegex.exec(cleanedHtml)) !== null && fieldMappings.length < 35) {
+      const fullTag = m[0];
+      const tagLower = fullTag.slice(1, 9).toLowerCase();
+
+      if (tagLower.startsWith('img')) {
+        const imgAttrs = m[7] || '';
+        const src = parseHtmlAttr(imgAttrs, 'src');
+        const idAttr = parseHtmlAttr(imgAttrs, 'id');
+        const alt = parseHtmlAttr(imgAttrs, 'alt');
+        if (!captchaSelector && /captcha/i.test(`${src} ${idAttr} ${alt}`)) {
+          captchaSelector = buildSafeCssSelector('img', idAttr, '') || 'img[src*="captcha" i]';
+        }
+        continue;
+      }
+
+      if (tagLower.startsWith('button')) {
+        const btnAttrs = m[5] || '';
+        const btnType = parseHtmlAttr(btnAttrs, 'type').toLowerCase() || 'submit';
+        const btnText = decodeHtmlEntitiesBasic((m[6] || '').replace(/<[^>]+>/g, ' '));
+        const idAttr = parseHtmlAttr(btnAttrs, 'id');
+        const nameAttr = parseHtmlAttr(btnAttrs, 'name');
+        if (
+          !submitButtonSelector &&
+          (btnType === 'submit' || /submit|apply|save|next|register|proceed|दर्ज|सबमिट/i.test(btnText))
+        ) {
+          submitButtonSelector = buildSafeCssSelector('button', idAttr, nameAttr) || 'button[type="submit"]';
+        }
+        continue;
+      }
+
+      if (tagLower.startsWith('select')) {
+        const attrs = m[1] || '';
+        const inner = m[2] || '';
+        const idAttr = parseHtmlAttr(attrs, 'id');
+        const nameAttr = parseHtmlAttr(attrs, 'name');
+        const onchangeAttr = parseHtmlAttr(attrs, 'onchange');
+        const selector = buildSafeCssSelector('select', idAttr, nameAttr);
+        if (!selector) continue;
+
+        const optionValues: string[] = [];
+        const optRegex = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+        let om: RegExpExecArray | null;
+        while ((om = optRegex.exec(inner)) !== null && optionValues.length < 60) {
+          const valAttr = parseHtmlAttr(om[1] || '', 'value');
+          const optText = decodeHtmlEntitiesBasic((om[2] || '').replace(/<[^>]+>/g, ' '));
+          if (!optText || /^(--|\s*select\b|चुनें|choose\b)/i.test(optText) || valAttr === '-1' || valAttr === '0' && /^select/i.test(optText)) {
+            continue;
+          }
+          optionValues.push(optText.slice(0, 80));
+        }
+
+        const label =
+          (idAttr ? labelByFor.get(idAttr) : '') ||
+          parseHtmlAttr(attrs, 'aria-label') ||
+          parseHtmlAttr(attrs, 'title') ||
+          (nameAttr || idAttr || 'Dropdown Field').replace(/[_-]+/g, ' ').trim();
+        const cleanLabel = label.slice(0, 80) || 'Select Option';
+        const guessed = guessAutomationSourceKeyFromLabel(cleanLabel, nameAttr, idAttr, 'select');
+        let finalKey = guessed.sourceKey;
+        if (usedKeys.has(finalKey)) finalKey = `${finalKey}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey);
+
+        const waitsForLoad =
+          Boolean(onchangeAttr) ||
+          /dopostback|load|state|district|janpad|tehsil|taluka|block|village|panchayat|category|scheme|sub|bank|branch|year|class|board|subject|राज्य|जिला|तहसील|ब्लॉक|ग्राम/i.test(
+            `${onchangeAttr} ${cleanLabel} ${nameAttr} ${idAttr}`
+          );
+
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: cleanLabel,
+          portalSelector: selector,
+          sourceType: guessed.sourceType,
+          sourceKey: finalKey,
+          language: 'both',
+          fieldType: 'select',
+          ...(optionValues.length > 0 ? { options: optionValues } : {}),
+          ...(waitsForLoad ? { waitsForLoad: true } : {}),
+        });
+        if (guessed.sourceType !== 'customer_profile') {
+          serviceFields.push({
+            id: finalKey,
+            label: cleanLabel,
+            type: 'select',
+            required: /required/i.test(attrs) || serviceFields.length < 6,
+            options: optionValues.length > 0 ? optionValues : ['Option 1', 'Option 2'],
+          });
+        }
+        continue;
+      }
+
+      if (tagLower.startsWith('textarea')) {
+        const attrs = m[3] || '';
+        const idAttr = parseHtmlAttr(attrs, 'id');
+        const nameAttr = parseHtmlAttr(attrs, 'name');
+        const placeholder = parseHtmlAttr(attrs, 'placeholder');
+        const selector = buildSafeCssSelector('textarea', idAttr, nameAttr);
+        if (!selector) continue;
+        const cleanLabel = (
+          (idAttr ? labelByFor.get(idAttr) : '') ||
+          parseHtmlAttr(attrs, 'aria-label') ||
+          placeholder ||
+          nameAttr ||
+          idAttr ||
+          'Details'
+        )
+          .replace(/[_-]+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        const guessed = guessAutomationSourceKeyFromLabel(cleanLabel, nameAttr, idAttr, 'textarea');
+        let finalKey = guessed.sourceKey;
+        if (usedKeys.has(finalKey)) finalKey = `${finalKey}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey);
+
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: cleanLabel,
+          portalSelector: selector,
+          sourceType: guessed.sourceType,
+          sourceKey: finalKey,
+          language: 'both',
+          fieldType: 'textarea',
+          ...(placeholder ? { placeholderHint: placeholder.slice(0, 80) } : {}),
+        });
+        if (guessed.sourceType !== 'customer_profile') {
+          serviceFields.push({
+            id: finalKey,
+            label: cleanLabel,
+            type: 'textarea',
+            required: /required/i.test(attrs),
+            ...(placeholder ? { placeholder: placeholder.slice(0, 80) } : {}),
+          });
+        }
+        continue;
+      }
+
+      // <input>
+      const attrs = m[4] || '';
+      const inputType = (parseHtmlAttr(attrs, 'type') || 'text').toLowerCase();
+      const idAttr = parseHtmlAttr(attrs, 'id');
+      const nameAttr = parseHtmlAttr(attrs, 'name');
+      const placeholder = parseHtmlAttr(attrs, 'placeholder');
+      const onchangeAttr = parseHtmlAttr(attrs, 'onchange');
+
+      if (inputType === 'hidden' || inputType === 'button' || inputType === 'reset' || inputType === 'image') {
+        continue;
+      }
+      if (/__viewstate|__eventvalidation|__requestverificationtoken|csrf/i.test(`${idAttr} ${nameAttr}`)) {
+        continue;
+      }
+      if (inputType === 'submit') {
+        if (!submitButtonSelector) {
+          submitButtonSelector = buildSafeCssSelector('input', idAttr, nameAttr, 'submit') || 'input[type="submit"]';
+        }
+        continue;
+      }
+      if (inputType === 'password') {
+        hasPassword = true;
+        if (!passwordSelector) {
+          passwordSelector = buildSafeCssSelector('input', idAttr, nameAttr, 'password') || 'input[type="password"]';
+        }
+        continue;
+      }
+      if (inputType === 'file') {
+        const fsel = buildSafeCssSelector('input', idAttr, nameAttr, 'file') || 'input[type="file"]';
+        fileSelectors.push(fsel);
+        const fLabel = ((idAttr ? labelByFor.get(idAttr) : '') || nameAttr || idAttr || 'Upload Supporting Document')
+          .replace(/[_-]+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        const fileKey = `doc_${fileSelectors.length}`;
+        serviceFields.push({
+          id: fileKey,
+          label: fLabel,
+          type: 'file',
+          required: /required/i.test(attrs),
+        });
+        continue;
+      }
+
+      if (/captcha/i.test(`${idAttr} ${nameAttr} ${placeholder}`)) {
+        continue;
+      }
+
+      if (inputType === 'radio') {
+        const rName = nameAttr || idAttr || `radio_${fieldMappings.length + 1}`;
+        if (usedRadioNames.has(rName)) continue;
+        usedRadioNames.add(rName);
+        const selector = buildSafeCssSelector('input', idAttr, nameAttr, 'radio');
+        if (!selector) continue;
+        const rLabel = ((idAttr ? labelByFor.get(idAttr) : '') || rName).replace(/[_-]+/g, ' ').trim().slice(0, 80);
+        const guessed = guessAutomationSourceKeyFromLabel(rLabel, nameAttr, idAttr, 'radio');
+        let finalKey = guessed.sourceKey;
+        if (usedKeys.has(finalKey)) finalKey = `${finalKey}_${fieldMappings.length + 1}`;
+        usedKeys.add(finalKey);
+        const waitsForLoad = Boolean(onchangeAttr) || /dopostback/i.test(onchangeAttr);
+        fieldMappings.push({
+          id: `fm-${fieldMappings.length + 1}`,
+          portalLabel: rLabel,
+          portalSelector: selector,
+          sourceType: guessed.sourceType,
+          sourceKey: finalKey,
+          language: 'both',
+          fieldType: 'radio',
+          ...(waitsForLoad ? { waitsForLoad: true } : {}),
+        });
+        if (guessed.sourceType !== 'customer_profile') {
+          serviceFields.push({
+            id: finalKey,
+            label: rLabel,
+            type: 'radio',
+            required: true,
+            options: ['Yes', 'No'],
+          });
+        }
+        continue;
+      }
+
+      const selector = buildSafeCssSelector('input', idAttr, nameAttr, inputType !== 'text' ? inputType : undefined);
+      if (!selector) continue;
+
+      if (!usernameSelector && /user|login|userid|uname/i.test(`${idAttr} ${nameAttr}`)) {
+        usernameSelector = selector;
+      }
+
+      const rawLabel =
+        (idAttr ? labelByFor.get(idAttr) : '') ||
+        parseHtmlAttr(attrs, 'aria-label') ||
+        placeholder ||
+        nameAttr ||
+        idAttr ||
+        `Field ${fieldMappings.length + 1}`;
+      const cleanLabel = rawLabel.replace(/[_-]+/g, ' ').trim().slice(0, 80) || 'Input Field';
+      const guessed = guessAutomationSourceKeyFromLabel(cleanLabel, nameAttr, idAttr, inputType);
+      let finalKey = guessed.sourceKey;
+      if (usedKeys.has(finalKey)) finalKey = `${finalKey}_${fieldMappings.length + 1}`;
+      usedKeys.add(finalKey);
+
+      const mappedFieldType: FormAutomationFieldMapping['fieldType'] =
+        inputType === 'date'
+          ? 'date'
+          : inputType === 'number'
+          ? 'number'
+          : inputType === 'checkbox'
+          ? 'checkbox'
+          : 'text';
+      const mappedServiceType: ServiceFieldType =
+        inputType === 'date'
+          ? 'date'
+          : inputType === 'number'
+          ? 'number'
+          : inputType === 'email'
+          ? 'email'
+          : inputType === 'tel'
+          ? 'tel'
+          : inputType === 'checkbox'
+          ? 'checkbox'
+          : 'text';
+
+      const waitsForLoad = Boolean(onchangeAttr) || /dopostback|blur|lookup|verify/i.test(onchangeAttr);
+      fieldMappings.push({
+        id: `fm-${fieldMappings.length + 1}`,
+        portalLabel: cleanLabel,
+        portalSelector: selector,
+        sourceType: guessed.sourceType,
+        sourceKey: finalKey,
+        language: 'both',
+        fieldType: mappedFieldType,
+        ...(placeholder ? { placeholderHint: placeholder.slice(0, 80) } : {}),
+        ...(waitsForLoad ? { waitsForLoad: true } : {}),
+      });
+
+      if (guessed.sourceType !== 'customer_profile') {
+        serviceFields.push({
+          id: finalKey,
+          label: cleanLabel,
+          type: mappedServiceType,
+          required: /required/i.test(attrs) || serviceFields.length < 5,
+          ...(placeholder ? { placeholder: placeholder.slice(0, 80) } : {}),
+          ...(mappedServiceType === 'checkbox' ? { options: [cleanLabel] } : {}),
+        });
+      }
+    }
+
+    if (serviceFields.length === 0 && fieldMappings.length > 0) {
+      serviceFields.push({
+        id: 'applicant_notes',
+        label: 'Additional Application Details',
+        type: 'textarea',
+        required: false,
+      });
+    }
+
+    const hostname = (() => {
+      try {
+        return new URL(sourceUrl).hostname.replace(/^www\./, '');
+      } catch {
+        return 'External Portal';
+      }
+    })();
+
+    return {
+      pageTitle: pageTitle || `${hostname} Application Form`,
+      hasPassword,
+      usernameSelector: usernameSelector || 'input[name*="user" i], input[id*="user" i]',
+      passwordSelector: passwordSelector || 'input[type="password"]',
+      captchaSelector: captchaSelector || 'img[src*="captcha" i], img[id*="captcha" i]',
+      submitButtonSelector: submitButtonSelector || 'button[type="submit"], input[type="submit"]',
+      uploadSelector: fileSelectors[0] || 'input[type="file"]',
+      fieldMappings,
+      serviceFields,
+      fileSelectors,
+    };
+  }
+
+  function buildLinkedServiceFromTemplateNode(
+    tpl: FormAutomationTemplate,
+    targetShopId: string,
+    opts?: {
+      slug?: string;
+      unlisted?: boolean;
+      pricingMode?: DigitalServiceItem['pricingMode'];
+      basePrice?: number;
+      extraServiceFields?: ServiceFormField[];
+    }
+  ): DigitalServiceItem {
+    const existingSvc = tpl.linkedServiceId
+      ? store.services.find((s) => s.id === tpl.linkedServiceId && s.shopId === targetShopId)
+      : store.services.find((s) => s.automationTemplateId === tpl.id && s.shopId === targetShopId);
+
+    const fields: ServiceFormField[] = [];
+    const seenIds = new Set<string>();
+
+    if (Array.isArray(opts?.extraServiceFields) && opts.extraServiceFields.length > 0) {
+      for (const ef of opts.extraServiceFields.slice(0, 35)) {
+        if (!ef.id || seenIds.has(ef.id)) continue;
+        seenIds.add(ef.id);
+        fields.push(ef);
+      }
+    } else {
+      for (let i = 0; i < tpl.fieldMappings.length; i++) {
+        const m = tpl.fieldMappings[i];
+        if (m.sourceType === 'static') continue;
+        if (m.sourceKey === 'customerName' || m.sourceKey === 'customerPhone') continue;
+        const fid = (m.sourceKey || `field_${i + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+        if (!fid || seenIds.has(fid)) continue;
+        seenIds.add(fid);
+        const ftype: ServiceFieldType =
+          m.fieldType === 'select'
+            ? 'select'
+            : m.fieldType === 'textarea'
+            ? 'textarea'
+            : m.fieldType === 'date'
+            ? 'date'
+            : m.fieldType === 'number'
+            ? 'number'
+            : m.fieldType === 'radio'
+            ? 'radio'
+            : m.fieldType === 'checkbox'
+            ? 'checkbox'
+            : 'text';
+        fields.push({
+          id: fid,
+          label: m.portalLabel || fid,
+          type: ftype,
+          required: i < 6,
+          ...(m.placeholderHint ? { placeholder: m.placeholderHint } : {}),
+          ...(Array.isArray(m.options) && m.options.length > 0
+            ? { options: m.options }
+            : ftype === 'select' || ftype === 'radio'
+            ? { options: ['Option 1', 'Option 2'] }
+            : ftype === 'checkbox'
+            ? { options: [m.portalLabel || 'Confirm'] }
+            : {}),
+        });
+      }
+      if (tpl.selfDeclarationUploadSelector) {
+        fields.push({
+          id: 'supporting_document',
+          label: 'Supporting Document / Photo / PDF Upload',
+          labelHi: 'आवश्यक दस्तावेज़ / फोटो अपलोड करें',
+          type: 'file',
+          required: false,
+        });
+      }
+      if (fields.length === 0) {
+        fields.push(
+          { id: 'fatherName', label: 'Father / Husband Name', labelHi: 'पिता / पति का नाम', type: 'text', required: true },
+          { id: 'address', label: 'Full Address', labelHi: 'पूरा पता', type: 'textarea', required: true },
+          { id: 'aadhaarNumber', label: 'Aadhaar / ID Number', labelHi: 'आधार / पहचान संख्या', type: 'text', required: false }
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const rawSlug = sanitizeShareSlug(opts?.slug || existingSvc?.slug || `${tpl.name}-${crypto.randomBytes(2).toString('hex')}`);
+    const uniqueSlug = rawSlug && !isShareSlugTaken(rawSlug, 'service', existingSvc?.id) ? rawSlug : `${rawSlug || 'form'}-${crypto.randomInt(100, 999)}`;
+
+    if (existingSvc) {
+      existingSvc.title = tpl.name.slice(0, 120);
+      if (tpl.nameHi) existingSvc.titleHi = tpl.nameHi.slice(0, 120);
+      existingSvc.sourceUrl = tpl.portalUrl;
+      existingSvc.automationTemplateId = tpl.id;
+      existingSvc.fields = sanitizeServiceFields(fields);
+      if (opts?.slug !== undefined && uniqueSlug) existingSvc.slug = uniqueSlug;
+      if (opts?.unlisted !== undefined) existingSvc.unlisted = opts.unlisted;
+      existingSvc.updatedAt = now;
+      tpl.linkedServiceId = existingSvc.id;
+      return existingSvc;
+    }
+
+    const code =
+      tpl.name
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 8) || `WEB${crypto.randomInt(100, 999)}`;
+    const newSvc: DigitalServiceItem = {
+      id: `svc-${targetShopId}-${crypto.randomUUID().slice(0, 8)}`,
+      shopId: targetShopId,
+      code,
+      slug: uniqueSlug,
+      ...(opts?.unlisted !== undefined ? { unlisted: opts.unlisted } : {}),
+      title: tpl.name.slice(0, 120),
+      ...(tpl.nameHi ? { titleHi: tpl.nameHi.slice(0, 120) } : {}),
+      category: tpl.category || 'Copied Website Form',
+      description: `Customer data collection form synced with ${tpl.portalUrl} for 1-click website auto-fill.`,
+      pricingMode: opts?.pricingMode || 'fixed',
+      basePrice: Number(opts?.basePrice ?? 50) || 50,
+      serviceFeeFlat: 0,
+      serviceFeePercent: 0,
+      allowGuestSubmit: true,
+      sourceUrl: tpl.portalUrl,
+      automationTemplateId: tpl.id,
+      active: true,
+      fields: sanitizeServiceFields(fields),
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.services.unshift(newSvc);
+    tpl.linkedServiceId = newSvc.id;
+    return newSvc;
+  }
+
+  app.post('/api/admin/form-automation/clone-website', requireFormAutomationAccess, async (req, res) => {
+    const portalUrl = String(req.body?.portalUrl || '').trim().slice(0, 500);
+    if (!portalUrl || !isSafeExternalHttpUrl(portalUrl)) {
+      res.status(400).json({ error: 'Please provide a valid public http:// or https:// website URL.' });
+      return;
+    }
+    try {
+      const resp = await fetch(portalUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.url && !isSafeExternalHttpUrl(resp.url)) {
+        res.status(400).json({ error: 'Redirected website URL is not a valid public http/https host.' });
+        return;
+      }
+      if (!resp.ok) {
+        res.status(400).json({
+          error: `Website returned HTTP ${resp.status}. If this site requires login or blocks bots, use "Scan / Learn in PC Chrome/Edge" to copy the live logged-in form.`,
+        });
+        return;
+      }
+      const html = (await resp.text()).slice(0, 1_200_000);
+      const extracted = extractFormStructureFromHtmlNode(html, portalUrl);
+      if (extracted.fieldMappings.length === 0) {
+        res.status(422).json({
+          error: 'This website renders its form dynamically via JavaScript or requires Login first. Use "Auto-Learn in Live PC Browser" to scan the opened form directly.',
+        });
+        return;
+      }
+
+      const customName = String(req.body?.name || extracted.pageTitle).trim().slice(0, 100);
+      const customCategory = String(req.body?.category || 'Copied Website Form').trim().slice(0, 60);
+      const now = new Date().toISOString();
+      const tpl: FormAutomationTemplate = {
+        id: `auto-${crypto.randomUUID().slice(0, 8)}`,
+        version: LATEST_PRESET_PACK_VERSION,
+        name: customName,
+        nameHi: customName,
+        category: customCategory,
+        portalType: 'custom',
+        authMode: extracted.hasPassword ? 'login_captcha_otp' : 'direct_form',
+        portalUrl,
+        loginUrl: portalUrl,
+        loginGatewaySelector: '',
+        loginGatewayKeywords: ['Login', 'Sign In'],
+        usernameSelector: extracted.usernameSelector,
+        passwordSelector: extracted.passwordSelector,
+        captchaSelector: extracted.captchaSelector,
+        autoSolveCaptcha: true,
+        loginSubmitSelector: extracted.submitButtonSelector,
+        otpPromptKeywords: ['otp', 'verification code', 'ओटीपी'],
+        serviceSelectKeywords: [customName],
+        selfDeclarationUploadSelector: extracted.uploadSelector,
+        submitButtonSelector: extracted.submitButtonSelector,
+        portalUsername: '',
+        portalPassword: '',
+        selfDocTitle: `${customName} — Declaration`,
+        selfDocBodyTemplate: 'I {{customerName}}, son/daughter/wife of {{fatherName}}, confirm that all provided details are accurate.',
+        fieldMappings: extracted.fieldMappings,
+        learnedVerified: true,
+        lastLearnedAt: now,
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.formAutomationTemplates.unshift(tpl);
+
+      let createdService: DigitalServiceItem | null = null;
+      if (req.body?.createCustomerForm !== false) {
+        const targetShopId = String(req.body?.shopId || store.shops[0]?.id || 'shop-1').trim();
+        createdService = buildLinkedServiceFromTemplateNode(tpl, targetShopId, {
+          slug: typeof req.body?.slug === 'string' ? req.body.slug : undefined,
+          unlisted: Boolean(req.body?.unlisted),
+          pricingMode: req.body?.pricingMode || 'fixed',
+          basePrice: Number(req.body?.basePrice ?? 50) || 50,
+          extraServiceFields: extracted.serviceFields,
+        });
+      }
+
+      saveStore(store);
+      if (createdService) {
+        broadcastEvent('settings_updated', { servicesUpdated: true });
+      }
+      res.status(201).json({
+        ok: true,
+        template: maskAutomationTemplateForAdmin(tpl),
+        service: createdService ? maskServiceForAdmin(createdService) : null,
+        fieldsCount: tpl.fieldMappings.length,
+        dependentFieldsCount: tpl.fieldMappings.filter((f) => f.waitsForLoad).length,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? `Could not fetch website form: ${err.message}` : 'Failed to clone website form.',
+      });
+    }
+  });
+
+  app.post('/api/admin/form-automation/create-linked-service', requireFormAutomationAccess, (req, res) => {
+    const tpl = store.formAutomationTemplates.find((t) => t.id === String(req.body?.templateId || ''));
+    if (!tpl) {
+      res.status(404).json({ error: 'Automation template not found.' });
+      return;
+    }
+    const targetShopId = String(req.body?.shopId || store.shops[0]?.id || 'shop-1').trim();
+    const svc = buildLinkedServiceFromTemplateNode(tpl, targetShopId, {
+      slug: typeof req.body?.slug === 'string' ? req.body.slug : undefined,
+      unlisted: req.body?.unlisted !== undefined ? Boolean(req.body.unlisted) : undefined,
+      pricingMode: req.body?.pricingMode,
+      basePrice: req.body?.basePrice !== undefined ? Number(req.body.basePrice) : undefined,
+    });
+    saveStore(store);
+    broadcastEvent('settings_updated', { servicesUpdated: true });
+    res.json({
+      ok: true,
+      template: maskAutomationTemplateForAdmin(tpl),
+      service: maskServiceForAdmin(svc),
+    });
   });
 
   app.delete('/api/admin/form-automation/templates/:id', requireFormAutomationAccess, (req, res) => {
@@ -14021,6 +16814,16 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
         timestamp: now,
         level: 'ok',
         message: 'Main Admin approved final form submission.',
+      });
+    } else if (action === 'reverify') {
+      run.adminSubmitApproved = false;
+      delete run.verificationReport;
+      run.status = 'filling_fields';
+      run.statusMessage = 'Main Admin requested re-fill & live field verification on website...';
+      run.logs.push({
+        timestamp: now,
+        level: 'info',
+        message: 'Re-checking & re-verifying all filled fields on website.',
       });
     } else if (action === 'cancel') {
       run.status = 'cancelled';
@@ -14938,6 +17741,13 @@ ${includeLinkedForm ? 'Also generate suggestedFormFields so customers can fill o
     });
     app.use('/admin', express.static(distDir, staticOpts));
     app.use('/support', express.static(distDir, staticOpts));
+    app.use((req, res, next) => {
+      const m = req.path.match(/^\/(?:f|p|form|post|[^/]+)\/((?:assets|src\/assets)\/.*|manifest\.webmanifest|sw\.js|registerSW\.js|workbox-[^/]+\.js|[^/]+\.(?:png|svg|ico|webp|jpg))$/i);
+      if (m?.[1]) {
+        req.url = `/${m[1]}`;
+      }
+      next();
+    });
     app.use(express.static(distDir, staticOpts));
     app.get('*', (req, res) => {
       if (/\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i.test(req.path)) {

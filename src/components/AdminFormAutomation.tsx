@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   ExternalLink,
   FileCheck2,
@@ -14,6 +16,7 @@ import {
   GraduationCap,
   KeyRound,
   Languages,
+  Link2,
   Lock,
   Play,
   Plus,
@@ -21,6 +24,7 @@ import {
   RefreshCw,
   ScanSearch,
   Settings2,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -43,6 +47,7 @@ import type {
   Language,
   ServiceRequestItem,
 } from '../types';
+import { getAppBasePath } from '../utils/api';
 import { generateSelfMadeDeclarationPdf } from '../utils/formAutomationPdf';
 
 interface CustomerHintItem {
@@ -57,6 +62,9 @@ interface AdminFormAutomationProps {
   authHeaders: Record<string, string>;
   onError: (msg: string) => void;
   onSuccess: (msg: string) => void;
+  initialServiceRequest?: ServiceRequestItem | null;
+  onConsumeInitialRequest?: () => void;
+  onServicesUpdated?: () => void;
 }
 
 const RUN_STAGE_LABELS: Record<FormAutomationRun['status'], { en: string; hi: string; color: string }> = {
@@ -71,10 +79,12 @@ const RUN_STAGE_LABELS: Record<FormAutomationRun['status'], { en: string; hi: st
   selecting_service: { en: 'Opening Form', hi: 'फॉर्म खोला जा रहा है', color: 'bg-violet-100 text-violet-800' },
   playing_learned_steps: { en: 'Running Learned Steps', hi: 'सीखे गए स्टेप्स चल रहे हैं', color: 'bg-violet-100 text-violet-900' },
   filling_fields: { en: 'Auto-Filling Form', hi: 'फॉर्म अपने-आप भरा जा रहा है', color: 'bg-violet-100 text-violet-800' },
+  waiting_load: { en: 'Waiting Website Load', hi: 'वेबसाइट लोड का इंतज़ार', color: 'bg-amber-100 text-amber-900' },
   staging_documents: { en: 'Attaching Docs', hi: 'दस्तावेज़ जोड़े जा रहे हैं', color: 'bg-sky-100 text-sky-800' },
+  verifying_fields: { en: 'Verifying Filled Fields', hi: 'भरे डेटा की जांच हो रही है', color: 'bg-cyan-100 text-cyan-900' },
   awaiting_admin_submit_permission: {
-    en: 'Ready — Approve Submit',
-    hi: 'तैयार — सबमिट अनुमति दें',
+    en: 'Verified — Approve Submit',
+    hi: 'जांच पूर्ण — सबमिट अनुमति दें',
     color: 'bg-emerald-100 text-emerald-900',
   },
   submitted: { en: 'Submitted', hi: 'सबमिट हो गया', color: 'bg-emerald-600 text-white' },
@@ -112,6 +122,7 @@ function mapScannedFieldToMapping(sf: FormAutomationScannedField, index: number)
         : 'text',
     placeholderHint: sf.placeholder || '',
     ...(Array.isArray(sf.options) && sf.options.length > 0 ? { options: sf.options } : {}),
+    ...(sf.waitsForLoad ? { waitsForLoad: true } : {}),
   };
 }
 
@@ -121,6 +132,9 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
   authHeaders,
   onError,
   onSuccess,
+  initialServiceRequest,
+  onConsumeInitialRequest,
+  onServicesUpdated,
 }) => {
   const [loading, setLoading] = useState(true);
   const [templates, setTemplates] = useState<FormAutomationTemplate[]>([]);
@@ -162,6 +176,9 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
   const [learnSession, setLearnSession] = useState<FormAutomationLearnSession | null>(null);
   const [learnWorking, setLearnWorking] = useState(false);
   const [autoBuilding, setAutoBuilding] = useState(false);
+  const [cloningWebsiteDirect, setCloningWebsiteDirect] = useState(false);
+  const [creatingLinkedForm, setCreatingLinkedForm] = useState(false);
+  const [lastLinkedSharePath, setLastLinkedSharePath] = useState<{ templateId: string; path: string; title: string } | null>(null);
   const autoConsumedScanIdRef = useRef<string>('');
   const autoTargetModeRef = useRef<'create_new' | 'update_active'>('create_new');
 
@@ -257,6 +274,37 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
     () => templates.find((t) => t.id === selectedTemplateId) || templates[0] || null,
     [templates, selectedTemplateId]
   );
+
+  useEffect(() => {
+    if (loading || !initialServiceRequest) return;
+    const req = initialServiceRequest;
+    const matchedTpl =
+      templates.find((t) => t.linkedServiceId && t.linkedServiceId === req.serviceId) ||
+      templates.find((t) =>
+        req.serviceTitle &&
+        (t.name.toLowerCase().includes(req.serviceTitle.toLowerCase()) ||
+          req.serviceTitle.toLowerCase().includes(t.name.toLowerCase()))
+      ) ||
+      templates[0];
+    if (matchedTpl) {
+      setSelectedTemplateId(matchedTpl.id);
+    }
+    setSelectedRequestId(req.id);
+    setCustomerName(req.customerName || '');
+    setCustomerPhone(req.customerPhone || '');
+    const merged: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.formValues || {})) {
+      if (typeof v === 'string') merged[k] = v;
+    }
+    setPreparedFields(merged);
+    setGeneratedDoc(null);
+    onSuccess(
+      lang === 'hi'
+        ? `${req.customerName} (${req.serviceTitle}) का डेटा ऑटो-भरने के लिए तैयार है! नीचे समीक्षा कर Start दबाएं।`
+        : `Loaded ${req.customerName}'s submission (${req.serviceTitle}) for website auto-fill!`
+    );
+    onConsumeInitialRequest?.();
+  }, [loading, initialServiceRequest, templates, lang, onSuccess, onConsumeInitialRequest]);
 
   const buildAndSaveFromInspect = useCallback(
     async (
@@ -562,7 +610,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
 
   const handleRunAction = async (
     runId: string,
-    action: 'submit_captcha' | 'submit_otp' | 'approve_submit' | 'cancel'
+    action: 'submit_captcha' | 'submit_otp' | 'approve_submit' | 'reverify' | 'cancel'
   ) => {
     try {
       const payload: Record<string, unknown> = { action };
@@ -579,8 +627,12 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       onSuccess(
         action === 'approve_submit'
           ? lang === 'hi'
-            ? 'फाइनल सबमिट हो गया!'
+            ? 'फाइनल सबमिट अनुमति भेजी गई!'
             : 'Final submit approved!'
+          : action === 'reverify'
+          ? lang === 'hi'
+            ? 'वेबसाइट पर सभी फ़ील्ड दोबारा भरकर जांचे जा रहे हैं...'
+            : 'Re-checking & re-verifying filled fields on the live website...'
           : lang === 'hi'
           ? 'इनपुट भेजा गया।'
           : 'Submitted.'
@@ -588,6 +640,97 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
       await loadData();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Action failed');
+    }
+  };
+
+  const handleCloneWebsiteDirect = async () => {
+    const url = autoLearnUrl.trim();
+    if (!url || !/^https?:\/\//i.test(url)) {
+      onError(
+        lang === 'hi'
+          ? 'सीधे वेबसाइट फॉर्म कॉपी करने के लिए सही https:// वेबसाइट लिंक डालें।'
+          : 'Enter a valid https:// website URL to copy its form.'
+      );
+      return;
+    }
+    setCloningWebsiteDirect(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/form-automation/clone-website'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          portalUrl: url,
+          name: autoLearnName.trim() || undefined,
+          createCustomerForm: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not copy form from that URL.');
+      }
+      if (data.template?.id) {
+        setSelectedTemplateId(data.template.id);
+      }
+      if (data.service?.slug && data.template?.id) {
+        const sharePath = `${getAppBasePath()}/${data.service.slug}`;
+        setLastLinkedSharePath({
+          templateId: data.template.id,
+          path: sharePath,
+          title: data.service.title || data.template.name,
+        });
+      }
+      onServicesUpdated?.();
+      setShowAutoLearnPanel(false);
+      setAutoLearnName('');
+      onSuccess(
+        lang === 'hi'
+          ? `वेबसाइट फॉर्म कॉपी हो गया (${data.fieldsCount || 0} फ़ील्ड)! ग्राहक डेटा कलेक्शन फॉर्म व शेयर लिंक भी तैयार है।`
+          : `Copied website form (${data.fieldsCount || 0} fields) and created your linked Customer Collection Form!`
+      );
+      await loadData();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to clone website form.');
+    } finally {
+      setCloningWebsiteDirect(false);
+    }
+  };
+
+  const handleCreateOrCopyLinkedCustomerForm = async () => {
+    if (!activeTemplate) return;
+    setCreatingLinkedForm(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/form-automation/create-linked-service'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ templateId: activeTemplate.id }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.service) {
+        throw new Error(data.error || 'Could not create linked customer form.');
+      }
+      const sharePath = `${getAppBasePath()}/${data.service.slug || data.service.code}`;
+      const fullUrl = `${window.location.origin}${sharePath}`;
+      setLastLinkedSharePath({
+        templateId: activeTemplate.id,
+        path: sharePath,
+        title: data.service.title || activeTemplate.name,
+      });
+      try {
+        await navigator.clipboard.writeText(fullUrl);
+      } catch {
+        // Fallback if clipboard blocked
+      }
+      onServicesUpdated?.();
+      onSuccess(
+        lang === 'hi'
+          ? `ग्राहक डेटा कलेक्शन फॉर्म लिंक तैयार और कॉपी हो गया: ${fullUrl}`
+          : `Customer Form Link ready & copied: ${fullUrl}`
+      );
+      await loadData();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Could not link customer form.');
+    } finally {
+      setCreatingLinkedForm(false);
     }
   };
 
@@ -1220,6 +1363,24 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    disabled={cloningWebsiteDirect}
+                    onClick={() => void handleCloneWebsiteDirect()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
+                  >
+                    <Globe className="w-4 h-4" />
+                    <span>
+                      {cloningWebsiteDirect
+                        ? lang === 'hi'
+                          ? 'वेबसाइट कॉपी हो रही है...'
+                          : 'Copying Form...'
+                        : lang === 'hi'
+                        ? '⚡ वेबसाइट फॉर्म कॉपी + ग्राहक फॉर्म बनाएं'
+                        : '⚡ Copy Website URL → Customer Form'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     disabled={Boolean(inspectPending) || autoBuilding}
                     onClick={() => void handleStartAutoScanLearn('create_new')}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer disabled:opacity-60"
@@ -1231,8 +1392,8 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                           ? 'स्कैन व फ़ील्ड बन रहे हैं...'
                           : 'Scanning & Building...'
                         : lang === 'hi'
-                        ? '⚡ 1-क्लिक: फॉर्म स्कैन करें व फ़ील्ड बनाएं'
-                        : '⚡ Scan Form & Auto-Create Fields'}
+                        ? 'PC ब्राउज़र में स्कैन करें'
+                        : 'Scan in PC Browser'}
                     </span>
                   </button>
 
@@ -1317,6 +1478,11 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                       onChange={(e) => setSelectedScannedIdx((prev) => ({ ...prev, [idx]: e.target.checked }))}
                     />
                     <span className="font-semibold text-slate-800 flex-1 truncate">{f.label}</span>
+                    {f.waitsForLoad && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                        Wait Load
+                      </span>
+                    )}
                     <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-mono text-slate-600">
                       {f.tagName === 'select' ? `Dropdown (${f.options?.length || 0})` : f.inputType}
                     </span>
@@ -1404,7 +1570,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                     next[idx] = { ...fm, portalLabel: e.target.value };
                     setEditingTpl({ ...editingTpl, fieldMappings: next });
                   }}
-                  className="col-span-4 h-8 rounded border border-slate-300 px-2 text-xs"
+                  className="col-span-3 h-8 rounded border border-slate-300 px-2 text-xs"
                 />
                 <input
                   type="text"
@@ -1414,7 +1580,7 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                     next[idx] = { ...fm, portalSelector: e.target.value };
                     setEditingTpl({ ...editingTpl, fieldMappings: next });
                   }}
-                  className="col-span-5 h-8 rounded border border-slate-300 px-2 text-xs font-mono"
+                  className="col-span-4 h-8 rounded border border-slate-300 px-2 text-xs font-mono"
                 />
                 <select
                   value={fm.fieldType || 'text'}
@@ -1430,7 +1596,21 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                   <option value="select">Dropdown</option>
                   <option value="date">Date</option>
                   <option value="number">Number</option>
+                  <option value="radio">Radio</option>
+                  <option value="checkbox">Checkbox</option>
                 </select>
+                <label className="col-span-2 inline-flex items-center gap-1 text-[10px] font-semibold text-slate-700 cursor-pointer" title="Wait for website load/AJAX after filling this field">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(fm.waitsForLoad)}
+                    onChange={(e) => {
+                      const next = [...editingTpl.fieldMappings];
+                      next[idx] = { ...fm, waitsForLoad: e.target.checked };
+                      setEditingTpl({ ...editingTpl, fieldMappings: next });
+                    }}
+                  />
+                  <span>Wait</span>
+                </label>
                 <button
                   type="button"
                   onClick={() => setEditingTpl({ ...editingTpl, fieldMappings: editingTpl.fieldMappings.filter((_, i) => i !== idx) })}
@@ -1462,16 +1642,34 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
               <span>{lang === 'hi' ? '1. फॉर्म चुनें व डेटा भरें' : '1. Choose Form & Fill Details'}</span>
             </h3>
             {activeTemplate && (
-              <button
-                type="button"
-                disabled={Boolean(inspectPending) || autoBuilding}
-                onClick={() => void handleStartAutoScanLearn('update_active')}
-                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
-                title="Re-scan currently open browser tab and update this form's fields automatically"
-              >
-                <RefreshCw className={`w-3 h-3 ${inspectPending ? 'animate-spin' : ''}`} />
-                <span>{lang === 'hi' ? 'फ़ील्ड री-लर्न करें' : 'Re-Learn Fields'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={creatingLinkedForm}
+                  onClick={() => void handleCreateOrCopyLinkedCustomerForm()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                  title="Create or copy the public Customer Data Collection Form link synced with this website"
+                >
+                  <Link2 className="w-3 h-3" />
+                  <span>
+                    {creatingLinkedForm
+                      ? '...'
+                      : lang === 'hi'
+                      ? 'ग्राहक फॉर्म लिंक'
+                      : 'Customer Form Link'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(inspectPending) || autoBuilding}
+                  onClick={() => void handleStartAutoScanLearn('update_active')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                  title="Re-scan currently open browser tab and update this form's fields automatically"
+                >
+                  <RefreshCw className={`w-3 h-3 ${inspectPending ? 'animate-spin' : ''}`} />
+                  <span>{lang === 'hi' ? 'फ़ील्ड री-लर्न करें' : 'Re-Learn Fields'}</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -1493,6 +1691,26 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
             </select>
             {activeTemplate && (
               <p className="mt-1 text-[11px] font-mono text-slate-500 truncate">{activeTemplate.portalUrl}</p>
+            )}
+            {lastLinkedSharePath && activeTemplate && lastLinkedSharePath.templateId === activeTemplate.id && (
+              <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900">
+                <span className="font-mono truncate">
+                  {window.location.origin}
+                  {lastLinkedSharePath.path}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = `${window.location.origin}${lastLinkedSharePath.path}`;
+                    void navigator.clipboard.writeText(url);
+                    onSuccess(`Copied ${url}`);
+                  }}
+                  className="inline-flex items-center gap-1 rounded bg-white border border-emerald-300 px-2 py-0.5 text-[10px] font-bold text-emerald-800 cursor-pointer shrink-0"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -1855,28 +2073,94 @@ export const AdminFormAutomation: React.FC<AdminFormAutomationProps> = ({
                     )}
 
                     {run.status === 'awaiting_admin_submit_permission' && (
-                      <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3.5 space-y-2.5">
-                        <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-700" />
-                          <span>
-                            {lang === 'hi'
-                              ? 'फॉर्म भर दिया गया है! जांच कर फाइनल सबमिट अनुमति दें।'
-                              : 'Form fields & docs filled! Review the browser window and approve final submit.'}
-                          </span>
+                      <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3.5 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                            <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                            <span>
+                              {lang === 'hi'
+                                ? 'फॉर्म भर दिया गया व जांच पूरी हुई! फाइनल सबमिट की अनुमति दें।'
+                                : 'Form filled & verified on website! Review verification below and approve submit.'}
+                            </span>
+                          </div>
+                          {run.verificationReport && (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-bold tabular-nums ${
+                                run.verificationReport.allVerified
+                                  ? 'bg-emerald-200 text-emerald-950'
+                                  : 'bg-amber-200 text-amber-950'
+                              }`}
+                            >
+                              {run.verificationReport.allVerified ? (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              ) : (
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {run.verificationReport.matchedCount}/{run.verificationReport.totalChecked}{' '}
+                                {lang === 'hi' ? 'सत्यापित' : 'Verified'}
+                              </span>
+                            </span>
+                          )}
                         </div>
+
+                        {run.verificationReport && run.verificationReport.fields.length > 0 && (
+                          <div className="rounded-lg border border-emerald-200 bg-white overflow-hidden">
+                            <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 text-[11px]">
+                              {run.verificationReport.fields.map((vf, idx) => (
+                                <div
+                                  key={idx}
+                                  className="px-2.5 py-1.5 flex items-center justify-between gap-2"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <span className="font-semibold text-slate-800">{vf.label}: </span>
+                                    <span className="text-slate-600 break-all">
+                                      {vf.actual || (lang === 'hi' ? '(खाली)' : '(empty)')}
+                                    </span>
+                                    {!vf.matched && vf.expected && (
+                                      <span className="ml-1.5 text-[10px] text-amber-700">
+                                        (Expected: {vf.expected})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                      vf.status === 'matched'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-amber-100 text-amber-900'
+                                    }`}
+                                  >
+                                    {vf.status === 'matched' ? 'Matched' : vf.status === 'missing' ? 'Missing' : 'Check'}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
                         {run.stagingFolderPath && (
                           <p className="text-[11px] font-mono text-emerald-800 flex items-center gap-1.5">
                             <UploadCloud className="w-3.5 h-3.5 shrink-0" />
                             <span>Docs Folder: {run.stagingFolderPath}</span>
                           </p>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleRunAction(run.id, 'approve_submit')}
-                          className="w-full h-11 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                        >
-                          {lang === 'hi' ? '✓ अभी फाइनल सबमिट करें' : '✓ Approve & Final Submit'}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleRunAction(run.id, 'reverify')}
+                            className="h-11 rounded-xl border border-emerald-600 bg-white px-3.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 cursor-pointer inline-flex items-center gap-1.5"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>{lang === 'hi' ? 'दोबारा जांचें' : 'Re-Check & Re-Fill'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRunAction(run.id, 'approve_submit')}
+                            className="flex-1 h-11 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                          >
+                            {lang === 'hi' ? '✓ अभी फाइनल सबमिट करें' : '✓ Approve & Final Submit'}
+                          </button>
+                        </div>
                       </div>
                     )}
 

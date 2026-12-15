@@ -36,10 +36,11 @@ export const SupportPage: React.FC<SupportPageProps> = ({ lang, config, onBackTo
     }
   };
 
+  const brandName = (config?.platformPublic?.websiteBrandName || '').trim() || 'PrintFlow';
   const whatsappHelpUrl = `https://wa.me/91${SUPPORT_PHONE}?text=${encodeURIComponent(
     lang === 'hi'
-      ? `नमस्ते, मुझे ${config?.shopName || 'PrintFlow'} प्रिंट ऑर्डर में सहायता चाहिए।`
-      : `Hello, I need support with my ${config?.shopName || 'PrintFlow'} print order.`
+      ? `नमस्ते, मुझे ${config?.shopName || brandName} प्रिंट ऑर्डर में सहायता चाहिए।`
+      : `Hello, I need support with my ${config?.shopName || brandName} print order.`
   )}`;
 
   const faqs =
@@ -95,7 +96,7 @@ export const SupportPage: React.FC<SupportPageProps> = ({ lang, config, onBackTo
       <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
           <p className="text-xs font-medium text-blue-700 mb-1">
-            {config ? `${config.shopName} · ${config.shopAddress}` : 'PrintFlow Customer Support'}
+            {config ? `${config.shopName} · ${config.shopAddress}` : `${brandName} Customer Support`}
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
             {lang === 'hi' ? 'ग्राहक सहायता केंद्र (Support)' : 'Customer Help & Support'}
@@ -207,7 +208,7 @@ export const SupportPage: React.FC<SupportPageProps> = ({ lang, config, onBackTo
           </div>
           <div className="flex items-center gap-2">
             <a
-              href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent('PrintFlow Customer Support')}`}
+              href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(`${brandName} Customer Support`)}`}
               className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors whitespace-nowrap"
             >
               <Mail className="w-3.5 h-3.5" />

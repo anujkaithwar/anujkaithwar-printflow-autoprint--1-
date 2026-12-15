@@ -24,7 +24,7 @@ import type {
   ServiceFormField,
   ShopConfig,
 } from '../types';
-import { apiUrl } from '../utils/api';
+import { apiUrl, getAppBasePath, normalizeShareSlug } from '../utils/api';
 
 interface AdminPostsPanelProps {
   lang: Language;
@@ -97,6 +97,9 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
   const [ctaUrl, setCtaUrl] = useState('');
   const [featured, setFeatured] = useState(false);
   const [published, setPublished] = useState(true);
+  const [postSlug, setPostSlug] = useState('');
+  const [postUnlisted, setPostUnlisted] = useState(false);
+  const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [aiGeneratedFlag, setAiGeneratedFlag] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -143,6 +146,8 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
     setCtaUrl('');
     setFeatured(false);
     setPublished(true);
+    setPostSlug('');
+    setPostUnlisted(false);
     setAiGeneratedFlag(false);
     setAiSuggestedFields([]);
     setAutoCreateLinkedForm(true);
@@ -175,6 +180,8 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
     setCtaUrl(p.ctaUrl || '');
     setFeatured(Boolean(p.featured));
     setPublished(p.published);
+    setPostSlug(p.slug || '');
+    setPostUnlisted(Boolean(p.unlisted));
     setAiGeneratedFlag(Boolean(p.aiGenerated));
     setAiSuggestedFields([]);
     setAutoCreateLinkedForm(false);
@@ -253,6 +260,9 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
       );
       setAiGeneratedFlag(true);
       setPublished(true);
+      if (!postSlug.trim() && d.title) {
+        setPostSlug(normalizeShareSlug(d.title));
+      }
       setEditorOpen(true);
       setNoticeMsg(
         lang === 'hi'
@@ -339,6 +349,8 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
         linkedServiceId: resolvedLinkedServiceId || undefined,
         ctaLabel: ctaLabel.trim() || undefined,
         ctaUrl: ctaUrl.trim() || undefined,
+        slug: normalizeShareSlug(postSlug) || undefined,
+        unlisted: postUnlisted,
         featured,
         published,
         aiGenerated: aiGeneratedFlag,
@@ -419,6 +431,30 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
       }
     };
     reader.readAsDataURL(file);
+  }
+
+  function getPostSharePath(p: PortalPostItem): string {
+    const slug = (p.slug || p.id).toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    return `${getAppBasePath()}/${slug}`;
+  }
+
+  async function handleCopyPostLink(p: PortalPostItem) {
+    const fullUrl =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}${getPostSharePath(p)}`
+        : getPostSharePath(p);
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedPostId(p.id);
+      window.setTimeout(() => setCopiedPostId((prev) => (prev === p.id ? null : prev)), 2000);
+      setNoticeMsg(
+        lang === 'hi'
+          ? `डायरेक्ट पोस्ट लिंक कॉपी हो गया: ${fullUrl}`
+          : `Direct post link copied: ${fullUrl}`
+      );
+    } catch {
+      setNoticeMsg(fullUrl);
+    }
   }
 
   const filteredPosts = useMemo(() => {
@@ -878,6 +914,54 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
                 className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 text-slate-900"
               />
             </div>
+
+            <div className="sm:col-span-2 lg:col-span-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                <div className="sm:col-span-6">
+                  <label className="block font-medium text-slate-700 mb-1">
+                    {lang === 'hi' ? 'कस्टम शेयर लिंक (URL Slug)' : 'Custom Share URL Slug'}
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={postSlug}
+                      onChange={(e) => setPostSlug(e.target.value)}
+                      onBlur={() => setPostSlug((v) => normalizeShareSlug(v))}
+                      placeholder="e.g. cm-kamal-yojana-notice"
+                      className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setPostSlug(normalizeShareSlug(title || 'post-link'))}
+                      className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                    >
+                      Auto
+                    </button>
+                  </div>
+                </div>
+                <div className="sm:col-span-6 pt-4">
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-amber-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={postUnlisted}
+                      onChange={(e) => setPostUnlisted(e.target.checked)}
+                    />
+                    <span>
+                      {lang === 'hi'
+                        ? 'पूरी वेबसाइट पर न दिखाएं (केवल डायरेक्ट लिंक से खुले)'
+                        : 'Hide from Main Website (Direct Share Link Only)'}
+                    </span>
+                  </label>
+                </div>
+              </div>
+              <p className="text-[11px] font-mono text-slate-500 truncate">
+                {typeof window !== 'undefined' ? window.location.origin : 'https://yourdomain.com'}
+                {getAppBasePath()}/
+                <strong className="text-blue-700">
+                  {normalizeShareSlug(postSlug) || normalizeShareSlug(title) || editingPostId || 'post-link'}
+                </strong>
+              </p>
+            </div>
           </div>
 
           {!linkedServiceId && aiSuggestedFields.length > 0 && (
@@ -906,7 +990,7 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
                   checked={published}
                   onChange={(e) => setPublished(e.target.checked)}
                 />
-                <span>{lang === 'hi' ? 'ग्राहक पोर्टल पर पब्लिश रखें' : 'Published on Portal'}</span>
+                <span>{lang === 'hi' ? 'पोस्ट सक्रिय / पब्लिश रखें' : 'Published / Active'}</span>
               </label>
               <label className="inline-flex items-center gap-1.5 font-medium text-slate-800 cursor-pointer">
                 <input
@@ -998,6 +1082,7 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
                       {p.scope === 'global' ? 'GLOBAL' : 'SHOP'}
                       {p.aiGenerated ? ' · AI' : ''}
                       {p.featured ? ' · FEATURED' : ''}
+                      {p.unlisted ? ' · DIRECT LINK ONLY (HIDDEN)' : ''}
                       {linkedSvc ? ` · Form: ${linkedSvc.title}` : ''}
                     </p>
                     <h4 className="text-sm font-bold text-slate-900">
@@ -1011,6 +1096,10 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
                     {p.summary && (
                       <p className="text-xs text-slate-500 line-clamp-2 max-w-3xl">{p.summary}</p>
                     )}
+                    <p className="text-[11px] font-mono text-blue-700 truncate max-w-xl">
+                      {typeof window !== 'undefined' ? window.location.origin : ''}
+                      {getPostSharePath(p)}
+                    </p>
                     {p.sourceUrl && (
                       <a
                         href={p.sourceUrl}
@@ -1026,7 +1115,33 @@ export const AdminPostsPanel: React.FC<AdminPostsPanelProps> = ({
                   </div>
 
                   {canModify && (
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPostLink(p)}
+                        className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap shrink-0 cursor-pointer"
+                        title={lang === 'hi' ? 'डायरेक्ट पोस्ट लिंक कॉपी करें' : 'Copy direct shareable post link'}
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>
+                          {copiedPostId === p.id
+                            ? lang === 'hi'
+                              ? 'कॉपी हुआ'
+                              : 'Copied'
+                            : lang === 'hi'
+                            ? 'लिंक कॉपी'
+                            : 'Share Link'}
+                        </span>
+                      </button>
+                      <a
+                        href={getPostSharePath(p)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        title={lang === 'hi' ? 'डायरेक्ट लिंक खोलें' : 'Open direct post page'}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
                       <button
                         type="button"
                         onClick={() => void handleTogglePublish(p)}
